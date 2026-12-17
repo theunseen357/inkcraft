@@ -49,6 +49,8 @@ import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
 import com.inkcraft.onyx.model.PageTemplate
 import com.inkcraft.onyx.model.PenSlot
+import com.inkcraft.onyx.model.SideButtonAction
+import com.inkcraft.onyx.model.SideButtonDoubleClickDetector
 import com.inkcraft.onyx.model.ToolbarConfig
 import com.inkcraft.onyx.model.ViewportState
 import com.inkcraft.onyx.pen.PenBundle
@@ -140,6 +142,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private var toolbarConfig: ToolbarConfig = ToolbarConfig.defaultConfig()
     private var activePenSlotId: String = toolbarConfig.penSlots.first().id
+    private var previousPenSlotId: String? = null
     private val penSlotViews = LinkedHashMap<String, ItemTopBarPenSlotBinding>()
 
     private var lastCanUndo: Boolean? = null
@@ -166,6 +169,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private var penProximityState = PenProximityState.AWAY
     private var showPenProximityIndicator = true
+    private var sideButtonDoubleClickAction: SideButtonAction = SideButtonAction.NONE
+    private val sideButtonDetector = SideButtonDoubleClickDetector()
 
     private val autoSaveRunnable = Runnable { saveCurrentPageAsync(null) }
     private val hideShapeBadgeRunnable = Runnable {
@@ -174,6 +179,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
     private val penAwayFallbackRunnable = Runnable {
         if (penProximityState != PenProximityState.DOWN) {
+            sideButtonDetector.reset()
             updatePenProximity(PenProximityState.AWAY)
         }
     }
@@ -354,6 +360,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         penBundle.isEnableAutoShape = prefs.getBoolean(KEY_AUTO_SHAPE_ENABLED, true)
         penBundle.autoShapeHoldMs = prefs.getInt(KEY_AUTO_SHAPE_HOLD_MS, 550)
         showPenProximityIndicator = prefs.getBoolean(KEY_SHOW_PEN_PROXIMITY, true)
+        sideButtonDoubleClickAction = SideButtonAction.fromId(
+            prefs.getString(KEY_SIDE_BUTTON_DOUBLE_CLICK, SideButtonAction.NONE.id),
+        )
 
         toolbarConfig = ToolbarConfig.deserialize(prefs.getString(KEY_TOOLBAR_CONFIG, null))
         val activeSlot = toolbarConfig.findSlot(prefs.getString(KEY_ACTIVE_PEN_SLOT, null))
@@ -368,6 +377,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             .putBoolean(KEY_AUTO_SHAPE_ENABLED, penBundle.isEnableAutoShape)
             .putInt(KEY_AUTO_SHAPE_HOLD_MS, penBundle.autoShapeHoldMs)
             .putBoolean(KEY_SHOW_PEN_PROXIMITY, showPenProximityIndicator)
+            .putString(KEY_SIDE_BUTTON_DOUBLE_CLICK, sideButtonDoubleClickAction.id)
             .putString(KEY_TOOLBAR_CONFIG, toolbarConfig.serialize())
             .putString(KEY_ACTIVE_PEN_SLOT, activePenSlotId)
             .apply()
@@ -468,14 +478,26 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_HOVER_ENTER,
                 MotionEvent.ACTION_HOVER_MOVE,
+                MotionEvent.ACTION_BUTTON_PRESS,
+                MotionEvent.ACTION_BUTTON_RELEASE,
                 -> {
                     mainHandler.removeCallbacks(penAwayFallbackRunnable)
                     updatePenProximity(PenProximityState.NEAR)
                     mainHandler.postDelayed(penAwayFallbackRunnable, 650L)
+
+                    if (sideButtonDoubleClickAction != SideButtonAction.NONE &&
+                        !dialogOverlayShowing &&
+                        !launchingExternalActivity
+                    ) {
+                        val pressed = isStylusSideButtonPressed(ev)
+                        if (sideButtonDetector.onButtonStateObserved(pressed, ev.eventTime)) {
+                            executeSideButtonDoubleClickAction()
+                        }
+                    }
                 }
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     mainHandler.removeCallbacks(penAwayFallbackRunnable)
-                    mainHandler.postDelayed(penAwayFallbackRunnable, 60L)
+                    mainHandler.postDelayed(penAwayFallbackRunnable, 220L)
                 }
             }
         }
@@ -488,12 +510,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 MotionEvent.ACTION_DOWN,
                 MotionEvent.ACTION_MOVE,
                 -> {
+                    sideButtonDetector.onPenTouchingGlass(true)
                     mainHandler.removeCallbacks(penAwayFallbackRunnable)
                     updatePenProximity(PenProximityState.DOWN)
                 }
                 MotionEvent.ACTION_UP,
                 MotionEvent.ACTION_CANCEL,
                 -> {
+                    sideButtonDetector.onPenTouchingGlass(false)
                     mainHandler.removeCallbacks(penAwayFallbackRunnable)
                     updatePenProximity(PenProximityState.NEAR)
                     mainHandler.postDelayed(penAwayFallbackRunnable, 280L)
@@ -501,6 +525,70 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isStylusSideButtonPressed(ev: MotionEvent): Boolean {
+        val buttonMask = MotionEvent.BUTTON_STYLUS_PRIMARY or
+            MotionEvent.BUTTON_STYLUS_SECONDARY or
+            MotionEvent.BUTTON_SECONDARY or
+            MotionEvent.BUTTON_TERTIARY
+        if ((ev.buttonState and buttonMask) != 0) return true
+        for (i in 0 until ev.pointerCount) {
+            if (ev.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) return true
+        }
+        return false
+    }
+
+    private fun executeSideButtonDoubleClickAction() {
+        when (sideButtonDoubleClickAction) {
+            SideButtonAction.NONE -> Unit
+            SideButtonAction.UNDO -> {
+                if (lassoMode) exitLassoMode()
+                performUndo()
+                showQuickTopBarBadge("Undo ↺")
+            }
+            SideButtonAction.REDO -> {
+                if (lassoMode) exitLassoMode()
+                performRedo()
+                showQuickTopBarBadge("Redo ↻")
+            }
+            SideButtonAction.TOGGLE_LASSO -> {
+                if (lassoMode) {
+                    exitLassoMode()
+                    showQuickTopBarBadge("Pen")
+                } else {
+                    enterLassoMode(null)
+                    showQuickTopBarBadge("Lasso")
+                }
+            }
+            SideButtonAction.TOGGLE_ERASER -> {
+                if (penBundle.isErasing && !lassoMode) {
+                    val slot = toolbarConfig.findSlot(activePenSlotId)
+                    val anchor = penSlotViews[slot.id]?.root ?: binding.topBar
+                    selectPenSlot(slot, anchor)
+                    showQuickTopBarBadge("Pen")
+                } else {
+                    selectEraserTool()
+                    showQuickTopBarBadge("Eraser")
+                }
+            }
+            SideButtonAction.SWITCH_PREV_PEN -> {
+                val slots = toolbarConfig.penSlots
+                val target = previousPenSlotId
+                    ?.takeIf { it != activePenSlotId }
+                    ?.let { prevId -> slots.firstOrNull { it.id == prevId } }
+                    ?: slots.firstOrNull { it.id != activePenSlotId }
+                if (target != null) {
+                    val anchor = penSlotViews[target.id]?.root ?: binding.topBar
+                    selectPenSlot(target, anchor)
+                    showQuickTopBarBadge(getString(ShapeType.find(target.shapeType).textResId))
+                }
+            }
+            SideButtonAction.FULL_REFRESH -> {
+                performFullRefresh()
+                showQuickTopBarBadge("Refresh")
+            }
+        }
     }
 
     private fun isStylusEvent(ev: MotionEvent): Boolean {
@@ -874,6 +962,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
 
         lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
+        if (activePenSlotId != slot.id) {
+            previousPenSlotId = activePenSlotId
+        }
         activePenSlotId = slot.id
         penBundle.isErasing = false
         applyPenSlotToBundle(slot)
@@ -1987,6 +2078,35 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         sheetBinding.segShape1100.setOnClickListener { applyAutoShape(true, 1100) }
         syncAutoShapeSegments()
 
+        // Stylus Side-Button Double-Click (Hover) Action Picker
+        fun syncSideButtonSegments() {
+            val a = sideButtonDoubleClickAction
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnNone, a == SideButtonAction.NONE)
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnUndo, a == SideButtonAction.UNDO)
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnRedo, a == SideButtonAction.REDO)
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnLasso, a == SideButtonAction.TOGGLE_LASSO)
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnEraser, a == SideButtonAction.TOGGLE_ERASER)
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnLastPen, a == SideButtonAction.SWITCH_PREV_PEN)
+            EditorialSheetHelper.styleSegment(sheetBinding.segBtnRefresh, a == SideButtonAction.FULL_REFRESH)
+        }
+
+        fun applySideButtonAction(action: SideButtonAction) {
+            sideButtonDoubleClickAction = action
+            sideButtonDetector.reset()
+            saveUserPrefs()
+            syncSideButtonSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        sheetBinding.segBtnNone.setOnClickListener { applySideButtonAction(SideButtonAction.NONE) }
+        sheetBinding.segBtnUndo.setOnClickListener { applySideButtonAction(SideButtonAction.UNDO) }
+        sheetBinding.segBtnRedo.setOnClickListener { applySideButtonAction(SideButtonAction.REDO) }
+        sheetBinding.segBtnLasso.setOnClickListener { applySideButtonAction(SideButtonAction.TOGGLE_LASSO) }
+        sheetBinding.segBtnEraser.setOnClickListener { applySideButtonAction(SideButtonAction.TOGGLE_ERASER) }
+        sheetBinding.segBtnLastPen.setOnClickListener { applySideButtonAction(SideButtonAction.SWITCH_PREV_PEN) }
+        sheetBinding.segBtnRefresh.setOnClickListener { applySideButtonAction(SideButtonAction.FULL_REFRESH) }
+        syncSideButtonSegments()
+
         // Visual Page Template Picker (hidden on PDF background pages)
         if (activePage != null && !activePage.isPdfPage && nb != null) {
             sheetBinding.sectionPageTemplate.visibility = View.VISIBLE
@@ -2612,11 +2732,15 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             AutoShapeRecognizer.RecognizedKind.CIRCLE -> "Circle ✓"
             AutoShapeRecognizer.RecognizedKind.ELLIPSE -> "Oval ✓"
         }
+        showQuickTopBarBadge(label)
+    }
+
+    private fun showQuickTopBarBadge(label: String) {
         mainHandler.removeCallbacks(hideShapeBadgeRunnable)
         binding.txtShapeSnappedBadge.text = label
         binding.txtShapeSnappedBadge.visibility = View.VISIBLE
         refreshTopBarOnEink()
-        mainHandler.postDelayed(hideShapeBadgeRunnable, 1100L)
+        mainHandler.postDelayed(hideShapeBadgeRunnable, 1000L)
     }
 
     private fun styleTopTool(container: FrameLayout, icon: ImageView, selected: Boolean) {
@@ -2659,6 +2783,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             ).also { handler ->
                 handler.setPenContactListener { touching ->
                     mainHandler.post {
+                        sideButtonDetector.onPenTouchingGlass(touching)
                         mainHandler.removeCallbacks(penAwayFallbackRunnable)
                         if (touching) {
                             updatePenProximity(PenProximityState.DOWN)
@@ -2903,6 +3028,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         private const val KEY_AUTO_SHAPE_ENABLED = "auto_shape_enabled"
         private const val KEY_AUTO_SHAPE_HOLD_MS = "auto_shape_hold_ms"
         private const val KEY_SHOW_PEN_PROXIMITY = "show_pen_proximity_indicator"
+        private const val KEY_SIDE_BUTTON_DOUBLE_CLICK = "side_button_double_click_action"
         private const val KEY_TOOLBAR_CONFIG = "toolbar_config"
         private const val KEY_ACTIVE_PEN_SLOT = "active_pen_slot"
         const val EXTRA_NOTEBOOK_ID = "extra_notebook_id"
