@@ -1,0 +1,2911 @@
+package com.inkcraft.onyx.ui
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.RectF
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.Gravity
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.NonNull
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.inkcraft.onyx.R
+import com.inkcraft.onyx.data.LassoClipboard
+import com.inkcraft.onyx.data.NoteExporter
+import com.inkcraft.onyx.data.NoteRepository
+import com.inkcraft.onyx.data.NotebookThumbnailCache
+import com.inkcraft.onyx.data.OpenNotebooksManager
+import com.inkcraft.onyx.data.SnipClipboard
+import com.inkcraft.onyx.data.StorageSettings
+import com.inkcraft.onyx.databinding.ActivityNoteEditorBinding
+import com.inkcraft.onyx.databinding.DialogEditorSettingsBinding
+import com.inkcraft.onyx.databinding.DialogNewNotebookBinding
+import com.inkcraft.onyx.databinding.DialogStorageSettingsBinding
+import com.inkcraft.onyx.databinding.ItemSidebarEntryBinding
+import com.inkcraft.onyx.databinding.ItemTopBarPenSlotBinding
+import com.inkcraft.onyx.model.AutoShapeRecognizer
+import com.inkcraft.onyx.model.FolderRecord
+import com.inkcraft.onyx.model.NotebookRecord
+import com.inkcraft.onyx.model.PageImage
+import com.inkcraft.onyx.model.PageRecord
+import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.PenSlot
+import com.inkcraft.onyx.model.ToolbarConfig
+import com.inkcraft.onyx.model.ViewportState
+import com.inkcraft.onyx.pen.PenBundle
+import com.inkcraft.onyx.pen.PenManager
+import com.inkcraft.onyx.pen.action.CommonPenAction
+import com.inkcraft.onyx.pen.action.RefreshScreenAction
+import com.inkcraft.onyx.pen.data.ShapeFactory
+import com.inkcraft.onyx.pen.data.ShapeType
+import com.inkcraft.onyx.pen.erase.EraseLifecycleCallbacks
+import com.inkcraft.onyx.pen.erase.input.DrawEraseInputHandler
+import com.inkcraft.onyx.pen.erase.util.EraserTrackHelper
+import com.inkcraft.onyx.pen.event.ActivityFocusChangedEvent
+import com.inkcraft.onyx.pen.event.ApplyFastModeEvent
+import com.inkcraft.onyx.pen.event.DemoFloatMenuStateChangeEvent
+import com.inkcraft.onyx.pen.event.FloatButtonChangedEvent
+import com.inkcraft.onyx.pen.event.FloatButtonMenuStateChangedEvent
+import com.inkcraft.onyx.pen.event.NotificationPanelChangeEvent
+import com.inkcraft.onyx.pen.event.PenEvent
+import com.inkcraft.onyx.pen.event.PopupWindowChangeEvent
+import com.inkcraft.onyx.pen.event.StatusBarChangeEvent
+import com.inkcraft.onyx.pen.receiver.GlobalDeviceReceiver
+import com.inkcraft.onyx.pen.request.AddShapeRequest
+import com.inkcraft.onyx.pen.request.AttachNoteViewRequest
+import com.inkcraft.onyx.pen.request.PauseRawDrawingRenderRequest
+import com.inkcraft.onyx.pen.request.PauseRawInputRenderRequest
+import com.inkcraft.onyx.pen.request.ResumeRawDrawingRequest
+import com.inkcraft.onyx.pen.util.ShapeUtils
+import com.inkcraft.onyx.pen.util.TouchUtils
+import com.onyx.android.sdk.api.device.epd.EpdController
+import com.onyx.android.sdk.api.device.epd.UpdateMode
+import com.onyx.android.sdk.pen.RawInputCallback
+import com.onyx.android.sdk.pen.data.TouchPointList
+import com.onyx.android.sdk.rx.RxCallback
+import com.onyx.android.sdk.rx.RxFilter
+import com.onyx.android.sdk.rx.RxManager
+import com.onyx.android.sdk.utils.BroadcastHelper
+import com.onyx.android.sdk.utils.EventBusUtils
+import org.greenrobot.eventbus.Subscribe
+import org.greenrobot.eventbus.ThreadMode
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
+
+/**
+ * Unified Customizable Top-Bar Fullscreen Note Editor built directly on OnyxPenDemo's zero-latency raw drawing core.
+ *
+ * Features (v3.1.0):
+ *  - Customizable Top Bar: add multiple pens of the SAME type (independent width/color/texture), reorder/remove, toggle buttons.
+ *  - True Sticky Immersive Fullscreen + Zen Fullscreen toggle.
+ *  - Partial Pen-Up / Erase / Undo-Redo / Auto-Shape E-Ink refresh (UpdateMode.HAND_WRITING_REPAINT_MODE).
+ *  - Hold-to-Snap Auto-Shapes (Line, Square, Rectangle, Circle, Ellipse) with configurable hold duration in Settings.
+ *  - Full Lasso Tool: freehand loop or tap to move, resize, recolor, duplicate, delete strokes & images, plus Crop Image.
+ *  - Partial Screenshot / Snip from BOTH the current notebook page AND PDFs (300 PPI).
+ *  - 2-finger double-tap Undo (3-finger double-tap Redo), 1x-4x Pinch-to-Zoom & Pan, edge-to-edge swipe page switch.
+ *  - Smooth LAMY AL-star EMR side-button erase with zero mid-drag screen refreshes.
+ */
+class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
+
+    private lateinit var binding: ActivityNoteEditorBinding
+    private lateinit var repository: NoteRepository
+    private lateinit var gestureDetector: CanvasGestureDetector
+
+    private val deviceReceiver = GlobalDeviceReceiver()
+    private val surfaceChangedFilter = RxFilter<Boolean>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private var rxManager: RxManager? = null
+    private var drawEraseHandler: DrawEraseInputHandler? = null
+
+    private var statusBarShowing = false
+    private var notificationPanelShowing = false
+    private var floatButtonActivated = false
+    private var demoFloatMenuActivated = false
+    private var activeDialogCount = 0
+    private val dialogOverlayShowing: Boolean
+        get() = activeDialogCount > 0
+    private var launchingExternalActivity = false
+    private var lassoMode = false
+    private var viewportGestureActive = false
+    private var hasFocus = true
+    private var palmLockEnabled = false
+    private var zenFullscreen = false
+    private var sidebarOpen = false
+    private var sidebarActiveFolder: FolderRecord? = null
+
+    private var toolbarConfig: ToolbarConfig = ToolbarConfig.defaultConfig()
+    private var activePenSlotId: String = toolbarConfig.penSlots.first().id
+    private val penSlotViews = LinkedHashMap<String, ItemTopBarPenSlotBinding>()
+
+    private var lastCanUndo: Boolean? = null
+    private var lastCanRedo: Boolean? = null
+    private var gestureBaseViewport: ViewportState = ViewportState.IDENTITY
+    private var lastPreviewPostMs: Long = 0L
+    private var lastPenSwitchUptimeMs: Long = 0L
+
+    // Zero-backlog hardware-blit Lasso drag state
+    private val pendingLassoDragBounds = AtomicReference<RectF?>(null)
+    private val lassoDragBlitInFlight = AtomicBoolean(false)
+    private var lastLassoBlitDispatchMs: Long = 0L
+
+    private var notebook: NotebookRecord? = null
+    private var pages: MutableList<PageRecord> = mutableListOf()
+    private var currentPageIdx: Int = 0
+    private var currentPageImages: MutableList<PageImage> = mutableListOf()
+    private var currentPageDirty: Boolean = false
+    private var notebookModifiedThisSession: Boolean = false
+    private var initialPageLoaded: Boolean = false
+    private var snipAskDestination: Boolean = false
+
+    private enum class PenProximityState { AWAY, NEAR, DOWN }
+
+    private var penProximityState = PenProximityState.AWAY
+    private var showPenProximityIndicator = true
+
+    private val autoSaveRunnable = Runnable { saveCurrentPageAsync(null) }
+    private val hideShapeBadgeRunnable = Runnable {
+        binding.txtShapeSnappedBadge.visibility = View.GONE
+        refreshTopBarOnEink()
+    }
+    private val penAwayFallbackRunnable = Runnable {
+        if (penProximityState != PenProximityState.DOWN) {
+            updatePenProximity(PenProximityState.AWAY)
+        }
+    }
+
+    // Activity Result Launchers
+    private val pickImageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importAndPlaceImageUri(uri)
+        }
+    }
+
+    private val pickPdfForSnipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            ioExecutor.execute {
+                try {
+                    val tempPdf = File(cacheDir, "snip_temp.pdf")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        tempPdf.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    mainHandler.post {
+                        snipAskDestination = false
+                        launchPdfSnipActivity(tempPdf.absolutePath, 0, "Snip & Insert")
+                    }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        Toast.makeText(this, "Could not open PDF", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private val pdfSnipLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val path = result.data!!.getStringExtra(PdfSnipActivity.RESULT_SNIP_PATH)
+            val w = result.data!!.getIntExtra(PdfSnipActivity.RESULT_SNIP_WIDTH, 600)
+            val h = result.data!!.getIntExtra(PdfSnipActivity.RESULT_SNIP_HEIGHT, 400)
+            val targetImageId = result.data!!.getStringExtra(PdfSnipActivity.RESULT_TARGET_IMAGE_ID)
+            if (!path.isNullOrBlank()) {
+                if (!targetImageId.isNullOrBlank()) {
+                    // Returned from Lasso -> Crop Image
+                    if (lassoMode) {
+                        binding.lassoOverlay.replaceImageAfterCrop(targetImageId, path, w, h)
+                    } else {
+                        applyCroppedImageOutsideLasso(targetImageId, path, w, h)
+                    }
+                } else {
+                    handleSnipResult(File(path), w, h)
+                }
+            }
+        }
+    }
+
+    private val savePdfDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf"),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            exportNotebookToPdf(destinationUri = uri)
+        }
+    }
+
+    private val pickNotebookFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            StorageSettings.setNotebookFolderUri(this, uri)
+            val label = StorageSettings.getNotebookFolderLabel(this)
+            Toast.makeText(this, "Syncing notebooks to $label...", Toast.LENGTH_SHORT).show()
+            ioExecutor.execute {
+                val count = repository.syncAllNotebooksToCustomFolder()
+                mainHandler.post {
+                    Toast.makeText(this, "Saved $count notebook(s) to $label", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private val pickPdfExportFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            StorageSettings.setPdfExportFolderUri(this, uri)
+            Toast.makeText(
+                this,
+                "Default PDF export folder: ${StorageSettings.getPdfExportFolderLabel(this)}",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
+    private val pageOverviewLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        launchingExternalActivity = false
+        val nb = notebook ?: return@registerForActivityResult
+        val data = result.data
+        val selectedIdx = data?.getIntExtra(PageOverviewActivity.RESULT_SELECTED_PAGE_INDEX, currentPageIdx)
+            ?: currentPageIdx
+        val modified = data?.getBooleanExtra(PageOverviewActivity.RESULT_PAGES_MODIFIED, false) ?: false
+
+        val refreshed = repository.listPages(nb.id)
+        if (refreshed.isNotEmpty()) {
+            pages = refreshed.toMutableList()
+        }
+        val targetIdx = selectedIdx.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        val pageChanged = modified || targetIdx != currentPageIdx
+        currentPageIdx = targetIdx
+        currentPageDirty = false
+        OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, pages.size)
+        syncPageHeaderUi()
+        syncOpenTabsBadge()
+        if (pageChanged && pages.isNotEmpty()) {
+            loadPageIntoCanvas(pages[currentPageIdx], null)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityNoteEditorBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        FullscreenHelper.applyFullscreen(this)
+
+        loadUserPrefs()
+
+        repository = NoteRepository.getInstance(this)
+        val notebookId = intent.getStringExtra(EXTRA_NOTEBOOK_ID)
+        val loadedNb = (if (notebookId != null) repository.getNotebook(notebookId) else null)
+            ?: repository.ensureStarterNotebook()
+        notebook = loadedNb
+        pages = repository.listPages(loadedNb.id).toMutableList()
+        if (pages.isEmpty()) {
+            pages += repository.addPage(loadedNb.id, loadedNb.defaultTemplate)
+        }
+        val requestedPageIdx = if (intent.hasExtra(EXTRA_PAGE_INDEX)) {
+            intent.getIntExtra(EXTRA_PAGE_INDEX, 0)
+        } else {
+            OpenNotebooksManager.getSavedPageIndex(loadedNb.id)
+        }
+        currentPageIdx = requestedPageIdx.coerceIn(0, pages.lastIndex)
+        OpenNotebooksManager.openOrUpdate(loadedNb, currentPageIdx, pages.size)
+
+        // Exact OnyxPenDemo setup
+        EpdController.enablePost(binding.root, 1)
+        deviceReceiver.enable(this, true)
+        setNeedReceiveFloatButtonTouchStatus(true)
+        EventBusUtils.ensureRegister(penManager.eventBus, this)
+
+        penManager.setPageStateListener { canUndo, canRedo, _, mutated ->
+            mainHandler.post {
+                updateUndoRedoButtonsIfChanged(canUndo, canRedo)
+                if (mutated) {
+                    currentPageDirty = true
+                    notebookModifiedThisSession = true
+                    scheduleAutoSave()
+                }
+            }
+        }
+
+        initGestureDetector()
+        initSurfaceView()
+        initListeners()
+        rebuildPenSlotsUi()
+        updateUndoRedoButtonsIfChanged(false, false)
+        syncAllUiState()
+    }
+
+    private fun loadUserPrefs() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        penBundle.isEnablePenUpRefresh = prefs.getBoolean(KEY_PEN_UP_REFRESH, true)
+        penBundle.penUpRefreshTimeMs = prefs.getInt(KEY_PEN_UP_DELAY_MS, 450)
+        penBundle.isEnableAutoShape = prefs.getBoolean(KEY_AUTO_SHAPE_ENABLED, true)
+        penBundle.autoShapeHoldMs = prefs.getInt(KEY_AUTO_SHAPE_HOLD_MS, 550)
+        showPenProximityIndicator = prefs.getBoolean(KEY_SHOW_PEN_PROXIMITY, true)
+
+        toolbarConfig = ToolbarConfig.deserialize(prefs.getString(KEY_TOOLBAR_CONFIG, null))
+        val activeSlot = toolbarConfig.findSlot(prefs.getString(KEY_ACTIVE_PEN_SLOT, null))
+        activePenSlotId = activeSlot.id
+        applyPenSlotToBundle(activeSlot)
+    }
+
+    private fun saveUserPrefs() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PEN_UP_REFRESH, penBundle.isEnablePenUpRefresh)
+            .putInt(KEY_PEN_UP_DELAY_MS, penBundle.penUpRefreshTimeMs)
+            .putBoolean(KEY_AUTO_SHAPE_ENABLED, penBundle.isEnableAutoShape)
+            .putInt(KEY_AUTO_SHAPE_HOLD_MS, penBundle.autoShapeHoldMs)
+            .putBoolean(KEY_SHOW_PEN_PROXIMITY, showPenProximityIndicator)
+            .putString(KEY_TOOLBAR_CONFIG, toolbarConfig.serialize())
+            .putString(KEY_ACTIVE_PEN_SLOT, activePenSlotId)
+            .apply()
+    }
+
+    private fun applyPenSlotToBundle(slot: PenSlot) {
+        penBundle.currentShapeType = slot.shapeType
+        penBundle.currentStrokeWidth = slot.widthMm
+        penBundle.currentStrokeColor = slot.color
+        penBundle.currentTexture = slot.texture
+        penBundle.savePenLineWidth(slot.shapeType, slot.widthMm)
+    }
+
+    private fun setNeedReceiveFloatButtonTouchStatus(enable: Boolean) {
+        val intent = Intent(ONYX_ACTION_REQUIRE_FLOAT_BUTTON_STATUS)
+        intent.putExtra(ARGS_STATUS, enable)
+        BroadcastHelper.sendBroadcast(this, intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            FullscreenHelper.applyFullscreen(this)
+        }
+        EventBusUtils.safelyPostEvent(penBundle.eventBus, ActivityFocusChangedEvent(hasFocus))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        launchingExternalActivity = false
+        FullscreenHelper.applyFullscreen(this)
+        hasFocus = hasWindowFocus()
+        requestAttachNoteView()
+        if (palmLockEnabled) {
+            binding.surfaceView.post {
+                if (palmLockEnabled) {
+                    TouchUtils.disableFingerTouchOnView(this, binding.surfaceView)
+                }
+            }
+        }
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(autoSaveRunnable)
+        mainHandler.removeCallbacks(hideShapeBadgeRunnable)
+        mainHandler.removeCallbacks(penAwayFallbackRunnable)
+        flushSaveBlockingIfDirty()
+        notebook?.let { nb ->
+            OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, pages.size)
+        }
+        triggerAutoExportPdfIfNeeded()
+        TouchUtils.enableFingerTouch(this)
+        runOnPenThread { it.releaseRawSession() }
+        super.onPause()
+    }
+
+    private fun triggerAutoExportPdfIfNeeded() {
+        val nb = notebook ?: return
+        if (!notebookModifiedThisSession || !StorageSettings.isAutoExportPdfEnabled(this)) return
+        val treeUri = StorageSettings.getPdfExportFolderUri(this) ?: return
+        notebookModifiedThisSession = false
+        val appCtx = applicationContext
+        val w = penManager.canvasWidth
+        val h = penManager.canvasHeight
+        ioExecutor.execute {
+            runCatching {
+                NoteExporter.exportNotebookPdfToTree(
+                    context = appCtx,
+                    repository = repository,
+                    notebookId = nb.id,
+                    notebookTitle = nb.title,
+                    fallbackWidthPx = w,
+                    fallbackHeightPx = h,
+                    treeUri = treeUri,
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(autoSaveRunnable)
+        mainHandler.removeCallbacks(hideShapeBadgeRunnable)
+        mainHandler.removeCallbacks(penAwayFallbackRunnable)
+        flushSaveBlockingIfDirty()
+        TouchUtils.enableFingerTouch(this)
+        penManager.destroy()
+        penBundle.resetToolToBrushOnSessionEnd()
+        surfaceChangedFilter.dispose()
+        deviceReceiver.enable(this, false)
+        setNeedReceiveFloatButtonTouchStatus(false)
+        EventBusUtils.ensureUnregister(penManager.eventBus, this)
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (isStylusEvent(ev)) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER,
+                MotionEvent.ACTION_HOVER_MOVE,
+                -> {
+                    mainHandler.removeCallbacks(penAwayFallbackRunnable)
+                    updatePenProximity(PenProximityState.NEAR)
+                    mainHandler.postDelayed(penAwayFallbackRunnable, 650L)
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    mainHandler.removeCallbacks(penAwayFallbackRunnable)
+                    mainHandler.postDelayed(penAwayFallbackRunnable, 60L)
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (isStylusEvent(ev)) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_MOVE,
+                -> {
+                    mainHandler.removeCallbacks(penAwayFallbackRunnable)
+                    updatePenProximity(PenProximityState.DOWN)
+                }
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL,
+                -> {
+                    mainHandler.removeCallbacks(penAwayFallbackRunnable)
+                    updatePenProximity(PenProximityState.NEAR)
+                    mainHandler.postDelayed(penAwayFallbackRunnable, 280L)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isStylusEvent(ev: MotionEvent): Boolean {
+        if (ev.isFromSource(InputDevice.SOURCE_STYLUS)) return true
+        for (i in 0 until ev.pointerCount) {
+            val t = ev.getToolType(i)
+            if (t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER) return true
+        }
+        return false
+    }
+
+    private fun updatePenProximity(next: PenProximityState) {
+        if (penProximityState == next) return
+        penProximityState = next
+        syncPenProximityUi()
+    }
+
+    private fun syncPenProximityUi() {
+        if (!showPenProximityIndicator) {
+            binding.txtPenProximity.visibility = View.GONE
+            return
+        }
+        binding.txtPenProximity.visibility = View.VISIBLE
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val padH = (9 * resources.displayMetrics.density).toInt()
+        when (penProximityState) {
+            PenProximityState.AWAY -> {
+                binding.txtPenProximity.text = "PEN: AWAY"
+                binding.txtPenProximity.setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                binding.txtPenProximity.setTextColor(black)
+            }
+            PenProximityState.NEAR -> {
+                binding.txtPenProximity.text = "PEN: NEAR"
+                binding.txtPenProximity.setBackgroundResource(R.drawable.bg_island_active)
+                binding.txtPenProximity.setTextColor(white)
+            }
+            PenProximityState.DOWN -> {
+                binding.txtPenProximity.text = "PEN: DOWN"
+                binding.txtPenProximity.setBackgroundResource(R.drawable.bg_island_active)
+                binding.txtPenProximity.setTextColor(white)
+            }
+        }
+        binding.txtPenProximity.setPadding(padH, 0, padH, 0)
+        binding.txtPenProximity.invalidate()
+        runCatching { EpdController.invalidate(binding.txtPenProximity, UpdateMode.DU) }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            sidebarOpen -> closeNotebooksSidebar(resumeDrawing = true)
+            lassoMode -> exitLassoMode()
+            zenFullscreen -> setZenFullscreen(false)
+            else -> super.onBackPressed()
+        }
+    }
+
+    private fun initGestureDetector() {
+        gestureDetector = CanvasGestureDetector(object : CanvasGestureDetector.Callbacks {
+            override fun getViewport(): ViewportState = penManager.viewportState
+
+            override fun getCanvasSize(): Pair<Float, Float> {
+                return surfaceView.width.toFloat() to surfaceView.height.toFloat()
+            }
+
+            override fun onTwoFingerDoubleTap() {
+                if (!lassoMode && !dialogOverlayShowing) {
+                    performUndo()
+                }
+            }
+
+            override fun onThreeFingerDoubleTap() {
+                if (!lassoMode && !dialogOverlayShowing) {
+                    performRedo()
+                }
+            }
+
+            override fun onViewportGestureStart(baseViewport: ViewportState) {
+                if (lassoMode || dialogOverlayShowing) return
+                viewportGestureActive = true
+                gestureBaseViewport = baseViewport
+                lastPreviewPostMs = 0L
+                runOnPenThread { pm ->
+                    pm.setRawDrawingEnabled(false)
+                }
+                runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
+            }
+
+            override fun onViewportGestureUpdate(newViewport: ViewportState) {
+                if (!viewportGestureActive) return
+                val now = System.currentTimeMillis()
+                if (now - lastPreviewPostMs < 24L) return
+                lastPreviewPostMs = now
+                val base = gestureBaseViewport
+                runOnPenThread { pm ->
+                    pm.previewViewportOnScreen(base, newViewport)
+                }
+                syncZoomPill(newViewport)
+            }
+
+            override fun onViewportGestureEnd(finalViewport: ViewportState) {
+                if (!viewportGestureActive) return
+                viewportGestureActive = false
+                runCatching { EpdController.clearTransientUpdate(true) }
+                penManager.createObservable()
+                    .map { pm ->
+                        pm.commitViewportAndRender(finalViewport)
+                        pm
+                    }
+                    .subscribe({
+                        mainHandler.post {
+                            syncZoomPill(penManager.viewportState)
+                            resumeAfterToolSwitch()
+                        }
+                    }, { it.printStackTrace() })
+            }
+
+            override fun onSwipeNextPage() {
+                if (lassoMode || dialogOverlayShowing) return
+                if (currentPageIdx < pages.lastIndex) {
+                    switchToPage(currentPageIdx + 1)
+                } else {
+                    addNewPageAndSwitch(showToast = true)
+                }
+            }
+
+            override fun onSwipePrevPage() {
+                if (lassoMode || dialogOverlayShowing) return
+                if (currentPageIdx > 0) {
+                    switchToPage(currentPageIdx - 1)
+                }
+            }
+        })
+    }
+
+    private fun initSurfaceView() {
+        subscribeSurfaceChanged()
+        val surfaceCallback = object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {}
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                surfaceChangedFilter.onNext(true)
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                runOnPenThread { it.releaseRawSession() }
+            }
+        }
+        val holder = surfaceView.holder
+        holder.setFormat(PixelFormat.TRANSLUCENT)
+        holder.addCallback(surfaceCallback)
+    }
+
+    private fun initListeners() {
+        surfaceView.setOnTouchListener { _, event ->
+            if (lassoMode) true else gestureDetector.onTouchEvent(event)
+        }
+
+        binding.btnBack.setOnClickListener { finish() }
+        binding.btnNotebooksSidebar.setOnClickListener {
+            if (sidebarOpen) {
+                closeNotebooksSidebar(resumeDrawing = true)
+            } else {
+                openNotebooksSidebar()
+            }
+        }
+        binding.btnSidebarClose.setOnClickListener { closeNotebooksSidebar(resumeDrawing = true) }
+        binding.sidebarScrim.setOnClickListener { closeNotebooksSidebar(resumeDrawing = true) }
+        binding.btnSidebarFolderUp.setOnClickListener {
+            sidebarActiveFolder = null
+            populateNotebooksSidebar()
+        }
+        binding.btnSidebarNewNote.setOnClickListener { showCreateNotebookFromSidebarDialog() }
+        binding.btnUndo.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            performUndo()
+        }
+        binding.btnRedo.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            performRedo()
+        }
+
+        binding.btnCustomizeToolbar.setOnClickListener { showCustomizeTopBarDialog() }
+        binding.toolEraser.setOnClickListener { view ->
+            val wasInLasso = lassoMode
+            if (wasInLasso) {
+                lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
+                penBundle.isErasing = true
+                penBundle.currentEraseType = penBundle.lastEraseType
+                exitLassoMode()
+                return@setOnClickListener
+            }
+            if (penBundle.isErasing) {
+                if (SystemClock.uptimeMillis() - lastPenSwitchUptimeMs >= 350L) {
+                    showEraseSettingPopup(view)
+                }
+            } else {
+                lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
+                selectEraserTool()
+            }
+        }
+        binding.toolLasso.setOnClickListener {
+            if (lassoMode) {
+                exitLassoMode()
+            } else {
+                enterLassoMode(null)
+            }
+        }
+
+        binding.btnInsertImage.setOnClickListener { showInsertImageMenu() }
+        binding.btnPdfSnip.setOnClickListener { handlePdfSnipButton() }
+        binding.btnZoomReset.setOnClickListener { resetViewportTo100() }
+        binding.btnPageIndicatorContainer.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            launchFullScreenPageOverview()
+        }
+        binding.btnPalmLock.setOnClickListener { togglePalmLock() }
+        binding.btnRefresh.setOnClickListener { performFullRefresh() }
+        binding.btnExport.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            showExportDialog()
+        }
+        binding.btnSettings.setOnClickListener { showBooxSettingsDialog() }
+        binding.btnZenFullscreen.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            setZenFullscreen(true)
+        }
+        binding.btnExitZen.setOnClickListener { setZenFullscreen(false) }
+
+        // Unified Lasso Action Bar listeners
+        binding.btnLassoColorBlack.setOnClickListener {
+            binding.lassoOverlay.recolorSelectedStrokes(ToolbarConfig.COLOR_BLACK)
+        }
+        binding.btnLassoColorGray.setOnClickListener {
+            binding.lassoOverlay.recolorSelectedStrokes(ToolbarConfig.COLOR_DARK_GRAY)
+        }
+        binding.btnLassoColorBlue.setOnClickListener {
+            binding.lassoOverlay.recolorSelectedStrokes(ToolbarConfig.COLOR_BLUE)
+        }
+        binding.btnLassoColorRed.setOnClickListener {
+            binding.lassoOverlay.recolorSelectedStrokes(ToolbarConfig.COLOR_RED)
+        }
+        binding.btnLassoCrop.setOnClickListener { launchCropForSelectedImage() }
+        binding.btnLassoDuplicate.setOnClickListener {
+            binding.lassoOverlay.duplicateSelection { srcFile ->
+                repository.copyImageToStorage(srcFile)
+            }
+            refreshLassoActionBarOnEink()
+        }
+        binding.btnLassoCopy.setOnClickListener {
+            if (binding.lassoOverlay.copySelectionToClipboard()) {
+                binding.btnLassoPaste.visibility = View.VISIBLE
+                refreshLassoActionBarOnEink()
+                Toast.makeText(
+                    this,
+                    "Copied ${LassoClipboard.summary()} — tap Paste on any page or notebook",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        binding.btnLassoPaste.setOnClickListener {
+            pasteLassoClipboard()
+        }
+        binding.btnLassoDelete.setOnClickListener {
+            binding.lassoOverlay.deleteSelection()
+        }
+        binding.btnLassoDone.setOnClickListener { exitLassoMode() }
+
+        binding.lassoOverlay.onSelectionChanged = { summary ->
+            updateLassoActionBar(summary)
+        }
+        binding.lassoOverlay.onDeselectedToDrawLoop = {
+            if (lassoMode) {
+                armHardwareLassoDash()
+            }
+        }
+        binding.lassoOverlay.onOutsideTapExitToNormal = {
+            if (lassoMode) {
+                exitLassoMode()
+            }
+        }
+        binding.lassoOverlay.onHardwareDragStart = { unselShapes, unselImgs, selShapes, selImgs, selBounds ->
+            pendingLassoDragBounds.set(null)
+            lassoDragBlitInFlight.set(false)
+            lastLassoBlitDispatchMs = 0L
+            runOnPenThread { pm ->
+                pm.beginLassoDragPreview(unselShapes, unselImgs, selShapes, selImgs, selBounds)
+            }
+        }
+        binding.lassoOverlay.onHardwareDragMove = { currentBounds ->
+            pendingLassoDragBounds.set(RectF(currentBounds))
+            dispatchNextLassoDragBlit()
+        }
+        binding.lassoOverlay.onHardwareDragEnd = {
+            pendingLassoDragBounds.set(null)
+            runOnPenThread { pm ->
+                pm.endLassoDragPreview()
+            }
+        }
+        binding.lassoOverlay.onMutationCommitted = { updatedShapes, updatedImages, shapesChanged, deletedImages ->
+            val nb = notebook
+            notebookModifiedThisSession = true
+            currentPageImages = updatedImages.toMutableList()
+            if (nb != null) {
+                ioExecutor.execute {
+                    for (del in deletedImages) {
+                        repository.deletePageImage(nb.id, del)
+                    }
+                    for (img in updatedImages) {
+                        repository.upsertPageImage(nb.id, img)
+                    }
+                }
+            }
+            runOnPenThread { pm ->
+                pm.applyLassoMutationAndRender(updatedShapes, updatedImages, shapesChanged)
+            }
+        }
+    }
+
+    // ---- Customizable Top Bar & Dynamic Multi-Pen Slots ----
+
+    private fun rebuildPenSlotsUi() {
+        binding.penSlotsContainer.removeAllViews()
+        penSlotViews.clear()
+
+        if (toolbarConfig.penSlots.none { it.id == activePenSlotId }) {
+            val fallback = toolbarConfig.penSlots.first()
+            activePenSlotId = fallback.id
+            applyPenSlotToBundle(fallback)
+        }
+
+        for (slot in toolbarConfig.penSlots) {
+            val itemBinding = ItemTopBarPenSlotBinding.inflate(layoutInflater, binding.penSlotsContainer, false)
+            val shapeMeta = ShapeType.find(slot.shapeType)
+            itemBinding.slotIcon.setImageResource(shapeMeta.iconResId)
+            itemBinding.slotWidth.text = ToolbarConfig.formatWidthBadge(slot.widthMm)
+            itemBinding.slotRoot.contentDescription = ToolbarConfig.slotSummary(slot)
+            itemBinding.slotRoot.setOnClickListener { selectPenSlot(slot, it) }
+            itemBinding.slotRoot.setOnLongClickListener {
+                showPenSlotContextMenu(slot, it)
+                true
+            }
+            binding.penSlotsContainer.addView(itemBinding.root)
+            penSlotViews[slot.id] = itemBinding
+        }
+
+        val undoVis = if (toolbarConfig.showUndoRedo) View.VISIBLE else View.GONE
+        binding.btnUndo.visibility = undoVis
+        binding.btnRedo.visibility = undoVis
+        binding.dividerUndo.visibility = undoVis
+        binding.toolLasso.visibility = if (toolbarConfig.showLasso) View.VISIBLE else View.GONE
+        binding.btnInsertImage.visibility = if (toolbarConfig.showImage) View.VISIBLE else View.GONE
+        binding.btnPdfSnip.visibility = if (toolbarConfig.showSnip) View.VISIBLE else View.GONE
+        binding.btnPalmLock.visibility = if (toolbarConfig.showPalmLock) View.VISIBLE else View.GONE
+        binding.btnRefresh.visibility = if (toolbarConfig.showRefresh) View.VISIBLE else View.GONE
+
+        syncToolButtons()
+    }
+
+    private fun selectPenSlot(slot: PenSlot, anchor: View) {
+        val wasInLasso = lassoMode
+        val wasErasing = penBundle.isErasing
+        val alreadyOnThisPen = !wasInLasso && !wasErasing && activePenSlotId == slot.id
+
+        if (alreadyOnThisPen) {
+            if (SystemClock.uptimeMillis() - lastPenSwitchUptimeMs >= 350L) {
+                showPenSettingPopup(anchor)
+            }
+            return
+        }
+
+        lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
+        activePenSlotId = slot.id
+        penBundle.isErasing = false
+        applyPenSlotToBundle(slot)
+        saveUserPrefs()
+
+        if (wasInLasso) {
+            exitLassoMode()
+            return
+        }
+
+        syncToolButtons()
+
+        if (wasErasing) {
+            applyToolSwitch()
+        } else {
+            // Release raw overlay briefly (~40ms) so Choreographer flushes the Top Bar highlight
+            // to the E-Ink screen cleanly before re-arming hardware raw drawing with the new pen!
+            penManager.createObservable()
+                .map { pm ->
+                    pm.setRawDrawingRenderEnabled(false)
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        refreshTopBarOnEink()
+                        mainHandler.postDelayed({
+                            if (!lassoMode && !penBundle.isErasing && isWindowClearForRawInput()) {
+                                runOnPenThread { pm -> pm.applyErasePenParams() }
+                            }
+                        }, 40L)
+                    }
+                }, { it.printStackTrace() })
+        }
+    }
+
+    private fun showPenSlotContextMenu(slot: PenSlot, anchor: View) {
+        val idx = toolbarConfig.penSlots.indexOfFirst { it.id == slot.id }
+        val options = mutableListOf(
+            "Edit Pen Style & Width...",
+            "Duplicate This Pen Slot",
+        )
+        if (idx > 0) options += "Move Left"
+        if (idx >= 0 && idx < toolbarConfig.penSlots.lastIndex) options += "Move Right"
+        if (toolbarConfig.penSlots.size > 1) options += "Remove from Top Bar"
+        options += "Customize Top Bar..."
+
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle(ToolbarConfig.slotSummary(slot))
+                .setItems(options.toTypedArray()) { _, which ->
+                    when (options[which]) {
+                        "Edit Pen Style & Width..." -> {
+                            activePenSlotId = slot.id
+                            penBundle.isErasing = false
+                            applyPenSlotToBundle(slot)
+                            saveUserPrefs()
+                            syncToolButtons()
+                            runOnPenThread { it.applyErasePenParams() }
+                            mainHandler.postDelayed({ showPenSettingPopup(anchor) }, 120L)
+                        }
+                        "Duplicate This Pen Slot" -> {
+                            val res = toolbarConfig.duplicatePenSlot(slot.id)
+                            if (res != null) {
+                                toolbarConfig = res.first
+                                activePenSlotId = res.second.id
+                                penBundle.isErasing = false
+                                applyPenSlotToBundle(res.second)
+                                saveUserPrefs()
+                                rebuildPenSlotsUi()
+                                runOnPenThread { it.applyErasePenParams() }
+                                Toast.makeText(this, "Added duplicate pen slot", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(this, "Maximum ${ToolbarConfig.MAX_PEN_SLOTS} pen slots reached", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        "Move Left" -> {
+                            toolbarConfig = toolbarConfig.movePenSlot(slot.id, -1)
+                            saveUserPrefs()
+                            rebuildPenSlotsUi()
+                        }
+                        "Move Right" -> {
+                            toolbarConfig = toolbarConfig.movePenSlot(slot.id, 1)
+                            saveUserPrefs()
+                            rebuildPenSlotsUi()
+                        }
+                        "Remove from Top Bar" -> {
+                            toolbarConfig = toolbarConfig.removePenSlot(slot.id)
+                            val active = toolbarConfig.findSlot(activePenSlotId)
+                            activePenSlotId = active.id
+                            applyPenSlotToBundle(active)
+                            saveUserPrefs()
+                            rebuildPenSlotsUi()
+                            runOnPenThread { it.applyErasePenParams() }
+                        }
+                        "Customize Top Bar..." -> showCustomizeTopBarDialog()
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun showCustomizeTopBarDialog() {
+        val options = arrayOf(
+            "+ Add Pen Slot (Allows Multiple of Same Type)...",
+            "Manage / Reorder / Remove Pens (${toolbarConfig.penSlots.size})...",
+            "Show / Hide Top Bar Buttons...",
+            "Reset Top Bar to Default",
+        )
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Customize Top Bar")
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> showAddPenSlotDialog()
+                        1 -> showManagePenSlotsDialog()
+                        2 -> showToggleToolbarButtonsDialog()
+                        3 -> {
+                            toolbarConfig = ToolbarConfig.defaultConfig()
+                            val first = toolbarConfig.penSlots.first()
+                            activePenSlotId = first.id
+                            penBundle.isErasing = false
+                            applyPenSlotToBundle(first)
+                            saveUserPrefs()
+                            rebuildPenSlotsUi()
+                            runOnPenThread { it.applyErasePenParams() }
+                            Toast.makeText(this, "Top Bar reset to default", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                .setNegativeButton("Close", null),
+        )
+    }
+
+    private fun showAddPenSlotDialog() {
+        if (toolbarConfig.penSlots.size >= ToolbarConfig.MAX_PEN_SLOTS) {
+            Toast.makeText(this, "Maximum ${ToolbarConfig.MAX_PEN_SLOTS} pen slots reached", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val types = ShapeType.values()
+        val labels = types.map { getString(it.textResId) }.toTypedArray()
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Add Pen to Top Bar")
+                .setItems(labels) { _, which ->
+                    val chosen = types[which]
+                    val (updated, created) = toolbarConfig.addPenSlot(chosen.value)
+                    toolbarConfig = updated
+                    lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
+                    activePenSlotId = created.id
+                    penBundle.isErasing = false
+                    applyPenSlotToBundle(created)
+                    saveUserPrefs()
+                    rebuildPenSlotsUi()
+                    runOnPenThread { it.applyErasePenParams() }
+                    Toast.makeText(this, "Added ${ToolbarConfig.shapeTypeName(created.shapeType)} — tap again to edit settings", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun showManagePenSlotsDialog() {
+        val slots = toolbarConfig.penSlots
+        val labels = slots.mapIndexed { idx, s ->
+            val mark = if (s.id == activePenSlotId) "  ★" else ""
+            "${idx + 1}. ${ToolbarConfig.slotSummary(s)}$mark"
+        }.toTypedArray()
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Top Bar Pen Slots (Tap to Edit or Remove)")
+                .setItems(labels) { _, which ->
+                    val slot = slots[which]
+                    val anchor = penSlotViews[slot.id]?.root ?: binding.btnCustomizeToolbar
+                    showPenSlotContextMenu(slot, anchor)
+                }
+                .setPositiveButton("+ Add Pen") { _, _ -> showAddPenSlotDialog() }
+                .setNegativeButton("Done", null),
+        )
+    }
+
+    private fun showToggleToolbarButtonsDialog() {
+        val labels = arrayOf(
+            "Undo / Redo",
+            "Lasso Tool",
+            "Insert Image",
+            "Partial Screenshot / Snip",
+            "Palm Lock",
+            "Full Refresh",
+        )
+        val checked = booleanArrayOf(
+            toolbarConfig.showUndoRedo,
+            toolbarConfig.showLasso,
+            toolbarConfig.showImage,
+            toolbarConfig.showSnip,
+            toolbarConfig.showPalmLock,
+            toolbarConfig.showRefresh,
+        )
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Top Bar Utility Buttons")
+                .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                    checked[which] = isChecked
+                }
+                .setPositiveButton("Save") { _, _ ->
+                    toolbarConfig = toolbarConfig.copy(
+                        showUndoRedo = checked[0],
+                        showLasso = checked[1],
+                        showImage = checked[2],
+                        showSnip = checked[3],
+                        showPalmLock = checked[4],
+                        showRefresh = checked[5],
+                    )
+                    saveUserPrefs()
+                    rebuildPenSlotsUi()
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun resetViewportTo100() {
+        penManager.createObservable()
+            .map { pm ->
+                pm.commitViewportAndRender(ViewportState.IDENTITY)
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    syncZoomPill(ViewportState.IDENTITY)
+                    if (!lassoMode) {
+                        resumeAfterToolSwitch()
+                    }
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun setZenFullscreen(enabled: Boolean) {
+        if (zenFullscreen == enabled) return
+        zenFullscreen = enabled
+        val barsVis = if (enabled) View.GONE else View.VISIBLE
+        binding.topBar.visibility = barsVis
+        binding.btnExitZen.visibility = if (enabled) View.VISIBLE else View.GONE
+        FullscreenHelper.applyFullscreen(this)
+        binding.surfaceView.post { surfaceChangedFilter.onNext(true) }
+    }
+
+    private fun selectEraserTool() {
+        if (lassoMode) exitLassoMode()
+        penBundle.isErasing = true
+        penBundle.currentEraseType = penBundle.lastEraseType
+        syncToolButtons()
+        applyToolSwitch()
+    }
+
+    private fun showPenSettingPopup(anchor: View) {
+        val popup = PenSettingPopup(this).setOnChanged {
+            toolbarConfig = toolbarConfig.updatePenSlot(
+                slotId = activePenSlotId,
+                shapeType = penBundle.currentShapeType,
+                widthMm = penBundle.currentStrokeWidth,
+                color = penBundle.currentStrokeColor,
+                texture = penBundle.currentTexture,
+            )
+            saveUserPrefs()
+            rebuildPenSlotsUi()
+        }
+        popup.showAsDropDown(anchor, 0, 6, Gravity.NO_GRAVITY)
+    }
+
+    private fun showEraseSettingPopup(anchor: View) {
+        val popup = EraseSettingPopup(this)
+            .setPenBundle(penBundle)
+            .setOnChanged {
+                syncToolButtons()
+                if (penBundle.isEraseTool) {
+                    applyToolSwitch()
+                } else {
+                    refreshScreen()
+                }
+            }
+        popup.showAsDropDown(anchor, 0, 6, Gravity.NO_GRAVITY)
+    }
+
+    // ---- Unified Hardware-Speed Lasso Mode (Strokes + Images: Move, Resize, Crop, Recolor, Duplicate, Copy/Paste, Delete) ----
+
+    private fun enterLassoMode(preselectImageId: String?) {
+        lassoMode = true
+        syncToolButtons()
+        penManager.createObservable()
+            .map { pm -> pm.snapshotShapesForSave() }
+            .subscribe({ shapes ->
+                mainHandler.post {
+                    if (!lassoMode) return@post
+                    binding.lassoActionBar.visibility = View.VISIBLE
+                    binding.lassoOverlay.loadPageData(
+                        shapes = shapes,
+                        images = currentPageImages,
+                        currentViewport = penManager.viewportState,
+                        preselectImageId = preselectImageId,
+                    )
+                    if (preselectImageId != null) {
+                        disarmHardwareLassoDashAndPauseRaw()
+                    } else {
+                        binding.lassoActionBar.post {
+                            if (lassoMode && binding.lassoOverlay.visibility != View.VISIBLE) {
+                                armHardwareLassoDash()
+                            }
+                        }
+                    }
+                    refreshLassoActionBarOnEink()
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun armHardwareLassoDash() {
+        if (!lassoMode) return
+        binding.lassoOverlay.visibility = View.GONE
+        drawEraseHandler?.setLassoDashMode(true)
+        val excludes = computeLassoExcludeRects()
+        runOnPenThread { pm ->
+            pm.applyLassoDashParams(excludes)
+        }
+        refreshLassoActionBarOnEink()
+    }
+
+    private fun disarmHardwareLassoDashAndPauseRaw() {
+        drawEraseHandler?.setLassoDashMode(false)
+        pauseRawDrawing()
+    }
+
+    private fun dispatchNextLassoDragBlit() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastLassoBlitDispatchMs < 26L && lassoDragBlitInFlight.get()) return
+        if (!lassoDragBlitInFlight.compareAndSet(false, true)) return
+        val bounds = pendingLassoDragBounds.getAndSet(null)
+        if (bounds == null) {
+            lassoDragBlitInFlight.set(false)
+            return
+        }
+        lastLassoBlitDispatchMs = now
+        penManager.createObservable()
+            .map { pm ->
+                pm.updateLassoDragPreview(bounds)
+                pm
+            }
+            .subscribe({
+                lassoDragBlitInFlight.set(false)
+                if (pendingLassoDragBounds.get() != null) {
+                    dispatchNextLassoDragBlit()
+                }
+            }, {
+                lassoDragBlitInFlight.set(false)
+                it.printStackTrace()
+            })
+    }
+
+    private fun computeLassoExcludeRects(): List<Rect> {
+        val list = mutableListOf<Rect>()
+        if (binding.lassoActionBar.visibility == View.VISIBLE) {
+            val halo = (8 * resources.displayMetrics.density).toInt()
+            val rootW = binding.surfaceViewRoot.width.takeIf { it > 0 } ?: surfaceView.width
+            val rootH = binding.surfaceViewRoot.height.takeIf { it > 0 } ?: surfaceView.height
+            val bar = binding.lassoActionBar
+            if (bar.width > 0 && bar.height > 0) {
+                val left = (bar.left - halo).coerceAtLeast(0)
+                val top = (bar.top - halo).coerceAtLeast(0)
+                val right = (bar.right + halo).coerceAtMost(rootW.coerceAtLeast(bar.right))
+                val bottom = (bar.bottom + halo).coerceAtMost(rootH.coerceAtLeast(bar.bottom))
+                list += Rect(left, top, right, bottom)
+            } else if (rootW > 0) {
+                val h = (64 * resources.displayMetrics.density).toInt()
+                list += Rect(0, 0, rootW, h)
+            }
+        }
+        return list
+    }
+
+    private fun onHardwareLassoLoopCompleted(touchPointList: TouchPointList) {
+        if (!lassoMode) return
+        val pagePoints = penManager.screenToPagePoints(touchPointList)
+        penManager.createObservable()
+            .map { pm ->
+                pm.clearHardwareRawOverlay()
+                pm.renderToScreen()
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    if (!lassoMode) return@post
+                    val summary = binding.lassoOverlay.applyHardwareLassoLoop(pagePoints)
+                    if (!summary.isEmpty) {
+                        disarmHardwareLassoDashAndPauseRaw()
+                        binding.lassoOverlay.invalidate()
+                        refreshLassoActionBarOnEink()
+                    } else {
+                        armHardwareLassoDash()
+                    }
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun pasteLassoClipboard() {
+        val page = pages.getOrNull(currentPageIdx) ?: return
+        if (!LassoClipboard.hasContent()) {
+            Toast.makeText(this, "Clipboard is empty — Copy a selection first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        disarmHardwareLassoDashAndPauseRaw()
+        val w = penManager.canvasWidth.takeIf { it > 0 } ?: surfaceView.width.coerceAtLeast(800)
+        val h = penManager.canvasHeight.takeIf { it > 0 } ?: surfaceView.height.coerceAtLeast(1000)
+        val pasted = binding.lassoOverlay.pasteFromClipboard(
+            pageId = page.id,
+            canvasW = w,
+            canvasH = h,
+            copyImageFile = { src -> repository.copyImageToStorage(src) },
+        )
+        if (pasted) {
+            refreshLassoActionBarOnEink()
+        }
+    }
+
+    private fun exitLassoMode() {
+        if (!lassoMode) return
+        lassoMode = false
+        drawEraseHandler?.setLassoDashMode(false)
+        binding.lassoOverlay.exitLassoMode()
+        binding.lassoActionBar.visibility = View.GONE
+        syncToolButtons()
+        val overlayExcludeView = if (zenFullscreen && binding.btnExitZen.visibility == View.VISIBLE) {
+            binding.btnExitZen
+        } else {
+            null
+        }
+        penManager.createObservable()
+            .map { pm ->
+                pm.clearHardwareRawOverlay()
+                pm.restoreNormalExcludeRect(overlayExcludeView)
+                pm.applyCurrentPenState()
+                pm.renderToScreen()
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    refreshTopBarOnEink()
+                    resumeAfterToolSwitch()
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun updateLassoActionBar(summary: LassoOverlayView.SelectionSummary) {
+        val hasClip = LassoClipboard.hasContent()
+        binding.btnLassoPaste.visibility = if (hasClip) View.VISIBLE else View.GONE
+
+        if (summary.isEmpty) {
+            binding.txtLassoStatus.text = if (hasClip) {
+                "Lasso: draw loop or tap Paste"
+            } else {
+                "Lasso: draw loop or tap item"
+            }
+            binding.lassoColorGroup.visibility = View.GONE
+            binding.btnLassoCrop.visibility = View.GONE
+            binding.btnLassoDuplicate.visibility = View.GONE
+            binding.btnLassoCopy.visibility = View.GONE
+            binding.btnLassoDelete.visibility = View.GONE
+            refreshLassoActionBarOnEink()
+            return
+        }
+        binding.txtLassoStatus.text = when {
+            summary.singleSelectedImage != null -> "1 image — drag or resize corners"
+            summary.imageCount == 0 -> "${summary.strokeCount} stroke${if (summary.strokeCount == 1) "" else "s"}"
+            summary.strokeCount == 0 -> "${summary.imageCount} images"
+            else -> "${summary.strokeCount} strokes, ${summary.imageCount} img"
+        }
+        binding.lassoColorGroup.visibility = if (summary.strokeCount > 0) View.VISIBLE else View.GONE
+        binding.btnLassoCrop.visibility = if (summary.singleSelectedImage != null) View.VISIBLE else View.GONE
+        binding.btnLassoDuplicate.visibility = View.VISIBLE
+        binding.btnLassoCopy.visibility = View.VISIBLE
+        binding.btnLassoDelete.visibility = View.VISIBLE
+        refreshLassoActionBarOnEink()
+    }
+
+    private fun refreshLassoActionBarOnEink() {
+        if (binding.lassoActionBar.visibility == View.VISIBLE) {
+            binding.lassoActionBar.invalidate()
+            runCatching { EpdController.invalidate(binding.lassoActionBar, UpdateMode.DU) }
+        }
+    }
+
+    private fun launchCropForSelectedImage() {
+        val img = binding.lassoOverlay.getSelectionSummary().singleSelectedImage ?: return
+        val file = File(img.filePath)
+        if (!file.exists()) {
+            Toast.makeText(this, "Image file not found", Toast.LENGTH_SHORT).show()
+            return
+        }
+        launchingExternalActivity = true
+        disarmHardwareLassoDashAndPauseRaw()
+        val intent = Intent(this, PdfSnipActivity::class.java)
+            .putExtra(PdfSnipActivity.EXTRA_IMAGE_PATH, file.absolutePath)
+            .putExtra(PdfSnipActivity.EXTRA_TARGET_IMAGE_ID, img.id)
+            .putExtra(PdfSnipActivity.EXTRA_CONFIRM_LABEL, "Crop Image")
+            .putExtra(PdfSnipActivity.EXTRA_HINT_TEXT, "Drag box to crop image")
+            .putExtra(PdfSnipActivity.EXTRA_SAVE_TO_CLIPBOARD, false)
+        pdfSnipLauncher.launch(intent)
+    }
+
+    private fun applyCroppedImageOutsideLasso(imageId: String, newPath: String, newW: Int, newH: Int) {
+        val nb = notebook ?: return
+        val idx = currentPageImages.indexOfFirst { it.id == imageId }
+        if (idx < 0) return
+        val old = currentPageImages[idx]
+        val aspect = if (newW > 0 && newH > 0) newW.toFloat() / newH.toFloat() else (old.width / old.height.coerceAtLeast(1f))
+        val updated = old.copy(filePath = newPath, height = (old.width / aspect).coerceAtLeast(60f))
+        currentPageImages[idx] = updated
+        ioExecutor.execute { repository.upsertPageImage(nb.id, updated) }
+        val snapshot = currentPageImages.toList()
+        runOnPenThread { pm -> pm.updatePageImagesAndRender(snapshot) }
+    }
+
+    // ---- Image Insertion & Partial Screenshot / Snip (Notebook Page OR PDF) ----
+
+    private fun showInsertImageMenu() {
+        val options = mutableListOf("Insert Image from Device")
+        val hasClip = SnipClipboard.getValidSnipFile() != null
+        if (hasClip) options += "Paste Last Snip"
+        if (currentPageImages.isNotEmpty()) options += "Move / Resize / Crop Images (Lasso)"
+
+        if (options.size == 1) {
+            pickImageLauncher.launch(arrayOf("image/*"))
+            return
+        }
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Images")
+                .setItems(options.toTypedArray()) { _, which ->
+                    when (options[which]) {
+                        "Insert Image from Device" -> pickImageLauncher.launch(arrayOf("image/*"))
+                        "Paste Last Snip" -> {
+                            val clip = SnipClipboard.getValidSnipFile()
+                            if (clip != null) {
+                                ioExecutor.execute {
+                                    val copied = repository.copyImageToStorage(clip)
+                                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeFile(copied.absolutePath, opts)
+                                    mainHandler.post {
+                                        insertImageOntoCurrentPage(copied, opts.outWidth, opts.outHeight)
+                                    }
+                                }
+                            }
+                        }
+                        "Move / Resize / Crop Images (Lasso)" -> enterLassoMode(currentPageImages.lastOrNull()?.id)
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun importAndPlaceImageUri(uri: Uri) {
+        ioExecutor.execute {
+            try {
+                val savedFile = repository.importImageFromUri(uri)
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(savedFile.absolutePath, opts)
+                mainHandler.post {
+                    insertImageOntoCurrentPage(savedFile, opts.outWidth, opts.outHeight)
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                mainHandler.post {
+                    Toast.makeText(this, "Failed to import image", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun insertImageOntoCurrentPage(file: File, bmpW: Int, bmpH: Int) {
+        val nb = notebook ?: return
+        val page = pages.getOrNull(currentPageIdx) ?: return
+        val canvasW = penManager.canvasWidth.takeIf { it > 0 } ?: surfaceView.width.coerceAtLeast(800)
+        val canvasH = penManager.canvasHeight.takeIf { it > 0 } ?: surfaceView.height.coerceAtLeast(1000)
+
+        val aspect = if (bmpW > 0 && bmpH > 0) bmpW.toFloat() / bmpH.toFloat() else 1.4f
+        val targetW = (canvasW * 0.72f).coerceAtLeast(180f)
+        val targetH = (targetW / aspect).coerceAtMost(canvasH * 0.55f)
+        val finalW = targetH * aspect
+
+        val vp = penManager.viewportState
+        val centerPageX = vp.screenToPageX(canvasW * 0.5f)
+        val topPageY = vp.screenToPageY(canvasH * 0.14f)
+
+        val image = PageImage(
+            id = UUID.randomUUID().toString(),
+            pageId = page.id,
+            filePath = file.absolutePath,
+            x = (centerPageX - finalW / 2f).coerceAtLeast(16f),
+            y = topPageY.coerceAtLeast(16f),
+            width = finalW,
+            height = targetH,
+            zOrder = currentPageImages.size,
+        )
+        currentPageImages += image
+        notebookModifiedThisSession = true
+        val snapshot = currentPageImages.toList()
+        ioExecutor.execute { repository.upsertPageImage(nb.id, image) }
+        penManager.createObservable()
+            .map { pm ->
+                pm.updatePageImagesAndRender(snapshot)
+                pm
+            }
+            .subscribe({
+                mainHandler.post { enterLassoMode(image.id) }
+            }, { it.printStackTrace() })
+    }
+
+    private fun handlePdfSnipButton() {
+        if (lassoMode) exitLassoMode()
+        val nb = notebook
+        val page = pages.getOrNull(currentPageIdx)
+        val isOnPdfPage = nb != null && !nb.pdfPath.isNullOrBlank() && page != null && page.isPdfPage
+
+        val pdfNotebooks = repository.listPdfNotebooks()
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+
+        // 1. Always allow Partial Screenshot / Snip directly from the current notebook page!
+        actions += "Snip Current Notebook Page" to {
+            launchNotebookPageSnip()
+        }
+
+        // 2. If currently viewing a PDF page, offer direct 300 PPI PDF page snip
+        if (isOnPdfPage && nb != null && page != null) {
+            actions += "Snip Current PDF Page (300 PPI High-Res)" to {
+                snipAskDestination = true
+                launchPdfSnipActivity(nb.pdfPath!!, page.pdfPageIndex, "Snip Region")
+            }
+        }
+
+        // 3. Other imported PDF notebooks
+        for (p in pdfNotebooks) {
+            if (isOnPdfPage && p.id == nb?.id) continue
+            val pdfPath = p.pdfPath ?: continue
+            actions += "Snip from PDF: ${p.title} (${p.pageCount} pages)" to {
+                snipAskDestination = false
+                launchPdfSnipActivity(pdfPath, 0, "Snip & Insert")
+            }
+        }
+
+        // 4. Open any PDF file from device storage
+        actions += "Open PDF File from Device..." to {
+            pickPdfForSnipLauncher.launch(arrayOf("application/pdf"))
+        }
+
+        val labels = actions.map { it.first }.toTypedArray()
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Partial Screenshot / Snip")
+                .setItems(labels) { _, which ->
+                    actions[which].second.invoke()
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun launchNotebookPageSnip() {
+        launchingExternalActivity = true
+        pauseRawDrawing()
+        val tempFile = File(cacheDir, "notebook_page_snip_${System.currentTimeMillis()}.png")
+        Toast.makeText(this, "Capturing page...", Toast.LENGTH_SHORT).show()
+        penManager.createObservable()
+            .map { pm ->
+                pm.clearHardwareRawOverlay()
+                pm.capturePageBitmapToFile(tempFile)
+            }
+            .subscribe({ ok ->
+                mainHandler.post {
+                    if (ok && tempFile.exists()) {
+                        snipAskDestination = true
+                        val intent = Intent(this, PdfSnipActivity::class.java)
+                            .putExtra(PdfSnipActivity.EXTRA_IMAGE_PATH, tempFile.absolutePath)
+                            .putExtra(PdfSnipActivity.EXTRA_CONFIRM_LABEL, "Snip Region")
+                            .putExtra(PdfSnipActivity.EXTRA_HINT_TEXT, "Drag box on page to take partial screenshot")
+                            .putExtra(PdfSnipActivity.EXTRA_SAVE_TO_CLIPBOARD, true)
+                        pdfSnipLauncher.launch(intent)
+                    } else {
+                        launchingExternalActivity = false
+                        resumeAfterToolSwitch()
+                        Toast.makeText(this, "Could not capture notebook page", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }, {
+                it.printStackTrace()
+                mainHandler.post {
+                    launchingExternalActivity = false
+                    resumeAfterToolSwitch()
+                    Toast.makeText(this, "Could not capture notebook page", Toast.LENGTH_SHORT).show()
+                }
+            })
+    }
+
+    private fun launchPdfSnipActivity(pdfPath: String, pdfPageIdx: Int, confirmLabel: String) {
+        launchingExternalActivity = true
+        pauseRawDrawing()
+        val intent = Intent(this, PdfSnipActivity::class.java)
+            .putExtra(PdfSnipActivity.EXTRA_PDF_PATH, pdfPath)
+            .putExtra(PdfSnipActivity.EXTRA_PDF_PAGE_INDEX, pdfPageIdx)
+            .putExtra(PdfSnipActivity.EXTRA_CONFIRM_LABEL, confirmLabel)
+        pdfSnipLauncher.launch(intent)
+    }
+
+    private fun handleSnipResult(file: File, w: Int, h: Int) {
+        if (!snipAskDestination) {
+            insertImageOntoCurrentPage(file, w, h)
+            return
+        }
+
+        val options = arrayOf(
+            "Insert on Current Page",
+            "Insert on New Blank Page Here",
+            "Send to Another Notebook...",
+            "Copy to Snip Clipboard Only",
+        )
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Snip Ready")
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> insertImageOntoCurrentPage(file, w, h)
+                        1 -> {
+                            val nb = notebook ?: return@setItems
+                            saveCurrentPageAsync {
+                                ioExecutor.execute {
+                                    val newPage = repository.addPage(nb.id, PageTemplate.LINED)
+                                    mainHandler.post {
+                                        pages += newPage
+                                        currentPageIdx = pages.lastIndex
+                                        syncPageHeaderUi()
+                                        loadPageIntoCanvas(newPage) {
+                                            insertImageOntoCurrentPage(file, w, h)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        2 -> showSendSnipToNotebookDialog(file, w, h)
+                        3 -> Toast.makeText(this, "Snip copied — paste from Image menu in any note", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("Close", null),
+        )
+    }
+
+    private fun showSendSnipToNotebookDialog(file: File, w: Int, h: Int) {
+        val allNotes = repository.listNotebooks(null).filter { it.id != notebook?.id }
+        val names = mutableListOf("+ New Lined Notebook for This Snip")
+        allNotes.forEach { names += it.title }
+
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Paste Snip Into Notebook")
+                .setItems(names.toTypedArray()) { _, which ->
+                    ioExecutor.execute {
+                        val targetNb = if (which == 0) {
+                            repository.createNotebook("${notebook?.title ?: "Note"} Snips", notebook?.folderId, PageTemplate.LINED)
+                        } else {
+                            allNotes[which - 1]
+                        }
+                        val targetPages = repository.listPages(targetNb.id)
+                        val targetPage = targetPages.lastOrNull() ?: repository.addPage(targetNb.id, targetNb.defaultTemplate)
+                        val copied = repository.copyImageToStorage(file)
+                        val aspect = if (w > 0 && h > 0) w.toFloat() / h.toFloat() else 1.5f
+                        val canvasW = penManager.canvasWidth.takeIf { it > 0 } ?: 1800
+                        val targetW = canvasW * 0.78f
+                        val targetH = (targetW / aspect).coerceAtMost(1100f)
+                        val img = PageImage(
+                            id = UUID.randomUUID().toString(),
+                            pageId = targetPage.id,
+                            filePath = copied.absolutePath,
+                            x = (canvasW - targetH * aspect) / 2f,
+                            y = 60f,
+                            width = targetH * aspect,
+                            height = targetH,
+                            zOrder = repository.listPageImages(targetPage.id).size,
+                        )
+                        repository.upsertPageImage(targetNb.id, img)
+                        mainHandler.post {
+                            Toast.makeText(this, "Snip added to \"${targetNb.title}\"", Toast.LENGTH_SHORT).show()
+                            val openIntent = Intent(this, NoteEditorActivity::class.java)
+                                .putExtra(EXTRA_NOTEBOOK_ID, targetNb.id)
+                                .putExtra(EXTRA_PAGE_INDEX, (targetPages.size - 1).coerceAtLeast(0))
+                            startActivity(openIntent)
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    // ---- Surface & Page Loading ----
+
+    private fun subscribeSurfaceChanged() {
+        surfaceChangedFilter.dispose()
+        surfaceChangedFilter.subscribeThrottleLast(250) {
+            renderToSurfaceView()
+        }
+    }
+
+    private fun requestAttachNoteView() {
+        if (surfaceView.width > 0 && surfaceView.height > 0) {
+            surfaceChangedFilter.onNext(true)
+        }
+    }
+
+    private fun renderToSurfaceView() {
+        Log.d(TAG, "renderToSurfaceView")
+        val activePage = pages.getOrNull(currentPageIdx)
+        val nb = notebook
+        if (activePage != null) {
+            penManager.pageTemplate = activePage.template
+            penManager.setPdfBackground(nb?.pdfPath, activePage.pdfPageIndex)
+        }
+        val overlayExcludeView = if (zenFullscreen && binding.btnExitZen.visibility == View.VISIBLE) {
+            binding.btnExitZen
+        } else {
+            null
+        }
+        getRxManager().enqueue(
+            AttachNoteViewRequest(penManager)
+                .setHostView(surfaceView)
+                .setFloatMenuLayout(overlayExcludeView)
+                .setCallback(getRawInputCallback()),
+            object : RxCallback<AttachNoteViewRequest>() {
+                override fun onNext(@NonNull request: AttachNoteViewRequest) {
+                    if (!initialPageLoaded && activePage != null) {
+                        initialPageLoaded = true
+                        loadPageIntoCanvas(activePage, null)
+                    } else if (lassoMode) {
+                        if (binding.lassoOverlay.visibility == View.VISIBLE) {
+                            runOnPenThread { pm ->
+                                pm.setRawDrawingRenderEnabled(false)
+                                pm.setRawInputReaderEnable(false)
+                                pm.renderToScreen()
+                            }
+                        } else {
+                            mainHandler.post { armHardwareLassoDash() }
+                        }
+                    } else {
+                        applyCurrentPenStateToScreen()
+                    }
+                    if (palmLockEnabled) {
+                        TouchUtils.disableFingerTouchOnView(this@NoteEditorActivity, surfaceView)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun loadPageIntoCanvas(page: PageRecord, onLoadedMainThread: (() -> Unit)?) {
+        val pdfPath = notebook?.pdfPath
+        ioExecutor.execute {
+            val shapes = repository.loadPageShapes(page.id)
+            val images = repository.listPageImages(page.id)
+            penManager.createObservable()
+                .map { pm ->
+                    pm.loadPageContent(shapes, page.template, pdfPath, page.pdfPageIndex, images)
+                    pm.applyCurrentPenState()
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        currentPageImages = images.toMutableList()
+                        currentPageDirty = false
+                        syncPageHeaderUi()
+                        syncZoomPill(ViewportState.IDENTITY)
+                        if (!lassoMode) {
+                            resumeAfterToolSwitch()
+                        }
+                        onLoadedMainThread?.invoke()
+                    }
+                }, { it.printStackTrace() })
+        }
+    }
+
+    private fun switchToPage(targetIdx: Int) {
+        if (targetIdx !in pages.indices || targetIdx == currentPageIdx) return
+        if (lassoMode) exitLassoMode()
+        saveCurrentPageAsync {
+            currentPageIdx = targetIdx
+            val target = pages[currentPageIdx]
+            syncPageHeaderUi()
+            loadPageIntoCanvas(target, null)
+        }
+    }
+
+    private fun addNewPageAndSwitch(showToast: Boolean = false) {
+        val nb = notebook ?: return
+        if (lassoMode) exitLassoMode()
+        val template = if (nb.isPdfNotebook) {
+            PageTemplate.LINED
+        } else {
+            pages.getOrNull(currentPageIdx)?.template ?: nb.defaultTemplate
+        }
+        saveCurrentPageAsync {
+            ioExecutor.execute {
+                val created = repository.addPage(nb.id, template)
+                mainHandler.post {
+                    pages += created
+                    currentPageIdx = pages.lastIndex
+                    if (showToast) {
+                        Toast.makeText(this, "Added page ${pages.size}", Toast.LENGTH_SHORT).show()
+                    }
+                    syncPageHeaderUi()
+                    loadPageIntoCanvas(created, null)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAutoSave() {
+        mainHandler.removeCallbacks(autoSaveRunnable)
+        mainHandler.postDelayed(autoSaveRunnable, AUTO_SAVE_DELAY_MS)
+    }
+
+    private fun saveCurrentPageAsync(onSavedMainThread: (() -> Unit)?) {
+        val nb = notebook
+        val pageIdx = currentPageIdx
+        val page = pages.getOrNull(pageIdx)
+        if (nb == null || page == null || !currentPageDirty) {
+            onSavedMainThread?.invoke()
+            return
+        }
+        val pageId = page.id
+        val nbId = nb.id
+        penManager.createObservable()
+            .map { pm ->
+                Triple(pm.snapshotShapesForSave(), pm.canvasWidth, pm.canvasHeight)
+            }
+            .subscribe({ (shapes, w, h) ->
+                currentPageDirty = false
+                val now = System.currentTimeMillis()
+                if (pageIdx in pages.indices && pages[pageIdx].id == pageId) {
+                    pages[pageIdx] = pages[pageIdx].copy(updatedAt = now, widthPx = w, heightPx = h)
+                }
+                ioExecutor.execute {
+                    repository.savePageShapes(nbId, pageId, shapes, w, h)
+                    NotebookThumbnailCache.invalidateNotebook(this, nbId)
+                    if (onSavedMainThread != null) {
+                        mainHandler.post(onSavedMainThread)
+                    }
+                }
+            }, {
+                it.printStackTrace()
+                if (onSavedMainThread != null) {
+                    mainHandler.post(onSavedMainThread)
+                }
+            })
+    }
+
+    private fun flushSaveBlockingIfDirty() {
+        if (!currentPageDirty) return
+        val nb = notebook ?: return
+        val page = pages.getOrNull(currentPageIdx) ?: return
+        try {
+            val shapes = penManager.snapshotShapesForSave()
+            val w = penManager.canvasWidth
+            val h = penManager.canvasHeight
+            currentPageDirty = false
+            repository.savePageShapes(nb.id, page.id, shapes, w, h)
+            NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+        } catch (t: Throwable) {
+            t.printStackTrace()
+        }
+    }
+
+    private fun performUndo() {
+        penManager.createObservable()
+            .map { pm -> pm.undoAndRender() }
+            .subscribe({ changed ->
+                if (changed) {
+                    mainHandler.post { resumeAfterToolSwitch() }
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun performRedo() {
+        penManager.createObservable()
+            .map { pm -> pm.redoAndRender() }
+            .subscribe({ changed ->
+                if (changed) {
+                    mainHandler.post { resumeAfterToolSwitch() }
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun togglePalmLock() {
+        palmLockEnabled = !palmLockEnabled
+        if (palmLockEnabled) {
+            TouchUtils.disableFingerTouchOnView(this, surfaceView)
+            Toast.makeText(this, "Palm lock ON (canvas stylus-only)", Toast.LENGTH_SHORT).show()
+        } else {
+            TouchUtils.enableFingerTouch(this)
+            Toast.makeText(this, "Palm lock OFF (finger gestures enabled)", Toast.LENGTH_SHORT).show()
+        }
+        syncPalmButton()
+    }
+
+    private fun performFullRefresh() {
+        runCatching { EpdController.clearTransientUpdate(true) }
+        penManager.createObservable()
+            .map { pm ->
+                pm.setRawDrawingRenderEnabled(false)
+                pm.redrawAllShapesToBitmap()
+                pm.renderToScreen()
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    runCatching {
+                        EpdController.repaintEveryThing(UpdateMode.GC)
+                        EpdController.invalidate(window.decorView, UpdateMode.GC)
+                    }
+                    mainHandler.postDelayed({
+                        if (!lassoMode) {
+                            resumeAfterToolSwitch()
+                        } else if (binding.lassoOverlay.visibility != View.VISIBLE) {
+                            armHardwareLassoDash()
+                        }
+                    }, 220L)
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun showDialogPausingRawDrawing(builder: AlertDialog.Builder) {
+        showCustomDialogPausingRawDrawing(builder.create())
+    }
+
+    private fun showCustomDialogPausingRawDrawing(dialog: AlertDialog) {
+        activeDialogCount++
+        pauseRawDrawing()
+        dialog.setOnDismissListener {
+            activeDialogCount = (activeDialogCount - 1).coerceAtLeast(0)
+            FullscreenHelper.applyFullscreen(this)
+            if (activeDialogCount == 0 && !lassoMode && !launchingExternalActivity) {
+                resumeRawDrawing(true, true, PenEvent.POPUP_RESUME_PEN_TIME_MS)
+            }
+        }
+        dialog.show()
+    }
+
+    // ---- Paper Editorial Settings Sheet ----
+
+    private fun showBooxSettingsDialog() {
+        val activePage = pages.getOrNull(currentPageIdx)
+        val nb = notebook
+        val sheetBinding = DialogEditorSettingsBinding.inflate(layoutInflater)
+        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 560)
+
+        sheetBinding.txtSettingsTitle.text = nb?.title ?: "Notebook Settings"
+        val pageMeta = if (activePage?.isPdfPage == true) {
+            "Page ${currentPageIdx + 1} of ${pages.size.coerceAtLeast(1)}  •  PDF p.${activePage.pdfPageIndex + 1}"
+        } else {
+            "Page ${currentPageIdx + 1} of ${pages.size.coerceAtLeast(1)}  •  ${activePage?.template?.label ?: "Blank"}"
+        }
+        sheetBinding.txtSettingsSubtitle.text = pageMeta
+
+        fun syncRefreshSegments() {
+            val enabled = penBundle.isEnablePenUpRefresh
+            val ms = penBundle.penUpRefreshTimeMs
+            EditorialSheetHelper.styleSegment(sheetBinding.segRefreshOff, !enabled)
+            EditorialSheetHelper.styleSegment(sheetBinding.segRefresh300, enabled && ms <= 350)
+            EditorialSheetHelper.styleSegment(sheetBinding.segRefresh450, enabled && ms in 351..550)
+            EditorialSheetHelper.styleSegment(sheetBinding.segRefresh700, enabled && ms > 550)
+        }
+
+        fun applyPenUpRefresh(enabled: Boolean, ms: Int) {
+            penBundle.isEnablePenUpRefresh = enabled
+            if (enabled) penBundle.penUpRefreshTimeMs = ms
+            saveUserPrefs()
+            runOnPenThread { pm ->
+                pm.setPenUpRefreshEnabled(penBundle.isEnablePenUpRefresh)
+                pm.setPenUpRefreshTimeMs(penBundle.penUpRefreshTimeMs)
+            }
+            syncRefreshSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        sheetBinding.segRefreshOff.setOnClickListener { applyPenUpRefresh(false, penBundle.penUpRefreshTimeMs) }
+        sheetBinding.segRefresh300.setOnClickListener { applyPenUpRefresh(true, 300) }
+        sheetBinding.segRefresh450.setOnClickListener { applyPenUpRefresh(true, 450) }
+        sheetBinding.segRefresh700.setOnClickListener { applyPenUpRefresh(true, 700) }
+        syncRefreshSegments()
+
+        fun syncAutoShapeSegments() {
+            val enabled = penBundle.isEnableAutoShape
+            val ms = penBundle.autoShapeHoldMs
+            EditorialSheetHelper.styleSegment(sheetBinding.segShapeOff, !enabled)
+            EditorialSheetHelper.styleSegment(sheetBinding.segShape350, enabled && ms <= 420)
+            EditorialSheetHelper.styleSegment(sheetBinding.segShape550, enabled && ms in 421..670)
+            EditorialSheetHelper.styleSegment(sheetBinding.segShape800, enabled && ms in 671..950)
+            EditorialSheetHelper.styleSegment(sheetBinding.segShape1100, enabled && ms > 950)
+        }
+
+        fun applyAutoShape(enabled: Boolean, ms: Int) {
+            penBundle.isEnableAutoShape = enabled
+            if (enabled) penBundle.autoShapeHoldMs = ms
+            saveUserPrefs()
+            syncAutoShapeSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        sheetBinding.segShapeOff.setOnClickListener { applyAutoShape(false, penBundle.autoShapeHoldMs) }
+        sheetBinding.segShape350.setOnClickListener { applyAutoShape(true, 350) }
+        sheetBinding.segShape550.setOnClickListener { applyAutoShape(true, 550) }
+        sheetBinding.segShape800.setOnClickListener { applyAutoShape(true, 800) }
+        sheetBinding.segShape1100.setOnClickListener { applyAutoShape(true, 1100) }
+        syncAutoShapeSegments()
+
+        // Visual Page Template Picker (hidden on PDF background pages)
+        if (activePage != null && !activePage.isPdfPage && nb != null) {
+            sheetBinding.sectionPageTemplate.visibility = View.VISIBLE
+            EditorialSheetHelper.populateTemplatePicker(
+                inflater = layoutInflater,
+                container = sheetBinding.templateCardsContainer,
+                initialSelection = activePage.template,
+            ) { chosen ->
+                val idx = currentPageIdx
+                val page = pages.getOrNull(idx) ?: return@populateTemplatePicker
+                val now = System.currentTimeMillis()
+                pages[idx] = page.copy(template = chosen, updatedAt = now)
+                sheetBinding.txtSettingsSubtitle.text =
+                    "Page ${idx + 1} of ${pages.size.coerceAtLeast(1)}  •  ${chosen.label}"
+                ioExecutor.execute {
+                    repository.updatePageTemplate(nb.id, page.id, chosen)
+                    NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+                }
+                penManager.createObservable()
+                    .map { pm ->
+                        pm.applyTemplateAndRender(chosen)
+                        pm
+                    }
+                    .subscribe({}, { it.printStackTrace() })
+                EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+            }
+        } else {
+            sheetBinding.sectionPageTemplate.visibility = View.GONE
+        }
+
+        // Pen Proximity Indicator Toggle
+        EditorialSheetHelper.styleTogglePill(sheetBinding.btnTogglePenProximity, showPenProximityIndicator)
+        sheetBinding.btnTogglePenProximity.setOnClickListener {
+            showPenProximityIndicator = !showPenProximityIndicator
+            saveUserPrefs()
+            syncPenProximityUi()
+            refreshTopBarOnEink()
+            EditorialSheetHelper.styleTogglePill(sheetBinding.btnTogglePenProximity, showPenProximityIndicator)
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        // Action Tiles
+        sheetBinding.btnSettingsDone.setOnClickListener { dialog.dismiss() }
+        sheetBinding.tileCustomizeToolbar.setOnClickListener {
+            showCustomizeTopBarDialog()
+            dialog.dismiss()
+        }
+        sheetBinding.tileStorageSettings.setOnClickListener {
+            showStorageSettingsDialog()
+            dialog.dismiss()
+        }
+        sheetBinding.tilePenSettings.setOnClickListener {
+            dialog.dismiss()
+            binding.btnSettings.post { showPenSettingPopup(binding.btnSettings) }
+        }
+        sheetBinding.tileLasso.setOnClickListener {
+            dialog.dismiss()
+            enterLassoMode(null)
+        }
+        sheetBinding.tileZenMode.setOnClickListener {
+            dialog.dismiss()
+            setZenFullscreen(true)
+        }
+        sheetBinding.tileClearPage.setOnClickListener {
+            showClearPageDialog()
+            dialog.dismiss()
+        }
+
+        showCustomDialogPausingRawDrawing(dialog)
+    }
+
+    // ---- Paper Editorial Storage & Export Locations Sheet ----
+
+    private fun showStorageSettingsDialog() {
+        val sheetBinding = DialogStorageSettingsBinding.inflate(layoutInflater)
+        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 540)
+
+        sheetBinding.btnSyncNow.text = "Sync Notebook"
+        sheetBinding.btnRestoreNow.visibility = View.GONE
+        sheetBinding.sectionAppUpdates.visibility = View.GONE
+
+        fun syncSheetState() {
+            val hasCustomNb = StorageSettings.getNotebookFolderUri(this) != null
+            val hasCustomPdf = StorageSettings.getPdfExportFolderUri(this) != null
+            val autoPdf = StorageSettings.isAutoExportPdfEnabled(this)
+
+            sheetBinding.txtNotebookFolderPath.text = StorageSettings.getNotebookFolderLabel(this)
+            sheetBinding.txtPdfFolderPath.text = StorageSettings.getPdfExportFolderLabel(this)
+            EditorialSheetHelper.styleTogglePill(sheetBinding.btnToggleAutoPdf, autoPdf)
+            sheetBinding.storageSyncActionsRow.visibility = if (hasCustomNb) View.VISIBLE else View.GONE
+            sheetBinding.btnResetStorage.visibility = if (hasCustomNb || hasCustomPdf) View.VISIBLE else View.GONE
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        sheetBinding.btnStorageDone.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnChangeNotebookFolder.setOnClickListener {
+            dialog.dismiss()
+            pickNotebookFolderLauncher.launch(StorageSettings.getNotebookFolderUri(this))
+        }
+        sheetBinding.btnChangePdfFolder.setOnClickListener {
+            dialog.dismiss()
+            pickPdfExportFolderLauncher.launch(StorageSettings.getPdfExportFolderUri(this))
+        }
+        sheetBinding.btnToggleAutoPdf.setOnClickListener {
+            val next = !StorageSettings.isAutoExportPdfEnabled(this)
+            val hasCustomPdf = StorageSettings.getPdfExportFolderUri(this) != null
+            StorageSettings.setAutoExportPdfEnabled(this, next)
+            if (next && !hasCustomPdf) {
+                dialog.dismiss()
+                Toast.makeText(this, "Pick a Default PDF Export Folder first", Toast.LENGTH_LONG).show()
+                pickPdfExportFolderLauncher.launch(null)
+            } else {
+                syncSheetState()
+            }
+        }
+        sheetBinding.btnSyncNow.setOnClickListener {
+            val nb = notebook ?: return@setOnClickListener
+            val nbLabel = StorageSettings.getNotebookFolderLabel(this)
+            dialog.dismiss()
+            saveCurrentPageAsync {
+                ioExecutor.execute {
+                    val ok = repository.syncNotebookToCustomFolder(nb.id)
+                    mainHandler.post {
+                        Toast.makeText(
+                            this,
+                            if (ok) "Synced \"${nb.title}\" to $nbLabel" else "Sync failed",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+        }
+        sheetBinding.btnResetStorage.setOnClickListener {
+            StorageSettings.setNotebookFolderUri(this, null)
+            StorageSettings.setPdfExportFolderUri(this, null)
+            StorageSettings.setAutoExportPdfEnabled(this, false)
+            Toast.makeText(this, "Storage locations reset to App Default", Toast.LENGTH_SHORT).show()
+            syncSheetState()
+        }
+
+        syncSheetState()
+        showCustomDialogPausingRawDrawing(dialog)
+    }
+
+    private fun showClearPageDialog() {
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Clear Page Ink")
+                .setMessage("Clear all handwritten strokes on this page? (You can Undo afterward.)")
+                .setPositiveButton("Clear") { _, _ ->
+                    penManager.createObservable()
+                        .map { it.clearPageAndRender() }
+                        .subscribe({}, { it.printStackTrace() })
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    // ---- Full-Screen Boox-Style Page Overview (Thumbnails, Drag-Reorder, Multi-Select Delete) ----
+
+    private fun launchFullScreenPageOverview() {
+        val nb = notebook ?: return
+        saveCurrentPageAsync {
+            launchingExternalActivity = true
+            pauseRawDrawing()
+            val intent = Intent(this, PageOverviewActivity::class.java)
+                .putExtra(PageOverviewActivity.EXTRA_NOTEBOOK_ID, nb.id)
+                .putExtra(PageOverviewActivity.EXTRA_CURRENT_PAGE_INDEX, currentPageIdx)
+            pageOverviewLauncher.launch(intent)
+        }
+    }
+
+    // ---- Parallel Open Notebooks & Library Folders Sidebar ----
+
+    private fun openNotebooksSidebar() {
+        if (sidebarOpen) return
+        if (lassoMode) exitLassoMode()
+        sidebarOpen = true
+        activeDialogCount++
+        pauseRawDrawing()
+        notebook?.let { nb ->
+            OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, pages.size)
+        }
+        populateNotebooksSidebar()
+        binding.sidebarDrawerOverlay.visibility = View.VISIBLE
+        binding.sidebarDrawerOverlay.invalidate()
+        runCatching { EpdController.invalidate(binding.sidebarDrawerOverlay, UpdateMode.DU) }
+    }
+
+    private fun closeNotebooksSidebar(resumeDrawing: Boolean) {
+        if (!sidebarOpen) return
+        sidebarOpen = false
+        binding.sidebarDrawerOverlay.visibility = View.GONE
+        activeDialogCount = (activeDialogCount - 1).coerceAtLeast(0)
+        runCatching { EpdController.invalidate(binding.editorFrameRoot, UpdateMode.DU) }
+        if (resumeDrawing && activeDialogCount == 0 && !lassoMode && !launchingExternalActivity) {
+            resumeRawDrawing(true, true, PenEvent.POPUP_RESUME_PEN_TIME_MS)
+        }
+    }
+
+    private fun populateNotebooksSidebar() {
+        val currentNbId = notebook?.id
+        val allNotebooks = repository.listNotebooks(null)
+        val allFolders = repository.listFolders()
+        OpenNotebooksManager.pruneMissing(allNotebooks.map { it.id }.toSet())
+
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+        val padStartPx = (12 * resources.displayMetrics.density).toInt()
+        val padEndPx = (8 * resources.displayMetrics.density).toInt()
+
+        // 1. Open Tabs (Parallel Notebooks)
+        val openTabs = OpenNotebooksManager.listOpenTabs()
+        binding.txtSidebarOpenHeader.text = "OPEN IN PARALLEL (${openTabs.size})"
+        binding.sidebarOpenTabsContainer.removeAllViews()
+
+        for (tab in openTabs) {
+            val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarOpenTabsContainer, false)
+            val isCurrent = tab.notebookId == currentNbId
+            item.sidebarItemRoot.setBackgroundResource(
+                if (isCurrent) R.drawable.bg_island_active else R.drawable.bg_editorial_tile,
+            )
+            item.sidebarItemRoot.setPadding(padStartPx, 0, padEndPx, 0)
+            item.sidebarItemIcon.setImageResource(if (tab.isPdf) R.drawable.ic_pdf else R.drawable.ic_note)
+            item.sidebarItemIcon.setColorFilter(if (isCurrent) white else black)
+            item.sidebarItemTitle.text = tab.title
+            item.sidebarItemTitle.setTextColor(if (isCurrent) white else black)
+            item.sidebarItemSubtitle.text = "Page ${tab.currentPageIndex + 1} / ${tab.pageCount}"
+            item.sidebarItemSubtitle.setTextColor(if (isCurrent) 0xFFDDDDDD.toInt() else muted)
+
+            item.sidebarItemRoot.setOnClickListener {
+                if (isCurrent) {
+                    closeNotebooksSidebar(resumeDrawing = true)
+                } else {
+                    switchOpenNotebookInPlace(tab.notebookId)
+                }
+            }
+
+            if (openTabs.size > 1) {
+                item.sidebarItemAction.visibility = View.VISIBLE
+                item.sidebarItemAction.setImageResource(R.drawable.ic_close)
+                item.sidebarItemAction.setColorFilter(if (isCurrent) white else black)
+                item.sidebarItemAction.setOnClickListener {
+                    val nextId = OpenNotebooksManager.closeTab(tab.notebookId)
+                    syncOpenTabsBadge()
+                    if (isCurrent && nextId != null) {
+                        switchOpenNotebookInPlace(nextId)
+                    } else {
+                        populateNotebooksSidebar()
+                    }
+                }
+            } else {
+                item.sidebarItemAction.visibility = View.GONE
+            }
+            binding.sidebarOpenTabsContainer.addView(item.root)
+        }
+
+        // 2. Library & Folders Browser
+        val folder = sidebarActiveFolder?.let { active ->
+            allFolders.firstOrNull { it.id == active.id }
+        }
+        sidebarActiveFolder = folder
+        binding.btnSidebarFolderUp.visibility = if (folder != null) View.VISIBLE else View.GONE
+        binding.txtSidebarLibraryHeader.text = if (folder != null) {
+            folder.name.uppercase()
+        } else {
+            "LIBRARY & FOLDERS"
+        }
+
+        binding.sidebarLibraryContainer.removeAllViews()
+
+        if (folder == null) {
+            for (f in allFolders) {
+                val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarLibraryContainer, false)
+                item.sidebarItemIcon.setImageResource(R.drawable.ic_folder)
+                item.sidebarItemIcon.setColorFilter(black)
+                item.sidebarItemTitle.text = f.name
+                item.sidebarItemSubtitle.text =
+                    if (f.notebookCount == 1) "Folder  •  1 note" else "Folder  •  ${f.notebookCount} notes"
+                item.sidebarItemAction.visibility = View.VISIBLE
+                item.sidebarItemAction.setImageResource(R.drawable.ic_chevron_right)
+                item.sidebarItemAction.setColorFilter(muted)
+                item.sidebarItemRoot.setOnClickListener {
+                    sidebarActiveFolder = f
+                    populateNotebooksSidebar()
+                }
+                binding.sidebarLibraryContainer.addView(item.root)
+            }
+        }
+
+        val visibleNotebooks = if (folder == null) {
+            allNotebooks.filter { it.folderId == null }
+        } else {
+            repository.listNotebooks(folder.id)
+        }
+
+        val openIds = openTabs.map { it.notebookId }.toSet()
+        for (nb in visibleNotebooks) {
+            val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarLibraryContainer, false)
+            val alreadyOpen = nb.id in openIds
+            item.sidebarItemIcon.setImageResource(if (nb.isPdfNotebook) R.drawable.ic_pdf else R.drawable.ic_note)
+            item.sidebarItemIcon.setColorFilter(black)
+            item.sidebarItemTitle.text = nb.title
+            val kind = if (nb.isPdfNotebook) "PDF" else nb.defaultTemplate.label
+            val openTag = if (alreadyOpen) "  •  Open" else ""
+            item.sidebarItemSubtitle.text = "$kind  •  ${nb.pageCount}p$openTag"
+            item.sidebarItemAction.visibility = View.GONE
+            item.sidebarItemRoot.setOnClickListener {
+                if (nb.id == currentNbId) {
+                    closeNotebooksSidebar(resumeDrawing = true)
+                } else {
+                    switchOpenNotebookInPlace(nb.id)
+                }
+            }
+            binding.sidebarLibraryContainer.addView(item.root)
+        }
+
+        syncOpenTabsBadge()
+        runCatching { EpdController.invalidate(binding.sidebarPanel, UpdateMode.DU) }
+    }
+
+    private fun switchOpenNotebookInPlace(targetNotebookId: String) {
+        if (targetNotebookId == notebook?.id) {
+            closeNotebooksSidebar(resumeDrawing = true)
+            return
+        }
+        val prevNb = notebook
+        if (prevNb != null) {
+            OpenNotebooksManager.openOrUpdate(prevNb, currentPageIdx, pages.size)
+        }
+        closeNotebooksSidebar(resumeDrawing = false)
+        saveCurrentPageAsync {
+            triggerAutoExportPdfIfNeeded()
+            val targetNb = repository.getNotebook(targetNotebookId) ?: return@saveCurrentPageAsync
+            val targetPages = repository.listPages(targetNb.id).toMutableList()
+            if (targetPages.isEmpty()) {
+                targetPages += repository.addPage(targetNb.id, targetNb.defaultTemplate)
+            }
+            val restoredIdx = OpenNotebooksManager.getSavedPageIndex(targetNb.id)
+                .coerceIn(0, targetPages.lastIndex)
+
+            notebook = targetNb
+            pages = targetPages
+            currentPageIdx = restoredIdx
+            currentPageDirty = false
+            notebookModifiedThisSession = false
+            OpenNotebooksManager.openOrUpdate(targetNb, currentPageIdx, pages.size)
+            syncPageHeaderUi()
+            syncOpenTabsBadge()
+            loadPageIntoCanvas(pages[currentPageIdx], null)
+            Toast.makeText(this, "Switched to \"${targetNb.title}\"", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showCreateNotebookFromSidebarDialog() {
+        var chosenTemplate = PageTemplate.LINED
+        val sheetBinding = DialogNewNotebookBinding.inflate(layoutInflater)
+        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 520)
+
+        EditorialSheetHelper.populateTemplatePicker(
+            inflater = layoutInflater,
+            container = sheetBinding.templateCardsContainer,
+            initialSelection = chosenTemplate,
+        ) { tpl ->
+            chosenTemplate = tpl
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        sheetBinding.btnCancelNewNb.setOnClickListener { dialog.dismiss() }
+        sheetBinding.btnCreateNewNb.setOnClickListener {
+            val title = sheetBinding.editNotebookTitle.text.toString().trim().ifEmpty { "Untitled Notebook" }
+            val created = repository.createNotebook(title, sidebarActiveFolder?.id, chosenTemplate)
+            dialog.dismiss()
+            switchOpenNotebookInPlace(created.id)
+        }
+        showCustomDialogPausingRawDrawing(dialog)
+    }
+
+    private fun syncOpenTabsBadge() {
+        val count = OpenNotebooksManager.openCount()
+        if (count > 1) {
+            binding.txtOpenTabsBadge.text = count.toString()
+            binding.txtOpenTabsBadge.visibility = View.VISIBLE
+        } else {
+            binding.txtOpenTabsBadge.visibility = View.GONE
+        }
+    }
+
+    private fun showExportDialog() {
+        val nb = notebook ?: return
+        val defaultTree = StorageSettings.getPdfExportFolderUri(this)
+        val options = mutableListOf<String>()
+        if (defaultTree != null) {
+            options += "Save PDF to Default Folder (${StorageSettings.getPdfExportFolderLabel(this)})"
+        }
+        options += "Save PDF to Device..."
+        options += "Export & Share PDF (Full Notebook)"
+        options += "Export Current Page as PNG"
+        options += if (defaultTree != null) "Change Default PDF Export Folder..." else "Set Default PDF Export Folder..."
+
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Export")
+                .setItems(options.toTypedArray()) { _, which ->
+                    when (val chosen = options[which]) {
+                        "Save PDF to Device..." -> savePdfDocumentLauncher.launch("${nb.title}.pdf")
+                        "Export & Share PDF (Full Notebook)" -> exportNotebookToPdf(destinationUri = null)
+                        "Export Current Page as PNG" -> exportCurrentPagePng()
+                        "Change Default PDF Export Folder...", "Set Default PDF Export Folder..." -> {
+                            pickPdfExportFolderLauncher.launch(defaultTree)
+                        }
+                        else -> {
+                            if (chosen.startsWith("Save PDF to Default Folder") && defaultTree != null) {
+                                exportNotebookToDefaultFolder(defaultTree)
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun exportNotebookToDefaultFolder(treeUri: Uri) {
+        val nb = notebook ?: return
+        val label = StorageSettings.getPdfExportFolderLabel(this)
+        saveCurrentPageAsync {
+            Toast.makeText(this, "Exporting PDF to $label...", Toast.LENGTH_SHORT).show()
+            ioExecutor.execute {
+                try {
+                    val fileName = NoteExporter.exportNotebookPdfToTree(
+                        context = this,
+                        repository = repository,
+                        notebookId = nb.id,
+                        notebookTitle = nb.title,
+                        fallbackWidthPx = penManager.canvasWidth,
+                        fallbackHeightPx = penManager.canvasHeight,
+                        treeUri = treeUri,
+                    )
+                    mainHandler.post {
+                        Toast.makeText(this, "Saved $fileName to $label", Toast.LENGTH_LONG).show()
+                    }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun exportNotebookToPdf(destinationUri: Uri?) {
+        val nb = notebook ?: return
+        saveCurrentPageAsync {
+            Toast.makeText(this, "Exporting PDF...", Toast.LENGTH_SHORT).show()
+            ioExecutor.execute {
+                try {
+                    val file = NoteExporter.exportNotebookPdf(
+                        context = this,
+                        repository = repository,
+                        notebookId = nb.id,
+                        notebookTitle = nb.title,
+                        fallbackWidthPx = penManager.canvasWidth,
+                        fallbackHeightPx = penManager.canvasHeight,
+                        destinationUri = destinationUri,
+                    )
+                    mainHandler.post {
+                        if (destinationUri != null) {
+                            Toast.makeText(this, "PDF saved successfully", Toast.LENGTH_LONG).show()
+                        } else if (file != null) {
+                            shareExportedFile(file, "application/pdf")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun exportCurrentPagePng() {
+        val nb = notebook ?: return
+        val page = pages.getOrNull(currentPageIdx) ?: return
+        saveCurrentPageAsync {
+            Toast.makeText(this, "Exporting PNG...", Toast.LENGTH_SHORT).show()
+            ioExecutor.execute {
+                try {
+                    val shapes = repository.loadPageShapes(page.id)
+                    val images = repository.listPageImages(page.id)
+                    val file = NoteExporter.exportPagePng(
+                        context = this,
+                        notebookTitle = nb.title,
+                        pageIndex = currentPageIdx,
+                        template = page.template,
+                        pdfPath = nb.pdfPath,
+                        pdfPageIndex = page.pdfPageIndex,
+                        images = images,
+                        shapes = shapes,
+                        widthPx = penManager.canvasWidth,
+                        heightPx = penManager.canvasHeight,
+                    )
+                    mainHandler.post { shareExportedFile(file, "image/png") }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        Toast.makeText(this, "PNG export failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun shareExportedFile(file: File, mimeType: String) {
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+    }
+
+    private fun syncAllUiState() {
+        syncPageHeaderUi()
+        syncOpenTabsBadge()
+        syncToolButtons()
+        syncPalmButton()
+        syncZoomPill(penManager.viewportState)
+        syncPenProximityUi()
+    }
+
+    private fun syncPageHeaderUi() {
+        val total = pages.size.coerceAtLeast(1)
+        val current = (currentPageIdx + 1).coerceIn(1, total)
+        binding.txtPageIndicator.text = "$current / $total"
+        notebook?.let { nb ->
+            OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, total)
+        }
+        refreshTopBarOnEink()
+    }
+
+    private fun syncZoomPill(vp: ViewportState) {
+        if (vp.scale > 1.02f) {
+            binding.btnZoomReset.visibility = View.VISIBLE
+            binding.btnZoomReset.text = "${(vp.scale * 100f).roundToInt()}%"
+        } else {
+            binding.btnZoomReset.visibility = View.GONE
+        }
+        refreshTopBarOnEink()
+    }
+
+    private fun syncPalmButton() {
+        binding.btnPalmLock.setBackgroundResource(
+            if (palmLockEnabled) R.drawable.bg_island_active else android.R.color.transparent,
+        )
+        binding.iconPalmLock.setImageResource(
+            if (palmLockEnabled) R.drawable.ic_palm_on else R.drawable.ic_palm_off,
+        )
+        binding.iconPalmLock.setColorFilter(
+            ContextCompat.getColor(this, if (palmLockEnabled) R.color.white else R.color.black),
+        )
+        refreshTopBarOnEink()
+    }
+
+    private fun updateUndoRedoButtonsIfChanged(canUndo: Boolean, canRedo: Boolean) {
+        if (lastCanUndo == canUndo && lastCanRedo == canRedo) return
+        lastCanUndo = canUndo
+        lastCanRedo = canRedo
+        val black = ContextCompat.getColor(this, R.color.black)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+        binding.btnUndo.isEnabled = canUndo
+        binding.btnUndo.setColorFilter(if (canUndo) black else muted)
+        binding.btnRedo.isEnabled = canRedo
+        binding.btnRedo.setColorFilter(if (canRedo) black else muted)
+        refreshTopBarOnEink()
+    }
+
+    private fun syncToolButtons() {
+        val erasing = penBundle.isErasing
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val padH = (8 * resources.displayMetrics.density).toInt()
+
+        for (slot in toolbarConfig.penSlots) {
+            val viewBinding = penSlotViews[slot.id] ?: continue
+            val selected = !lassoMode && !erasing && activePenSlotId == slot.id
+            viewBinding.slotRoot.setBackgroundResource(
+                if (selected) R.drawable.bg_island_active else android.R.color.transparent,
+            )
+            // Preserve horizontal padding after setBackgroundResource so pill width never jumps
+            viewBinding.slotRoot.setPadding(padH, 0, padH, 0)
+            viewBinding.slotIcon.setColorFilter(if (selected) white else black)
+            viewBinding.slotWidth.setTextColor(if (selected) white else black)
+            val barColor = if (slot.color == ToolbarConfig.COLOR_BLACK) {
+                if (selected) white else black
+            } else {
+                slot.color
+            }
+            viewBinding.slotColorBar.setBackgroundColor(barColor)
+        }
+
+        styleTopTool(binding.toolEraser, binding.iconEraser, !lassoMode && erasing)
+        styleTopTool(binding.toolLasso, binding.iconLasso, lassoMode)
+        refreshTopBarOnEink()
+    }
+
+    private fun refreshTopBarOnEink() {
+        binding.topBar.invalidate()
+        binding.penSlotsContainer.invalidate()
+        runCatching { EpdController.invalidate(binding.topBar, UpdateMode.DU) }
+    }
+
+    private fun showAutoShapeSnappedBadge(kind: AutoShapeRecognizer.RecognizedKind) {
+        val label = when (kind) {
+            AutoShapeRecognizer.RecognizedKind.LINE -> "Line ✓"
+            AutoShapeRecognizer.RecognizedKind.SQUARE -> "Square ✓"
+            AutoShapeRecognizer.RecognizedKind.RECTANGLE -> "Box ✓"
+            AutoShapeRecognizer.RecognizedKind.CIRCLE -> "Circle ✓"
+            AutoShapeRecognizer.RecognizedKind.ELLIPSE -> "Oval ✓"
+        }
+        mainHandler.removeCallbacks(hideShapeBadgeRunnable)
+        binding.txtShapeSnappedBadge.text = label
+        binding.txtShapeSnappedBadge.visibility = View.VISIBLE
+        refreshTopBarOnEink()
+        mainHandler.postDelayed(hideShapeBadgeRunnable, 1100L)
+    }
+
+    private fun styleTopTool(container: FrameLayout, icon: ImageView, selected: Boolean) {
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        container.setBackgroundResource(
+            if (selected) R.drawable.bg_island_active else android.R.color.transparent,
+        )
+        icon.setColorFilter(if (selected) white else black)
+    }
+
+    // ---- Official OnyxPenDemo Raw Drawing, Partial Refresh, Live Auto-Shape & Hardware Lasso Plumbing ----
+
+    private fun getRawInputCallback(): RawInputCallback {
+        if (drawEraseHandler == null) {
+            drawEraseHandler = DrawEraseInputHandler(
+                penBundle,
+                penManager,
+                this,
+                object : DrawEraseInputHandler.ShapeCommitCallback {
+                    override fun onCommitShape(touchPointList: TouchPointList, heldForAutoShape: Boolean) {
+                        if (floatButtonActivated || demoFloatMenuActivated || dialogOverlayShowing || lassoMode || viewportGestureActive) {
+                            return
+                        }
+                        addShape(touchPointList, heldForAutoShape)
+                    }
+
+                    override fun onTryLiveAutoShape(liveSnapshot: TouchPointList): Boolean {
+                        if (floatButtonActivated || demoFloatMenuActivated || dialogOverlayShowing || lassoMode || viewportGestureActive) {
+                            return false
+                        }
+                        return trySnapShapeLiveWhileHolding(liveSnapshot)
+                    }
+
+                    override fun onLassoLoopCompleted(touchPointList: TouchPointList) {
+                        onHardwareLassoLoopCompleted(touchPointList)
+                    }
+                },
+                null,
+            ).also { handler ->
+                handler.setPenContactListener { touching ->
+                    mainHandler.post {
+                        mainHandler.removeCallbacks(penAwayFallbackRunnable)
+                        if (touching) {
+                            updatePenProximity(PenProximityState.DOWN)
+                        } else {
+                            updatePenProximity(PenProximityState.NEAR)
+                            mainHandler.postDelayed(penAwayFallbackRunnable, 280L)
+                        }
+                    }
+                }
+            }
+        }
+        return drawEraseHandler!!
+    }
+
+    private fun trySnapShapeLiveWhileHolding(liveSnapshot: TouchPointList): Boolean {
+        if (!penBundle.isEnableAutoShape) return false
+        val pagePoints = penManager.screenToPagePoints(liveSnapshot)
+        val recognized = AutoShapeRecognizer.recognizeTouchPoints(pagePoints) ?: return false
+        val roughBounds = ShapeUtils.getBoundingRect(pagePoints)
+        val snappedShape = ShapeUtils.createShape(penBundle, penBundle.currentShapeType, recognized.second)
+        // Immediately snap rough drawing -> crisp geometric shape ON SCREEN while pen is still held down!
+        runOnPenThread { pm ->
+            pm.commitSnappedShapeAndRefresh(snappedShape, roughBounds, false)
+        }
+        mainHandler.post { showAutoShapeSnappedBadge(recognized.first) }
+        return true
+    }
+
+    private fun addShape(touchPointList: TouchPointList, heldForAutoShape: Boolean) {
+        val pagePoints = penManager.screenToPagePoints(touchPointList)
+        val currentShapeType = penBundle.currentShapeType
+        if (heldForAutoShape && penBundle.isEnableAutoShape) {
+            val recognized = AutoShapeRecognizer.recognizeTouchPoints(pagePoints)
+            if (recognized != null) {
+                val roughBounds = ShapeUtils.getBoundingRect(pagePoints)
+                val snappedShape = ShapeUtils.createShape(penBundle, currentShapeType, recognized.second)
+                runOnPenThread { pm ->
+                    pm.commitSnappedShapeAndRefresh(snappedShape, roughBounds, true)
+                }
+                mainHandler.post { showAutoShapeSnappedBadge(recognized.first) }
+                return
+            }
+        }
+        val shape = ShapeUtils.createShape(penBundle, currentShapeType, pagePoints)
+        val request = AddShapeRequest(penManager)
+            .setShape(shape)
+            .setPauseRawDraw(false)
+            .setRenderToScreen(false)
+        CommonPenAction(request).execute()
+    }
+
+    private fun applyCurrentPenStateToScreen() {
+        hasFocus = hasWindowFocus()
+        runOnPenThread { pm ->
+            pm.applyCurrentPenState()
+            pm.renderToScreen()
+        }
+    }
+
+    private fun applyToolSwitch() {
+        penManager.createObservable()
+            .map { pm ->
+                pm.applyToolSwitchWithRefresh()
+                pm
+            }
+            .subscribe({ resumeAfterToolSwitch() }, { it.printStackTrace() })
+    }
+
+    private fun resumeAfterToolSwitch() {
+        val resumeRender = !penBundle.isEraseTool ||
+            EraserTrackHelper.useSfTrack(penBundle, penBundle.currentEraseType)
+        resumeRawDrawingAllowEraseRender(resumeRender, true, PenEvent.DELAY_ENABLE_RAW_DRAWING_MILLS)
+    }
+
+    private fun pauseRawDrawing() {
+        CommonPenAction(PauseRawDrawingRenderRequest(penManager)).execute()
+        CommonPenAction(PauseRawInputRenderRequest(penManager)).execute()
+    }
+
+    private fun pauseRawDrawingRender() {
+        CommonPenAction(PauseRawDrawingRenderRequest(penManager)).execute()
+    }
+
+    private fun isWindowClearForRawInput(): Boolean {
+        return hasFocus &&
+            !statusBarShowing &&
+            !notificationPanelShowing &&
+            !floatButtonActivated &&
+            !demoFloatMenuActivated &&
+            !dialogOverlayShowing &&
+            !lassoMode &&
+            !viewportGestureActive
+    }
+
+    private fun resumeRawDrawing(resumeRender: Boolean, resumeInput: Boolean, delayResumePenTime: Int) {
+        val allowEraseRender = penBundle.isEraseTool &&
+            EraserTrackHelper.useSfTrack(penBundle, penBundle.currentEraseType)
+        val clear = isWindowClearForRawInput()
+        val render = resumeRender && (!penBundle.isErasing || allowEraseRender) && clear
+        val input = resumeInput && clear
+        if (!render && !input) return
+        resumeRawDrawingImpl(render, input, delayResumePenTime)
+    }
+
+    private fun resumeRawDrawingAllowEraseRender(
+        resumeRender: Boolean,
+        resumeInput: Boolean,
+        delayResumePenTime: Int,
+    ) {
+        val clear = isWindowClearForRawInput()
+        val render = resumeRender && clear
+        val input = resumeInput && clear
+        if (!render && !input) return
+        resumeRawDrawingImpl(render, input, delayResumePenTime)
+    }
+
+    private fun resumeRawDrawingImpl(resumeRender: Boolean, resumeInput: Boolean, delayMs: Int) {
+        val request = ResumeRawDrawingRequest(penManager)
+            .setResumeRawDrawingRender(resumeRender)
+            .setResumeRawInputReader(resumeInput)
+            .setDelayResumePenTimeMs(delayMs)
+        CommonPenAction(request).execute()
+    }
+
+    override fun resumePenAfterErase() {
+        hasFocus = hasWindowFocus()
+        if (lassoMode) return
+        runOnPenThread { pm ->
+            pm.applyCurrentPenState()
+        }
+    }
+
+    override fun refreshScreen() {
+        RefreshScreenAction().execute()
+    }
+
+    private fun runOnPenThread(action: (PenManager) -> Unit) {
+        penManager.createObservable()
+            .map { pm ->
+                action(pm)
+                pm
+            }
+            .subscribe({}, { it.printStackTrace() })
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onNotificationPanelChangeEvent(event: NotificationPanelChangeEvent) {
+        notificationPanelShowing = event.show
+        refreshScreen()
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onStatusBarChangeEvent(event: StatusBarChangeEvent) {
+        statusBarShowing = event.show
+        refreshScreen()
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onActivityFocusChangedEvent(event: ActivityFocusChangedEvent) {
+        hasFocus = event.hasFocus
+        if (hasFocus && penManager.needsRawSessionRestart()) {
+            requestAttachNoteView()
+            return
+        }
+        if (!lassoMode) {
+            refreshScreen()
+        }
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onFloatButtonChangedEvent(event: FloatButtonChangedEvent) {
+        floatButtonActivated = event.active
+        refreshScreen()
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onFloatButtonMenuStateChangedEvent(event: FloatButtonMenuStateChangedEvent) {
+        floatButtonActivated = event.active
+        refreshScreen()
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onDemoFloatMenuStateChangeEvent(event: DemoFloatMenuStateChangeEvent) {
+        demoFloatMenuActivated = event.active
+        refreshScreen()
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onApplyFastModeEvent(event: ApplyFastModeEvent) {
+        if (event.enable) {
+            EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X)
+        } else {
+            EpdController.clearTransientUpdate(true)
+        }
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onPenEvent(event: PenEvent) {
+        if (!event.isResumeDrawingRender && !event.isResumeRawInputReader) {
+            pauseRawDrawingRender()
+            return
+        }
+        resumeRawDrawing(event.isResumeDrawingRender, event.isResumeRawInputReader, event.delayResumePenTimeMs)
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    fun onPopupWindowChangeEvent(event: PopupWindowChangeEvent) {
+        if (event.show) {
+            pauseRawDrawing()
+        } else {
+            FullscreenHelper.applyFullscreen(this)
+            if (!lassoMode) {
+                resumeRawDrawing(true, true, PenEvent.POPUP_RESUME_PEN_TIME_MS)
+            }
+        }
+    }
+
+    private val surfaceView: SurfaceView
+        get() = binding.surfaceView
+
+    private val penBundle: PenBundle
+        get() = PenBundle.getInstance()
+
+    private val penManager: PenManager
+        get() = penBundle.penManager
+
+    private fun getRxManager(): RxManager {
+        if (rxManager == null) {
+            rxManager = RxManager.Builder.sharedSingleThreadManager()
+        }
+        return rxManager!!
+    }
+
+    companion object {
+        private const val TAG = "NoteEditorActivity"
+        private const val ONYX_ACTION_REQUIRE_FLOAT_BUTTON_STATUS = "onyx.action.REQUIRE_FLOAT_BUTTON_STATUS"
+        private const val ARGS_STATUS = "args_status"
+        private const val AUTO_SAVE_DELAY_MS = 900L
+        private const val PREFS_NAME = "inkcraft_onyx_prefs"
+        private const val KEY_PEN_UP_REFRESH = "pen_up_refresh"
+        private const val KEY_PEN_UP_DELAY_MS = "pen_up_delay_ms"
+        private const val KEY_AUTO_SHAPE_ENABLED = "auto_shape_enabled"
+        private const val KEY_AUTO_SHAPE_HOLD_MS = "auto_shape_hold_ms"
+        private const val KEY_SHOW_PEN_PROXIMITY = "show_pen_proximity_indicator"
+        private const val KEY_TOOLBAR_CONFIG = "toolbar_config"
+        private const val KEY_ACTIVE_PEN_SLOT = "active_pen_slot"
+        const val EXTRA_NOTEBOOK_ID = "extra_notebook_id"
+        const val EXTRA_PAGE_INDEX = "extra_page_index"
+    }
+}

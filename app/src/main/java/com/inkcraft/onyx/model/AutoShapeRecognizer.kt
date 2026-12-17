@@ -1,0 +1,281 @@
+package com.inkcraft.onyx.model
+
+import com.onyx.android.sdk.data.note.TouchPoint
+import com.onyx.android.sdk.pen.data.TouchPointList
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Pure Kotlin geometric auto-shape recognizer for Hold-to-Snap drawing:
+ * recognizes Straight Line (with ±6° H/V snap), Square, Rectangle, Circle, and Ellipse.
+ */
+object AutoShapeRecognizer {
+
+    enum class RecognizedKind {
+        LINE,
+        RECTANGLE,
+        SQUARE,
+        CIRCLE,
+        ELLIPSE,
+    }
+
+    data class Pt(val x: Float, val y: Float)
+
+    data class RecognitionResult(
+        val kind: RecognizedKind,
+        val points: List<Pt>,
+    )
+
+    fun recognizeTouchPoints(source: TouchPointList): Pair<RecognizedKind, TouchPointList>? {
+        val raw = source.points
+        if (raw == null || raw.size < 6) return null
+        val pts = raw.mapNotNull { p -> if (p != null) Pt(p.x, p.y) else null }
+        val recognized = recognize(pts) ?: return null
+
+        // Compute median pressure & size so snapped shape renders naturally with Fountain/Brush/Pencil
+        val pressures = raw.mapNotNull { it?.pressure }.filter { it > 0f }.sorted()
+        val medianPressure = if (pressures.isNotEmpty()) pressures[pressures.size / 2] else 0.5f
+        val baseSize = raw.firstOrNull()?.size?.takeIf { it > 0f } ?: 1.0f
+        val baseTs = raw.firstOrNull()?.timestamp ?: System.currentTimeMillis()
+
+        val out = TouchPointList()
+        recognized.points.forEachIndexed { idx, p ->
+            out.add(TouchPoint(p.x, p.y, medianPressure, baseSize, baseTs + idx * 4L))
+        }
+        return recognized.kind to out
+    }
+
+    fun recognize(points: List<Pt>): RecognitionResult? {
+        if (points.size < 6) return null
+
+        // Strip trailing motionless hold points so end-point / closure math reflects the drawn shape
+        val trimmed = trimTrailingDwell(points)
+        if (trimmed.size < 5) return null
+
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        var pathLen = 0f
+        for (i in trimmed.indices) {
+            val p = trimmed[i]
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+            if (i > 0) {
+                pathLen += hypot(p.x - trimmed[i - 1].x, p.y - trimmed[i - 1].y)
+            }
+        }
+
+        val w = maxX - minX
+        val h = maxY - minY
+        val start = trimmed.first()
+        val end = trimmed.last()
+        val chord = hypot(end.x - start.x, end.y - start.y)
+
+        // 1. Straight Line detection
+        if (chord >= 55f && pathLen <= chord * 1.18f) {
+            var maxDev = 0f
+            for (p in trimmed) {
+                val d = pointToSegmentDistance(p.x, p.y, start.x, start.y, end.x, end.y)
+                if (d > maxDev) maxDev = d
+            }
+            val lineTolerance = max(18f, chord * 0.07f)
+            if (maxDev <= lineTolerance) {
+                var x1 = start.x
+                var y1 = start.y
+                var x2 = end.x
+                var y2 = end.y
+                val angleDeg = Math.toDegrees(atan2((y2 - y1).toDouble(), (x2 - x1).toDouble()))
+                val absAngle = abs(angleDeg)
+                if (absAngle <= 6.0 || abs(absAngle - 180.0) <= 6.0) {
+                    val midY = (y1 + y2) / 2f
+                    y1 = midY
+                    y2 = midY
+                } else if (abs(absAngle - 90.0) <= 6.0) {
+                    val midX = (x1 + x2) / 2f
+                    x1 = midX
+                    x2 = midX
+                }
+                return RecognitionResult(RecognizedKind.LINE, sampleLine(x1, y1, x2, y2))
+            }
+        }
+
+        // 2. Closed Loop detection (Rectangle / Square / Circle / Ellipse)
+        val maxDim = max(w, h)
+        val minDim = min(w, h)
+        if (maxDim < 60f || minDim < 36f) return null
+        val closeGap = hypot(end.x - start.x, end.y - start.y)
+        val maxCloseGap = max(60f, maxDim * 0.34f)
+        if (closeGap > maxCloseGap) return null
+        if (pathLen < 1.35f * (w + h)) return null
+
+        val cx = (minX + maxX) / 2f
+        val cy = (minY + maxY) / 2f
+        val rx = w / 2f
+        val ry = h / 2f
+        val minR = min(rx, ry).coerceAtLeast(1f)
+
+        // Check quadrant coverage (all 4 quadrants around center must have points)
+        var qMask = 0
+        var sumEllipseSq = 0.0
+        var sumRectSq = 0.0
+        val cornerMinDist = FloatArray(4) { Float.MAX_VALUE }
+        val corners = arrayOf(
+            Pt(minX, minY),
+            Pt(maxX, minY),
+            Pt(maxX, maxY),
+            Pt(minX, maxY),
+        )
+        val edgeHitCounts = IntArray(4)
+        val edgeBand = max(14f, minR * 0.28f)
+
+        for (p in trimmed) {
+            val dx = p.x - cx
+            val dy = p.y - cy
+            val q = (if (dx >= 0f) 1 else 0) or (if (dy >= 0f) 2 else 0)
+            qMask = qMask or (1 shl q)
+
+            val nx = dx / rx
+            val ny = dy / ry
+            val rNorm = hypot(nx, ny)
+            val eErr = (rNorm - 1f).toDouble()
+            sumEllipseSq += eErr * eErr
+
+            val dLeft = abs(p.x - minX)
+            val dRight = abs(maxX - p.x)
+            val dTop = abs(p.y - minY)
+            val dBottom = abs(maxY - p.y)
+            val minEdge = min(min(dLeft, dRight), min(dTop, dBottom))
+            val rErr = (minEdge / minR).toDouble()
+            sumRectSq += rErr * rErr
+
+            if (dLeft <= edgeBand) edgeHitCounts[0]++
+            if (dRight <= edgeBand) edgeHitCounts[1]++
+            if (dTop <= edgeBand) edgeHitCounts[2]++
+            if (dBottom <= edgeBand) edgeHitCounts[3]++
+
+            for (cIdx in 0..3) {
+                val cd = hypot(p.x - corners[cIdx].x, p.y - corners[cIdx].y)
+                if (cd < cornerMinDist[cIdx]) cornerMinDist[cIdx] = cd
+            }
+        }
+
+        if (qMask != 0b1111) return null
+
+        val ellipseRms = sqrt(sumEllipseSq / trimmed.size).toFloat()
+        val rectRms = sqrt(sumRectSq / trimmed.size).toFloat()
+        val cornersVisited = cornerMinDist.count { it <= minR * 0.30f }
+        val allFourEdgesCovered = edgeHitCounts.all { it >= max(2, trimmed.size / 25) }
+
+        val isRectCandidate = allFourEdgesCovered && cornersVisited >= 3 && rectRms <= 0.22f
+        val isEllipseCandidate = ellipseRms <= 0.24f
+
+        if (isRectCandidate && (!isEllipseCandidate || rectRms <= ellipseRms + 0.04f)) {
+            val ratio = minDim / maxDim
+            return if (ratio >= 0.85f) {
+                val half = (w + h) / 4f
+                RecognitionResult(
+                    RecognizedKind.SQUARE,
+                    sampleRect(cx - half, cy - half, cx + half, cy + half),
+                )
+            } else {
+                RecognitionResult(
+                    RecognizedKind.RECTANGLE,
+                    sampleRect(minX, minY, maxX, maxY),
+                )
+            }
+        }
+
+        if (isEllipseCandidate) {
+            val ratio = minDim / maxDim
+            return if (ratio >= 0.84f) {
+                val radius = (rx + ry) / 2f
+                RecognitionResult(
+                    RecognizedKind.CIRCLE,
+                    sampleEllipse(cx, cy, radius, radius),
+                )
+            } else {
+                RecognitionResult(
+                    RecognizedKind.ELLIPSE,
+                    sampleEllipse(cx, cy, rx, ry),
+                )
+            }
+        }
+
+        return null
+    }
+
+    private fun trimTrailingDwell(points: List<Pt>): List<Pt> {
+        val last = points.last()
+        var endIdx = points.lastIndex
+        while (endIdx > 4 && hypot(points[endIdx - 1].x - last.x, points[endIdx - 1].y - last.y) < 4f) {
+            endIdx--
+        }
+        return points.subList(0, endIdx + 1)
+    }
+
+    private fun sampleLine(x1: Float, y1: Float, x2: Float, y2: Float): List<Pt> {
+        val len = hypot(x2 - x1, y2 - y1)
+        val steps = (len / 6f).toInt().coerceIn(12, 160)
+        return (0..steps).map { i ->
+            val t = i.toFloat() / steps.toFloat()
+            Pt(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+        }
+    }
+
+    private fun sampleRect(l: Float, t: Float, r: Float, b: Float): List<Pt> {
+        val out = mutableListOf<Pt>()
+        fun addSeg(x1: Float, y1: Float, x2: Float, y2: Float, includeFirst: Boolean) {
+            val len = hypot(x2 - x1, y2 - y1)
+            val steps = (len / 8f).toInt().coerceIn(8, 60)
+            val start = if (includeFirst) 0 else 1
+            for (i in start..steps) {
+                val f = i.toFloat() / steps.toFloat()
+                out += Pt(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f)
+            }
+        }
+        addSeg(l, t, r, t, true)
+        addSeg(r, t, r, b, false)
+        addSeg(r, b, l, b, false)
+        addSeg(l, b, l, t, false)
+        return out
+    }
+
+    private fun sampleEllipse(cx: Float, cy: Float, rx: Float, ry: Float): List<Pt> {
+        val steps = 96
+        return (0..steps).map { i ->
+            val angle = (2.0 * PI * i.toDouble()) / steps.toDouble()
+            Pt(
+                cx + (rx * cos(angle)).toFloat(),
+                cy + (ry * sin(angle)).toFloat(),
+            )
+        }
+    }
+
+    private fun pointToSegmentDistance(
+        px: Float,
+        py: Float,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+    ): Float {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 0.0001f) return hypot(px - x1, py - y1)
+        val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+        val projX = x1 + t * dx
+        val projY = y1 + t * dy
+        return hypot(px - projX, py - projY)
+    }
+}

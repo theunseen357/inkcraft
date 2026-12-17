@@ -1,0 +1,91 @@
+package com.inkcraft.onyx.data
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+class NoteDatabase(context: Context) : SQLiteOpenHelper(
+    context.applicationContext,
+    DB_NAME,
+    null,
+    DB_VERSION,
+) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+        db.enableWriteAheadLogging()
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE notebooks (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                default_template TEXT NOT NULL,
+                pdf_path TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE pages (
+                id TEXT PRIMARY KEY,
+                notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+                page_index INTEGER NOT NULL,
+                template TEXT NOT NULL,
+                pdf_page_index INTEGER NOT NULL DEFAULT -1,
+                width_px INTEGER NOT NULL,
+                height_px INTEGER NOT NULL,
+                shapes_blob BLOB,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX idx_pages_notebook ON pages(notebook_id, page_index)")
+        createPageImagesTable(db)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_path TEXT") }
+            runCatching { db.execSQL("ALTER TABLE pages ADD COLUMN pdf_page_index INTEGER NOT NULL DEFAULT -1") }
+            createPageImagesTable(db)
+        }
+    }
+
+    private fun createPageImagesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS page_images (
+                id TEXT PRIMARY KEY,
+                page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                z_order INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_page_images_page ON page_images(page_id, z_order)")
+    }
+
+    companion object {
+        private const val DB_NAME = "inkcraft_onyx.db"
+        private const val DB_VERSION = 2
+    }
+}

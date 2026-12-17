@@ -1,0 +1,231 @@
+package com.inkcraft.onyx.data
+
+import com.inkcraft.onyx.model.PageImage
+import com.inkcraft.onyx.model.PageTemplate
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+/**
+ * Portable, self-contained `.inkcraft` ZIP archive codec for saving & restoring complete notebooks
+ * (metadata, folder name, all pages + Onyx shape blobs, embedded images/snips, and attached PDF)
+ * inside any user-chosen Notebook Save Folder.
+ *
+ * Pure JVM/Java ZIP + UTF-8 text metadata (zero Android framework dependencies).
+ */
+object NotebookArchiveCodec {
+
+    const val FILE_EXTENSION = ".inkcraft"
+    const val MIME_TYPE = "application/octet-stream"
+
+    data class PageBundle(
+        val id: String,
+        val pageIndex: Int,
+        val template: PageTemplate,
+        val pdfPageIndex: Int,
+        val widthPx: Int,
+        val heightPx: Int,
+        val updatedAt: Long,
+        val shapesBlob: ByteArray,
+    )
+
+    data class ImageBundle(
+        val id: String,
+        val pageId: String,
+        val entryName: String,
+        val x: Float,
+        val y: Float,
+        val width: Float,
+        val height: Float,
+        val zOrder: Int,
+        val fileBytes: ByteArray,
+    )
+
+    data class NotebookBundle(
+        val id: String,
+        val title: String,
+        val folderName: String?,
+        val defaultTemplate: PageTemplate,
+        val createdAt: Long,
+        val updatedAt: Long,
+        val pages: List<PageBundle>,
+        val images: List<ImageBundle>,
+        val pdfBytes: ByteArray?,
+    )
+
+    fun archiveFileName(title: String, notebookId: String): String {
+        val safeTitle = title.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_').ifEmpty { "Notebook" }
+        val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
+        return "${safeTitle}__${shortId}$FILE_EXTENSION"
+    }
+
+    fun idSuffix(notebookId: String): String {
+        val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
+        return "__${shortId}$FILE_EXTENSION"
+    }
+
+    fun writeArchive(bundle: NotebookBundle, outputStream: OutputStream) {
+        ZipOutputStream(BufferedOutputStream(outputStream)).use { zos ->
+            // 1. meta.txt
+            val meta = StringBuilder().apply {
+                append("version=1\n")
+                append("id=").append(escapeValue(bundle.id)).append('\n')
+                append("title=").append(escapeValue(bundle.title)).append('\n')
+                append("folderName=").append(escapeValue(bundle.folderName.orEmpty())).append('\n')
+                append("defaultTemplate=").append(bundle.defaultTemplate.id).append('\n')
+                append("createdAt=").append(bundle.createdAt).append('\n')
+                append("updatedAt=").append(bundle.updatedAt).append('\n')
+                append("hasPdf=").append(bundle.pdfBytes != null).append('\n')
+            }.toString()
+            putEntry(zos, "meta.txt", meta.toByteArray(Charsets.UTF_8))
+
+            // 2. pages.txt + shapes/<pageId>.bin
+            val pagesTxt = StringBuilder()
+            for (p in bundle.pages) {
+                pagesTxt.append("page|")
+                    .append(escapePipe(p.id)).append('|')
+                    .append(p.pageIndex).append('|')
+                    .append(p.template.id).append('|')
+                    .append(p.pdfPageIndex).append('|')
+                    .append(p.widthPx).append('|')
+                    .append(p.heightPx).append('|')
+                    .append(p.updatedAt).append('\n')
+                putEntry(zos, "shapes/${p.id}.bin", p.shapesBlob)
+            }
+            putEntry(zos, "pages.txt", pagesTxt.toString().toByteArray(Charsets.UTF_8))
+
+            // 3. images.txt + media/<entryName>
+            val imagesTxt = StringBuilder()
+            for (img in bundle.images) {
+                imagesTxt.append("img|")
+                    .append(escapePipe(img.id)).append('|')
+                    .append(escapePipe(img.pageId)).append('|')
+                    .append(escapePipe(img.entryName)).append('|')
+                    .append(img.x).append('|')
+                    .append(img.y).append('|')
+                    .append(img.width).append('|')
+                    .append(img.height).append('|')
+                    .append(img.zOrder).append('\n')
+                putEntry(zos, "media/${img.entryName}", img.fileBytes)
+            }
+            putEntry(zos, "images.txt", imagesTxt.toString().toByteArray(Charsets.UTF_8))
+
+            // 4. Optional PDF background
+            if (bundle.pdfBytes != null) {
+                putEntry(zos, "document.pdf", bundle.pdfBytes)
+            }
+        }
+    }
+
+    fun readArchive(inputStream: InputStream): NotebookBundle? {
+        val entries = HashMap<String, ByteArray>()
+        ZipInputStream(inputStream).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val baos = ByteArrayOutputStream()
+                    zis.copyTo(baos)
+                    entries[entry.name] = baos.toByteArray()
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+
+        val metaBytes = entries["meta.txt"] ?: return null
+        val metaMap = HashMap<String, String>()
+        for (line in metaBytes.toString(Charsets.UTF_8).lineSequence()) {
+            val eq = line.indexOf('=')
+            if (eq > 0) {
+                metaMap[line.substring(0, eq).trim()] = unescapeValue(line.substring(eq + 1))
+            }
+        }
+
+        val id = metaMap["id"]?.takeIf { it.isNotBlank() } ?: return null
+        val title = metaMap["title"]?.takeIf { it.isNotBlank() } ?: "Restored Notebook"
+        val folderName = metaMap["folderName"]?.takeIf { it.isNotBlank() }
+        val defaultTemplate = PageTemplate.fromId(metaMap["defaultTemplate"] ?: PageTemplate.BLANK.id)
+        val createdAt = metaMap["createdAt"]?.toLongOrNull() ?: System.currentTimeMillis()
+        val updatedAt = metaMap["updatedAt"]?.toLongOrNull() ?: createdAt
+
+        val pages = mutableListOf<PageBundle>()
+        entries["pages.txt"]?.toString(Charsets.UTF_8)?.lineSequence()?.forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("page|")) {
+                val parts = trimmed.split("|")
+                if (parts.size >= 8) {
+                    val pageId = parts[1]
+                    pages += PageBundle(
+                        id = pageId,
+                        pageIndex = parts[2].toIntOrNull() ?: pages.size,
+                        template = PageTemplate.fromId(parts[3]),
+                        pdfPageIndex = parts[4].toIntOrNull() ?: -1,
+                        widthPx = parts[5].toIntOrNull() ?: 0,
+                        heightPx = parts[6].toIntOrNull() ?: 0,
+                        updatedAt = parts[7].toLongOrNull() ?: updatedAt,
+                        shapesBlob = entries["shapes/$pageId.bin"] ?: ByteArray(0),
+                    )
+                }
+            }
+        }
+        pages.sortBy { it.pageIndex }
+
+        val images = mutableListOf<ImageBundle>()
+        entries["images.txt"]?.toString(Charsets.UTF_8)?.lineSequence()?.forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("img|")) {
+                val parts = trimmed.split("|")
+                if (parts.size >= 9) {
+                    val entryName = parts[3]
+                    val bytes = entries["media/$entryName"] ?: return@forEach
+                    images += ImageBundle(
+                        id = parts[1],
+                        pageId = parts[2],
+                        entryName = entryName,
+                        x = parts[4].toFloatOrNull() ?: 0f,
+                        y = parts[5].toFloatOrNull() ?: 0f,
+                        width = parts[6].toFloatOrNull() ?: 200f,
+                        height = parts[7].toFloatOrNull() ?: 200f,
+                        zOrder = parts[8].toIntOrNull() ?: 0,
+                        fileBytes = bytes,
+                    )
+                }
+            }
+        }
+
+        val pdfBytes = entries["document.pdf"]
+
+        return NotebookBundle(
+            id = id,
+            title = title,
+            folderName = folderName,
+            defaultTemplate = defaultTemplate,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
+            pages = pages,
+            images = images,
+            pdfBytes = pdfBytes,
+        )
+    }
+
+    fun writeBytesToFile(bytes: ByteArray, dest: File) {
+        dest.parentFile?.mkdirs()
+        FileOutputStream(dest).use { it.write(bytes) }
+    }
+
+    private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
+        zos.putNextEntry(ZipEntry(name))
+        zos.write(data)
+        zos.closeEntry()
+    }
+
+    private fun escapeValue(v: String): String = v.replace("\\", "\\\\").replace("\n", "\\n")
+    private fun unescapeValue(v: String): String = v.replace("\\n", "\n").replace("\\\\", "\\")
+    private fun escapePipe(v: String): String = v.replace("|", "_").replace("\n", "")
+}

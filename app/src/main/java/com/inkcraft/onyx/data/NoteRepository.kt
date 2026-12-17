@@ -1,0 +1,1064 @@
+package com.inkcraft.onyx.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import com.inkcraft.onyx.model.FolderRecord
+import com.inkcraft.onyx.model.NotebookRecord
+import com.inkcraft.onyx.model.PageImage
+import com.inkcraft.onyx.model.PageRecord
+import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.pen.shape.Shape
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.Executors
+
+/**
+ * Thread-safe SQLite repository for folders, notebooks (including PDF notebooks),
+ * pages, embedded images/snips, and binary-encoded Onyx Shapes, with optional automatic
+ * syncing to a user-chosen Default Notebook Save Folder (SAF).
+ */
+class NoteRepository private constructor(private val appContext: Context) {
+
+    private val dbHelper = NoteDatabase(appContext)
+    private val syncExecutor = Executors.newSingleThreadExecutor()
+
+    val pdfStorageDir: File
+        get() = File(appContext.filesDir, "pdfs").apply { mkdirs() }
+
+    val imageStorageDir: File
+        get() = File(appContext.filesDir, "images").apply { mkdirs() }
+
+    @Synchronized
+    fun ensureStarterNotebook(): NotebookRecord {
+        val existing = listNotebooks(null)
+        if (existing.isNotEmpty()) return existing.first()
+        return createNotebook(
+            title = "Quick Notes",
+            folderId = null,
+            template = PageTemplate.LINED,
+        )
+    }
+
+    @Synchronized
+    fun listFolders(): List<FolderRecord> {
+        val out = mutableListOf<FolderRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT f.id, f.name, f.created_at,
+                   (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id) AS nb_count
+            FROM folders f
+            ORDER BY f.name COLLATE NOCASE ASC
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += FolderRecord(
+                    id = c.getString(0),
+                    name = c.getString(1),
+                    createdAt = c.getLong(2),
+                    notebookCount = c.getInt(3),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun createFolder(name: String): FolderRecord {
+        val trimmed = name.trim().ifEmpty { "Folder" }
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        dbHelper.writableDatabase.insertOrThrow("folders", null, ContentValues().apply {
+            put("id", id)
+            put("name", trimmed)
+            put("created_at", now)
+        })
+        return FolderRecord(id, trimmed, now, 0)
+    }
+
+    @Synchronized
+    fun findOrCreateFolder(name: String): FolderRecord {
+        val existing = listFolders().firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+        return existing ?: createFolder(name)
+    }
+
+    @Synchronized
+    fun renameFolder(folderId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        dbHelper.writableDatabase.update(
+            "folders",
+            ContentValues().apply { put("name", trimmed) },
+            "id = ?",
+            arrayOf(folderId),
+        )
+    }
+
+    @Synchronized
+    fun deleteFolder(folderId: String) {
+        dbHelper.writableDatabase.delete("folders", "id = ?", arrayOf(folderId))
+    }
+
+    @Synchronized
+    fun listNotebooks(folderId: String?): List<NotebookRecord> {
+        val sql = if (folderId == null) {
+            """
+            SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
+                   (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
+                   n.pdf_path
+            FROM notebooks n
+            ORDER BY n.updated_at DESC
+            """.trimIndent()
+        } else {
+            """
+            SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
+                   (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
+                   n.pdf_path
+            FROM notebooks n
+            WHERE n.folder_id = ?
+            ORDER BY n.updated_at DESC
+            """.trimIndent()
+        }
+        val args = if (folderId == null) null else arrayOf(folderId)
+        val out = mutableListOf<NotebookRecord>()
+        dbHelper.readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                out += NotebookRecord(
+                    id = c.getString(0),
+                    folderId = if (c.isNull(1)) null else c.getString(1),
+                    title = c.getString(2),
+                    defaultTemplate = PageTemplate.fromId(c.getString(3)),
+                    createdAt = c.getLong(4),
+                    updatedAt = c.getLong(5),
+                    pageCount = c.getInt(6).coerceAtLeast(1),
+                    pdfPath = if (c.isNull(7)) null else c.getString(7),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun listPdfNotebooks(): List<NotebookRecord> {
+        return listNotebooks(null).filter { it.isPdfNotebook }
+    }
+
+    @Synchronized
+    fun getNotebook(notebookId: String): NotebookRecord? {
+        val sql = """
+            SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
+                   (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
+                   n.pdf_path
+            FROM notebooks n
+            WHERE n.id = ?
+        """.trimIndent()
+        dbHelper.readableDatabase.rawQuery(sql, arrayOf(notebookId)).use { c ->
+            if (!c.moveToFirst()) return null
+            return NotebookRecord(
+                id = c.getString(0),
+                folderId = if (c.isNull(1)) null else c.getString(1),
+                title = c.getString(2),
+                defaultTemplate = PageTemplate.fromId(c.getString(3)),
+                createdAt = c.getLong(4),
+                updatedAt = c.getLong(5),
+                pageCount = c.getInt(6).coerceAtLeast(1),
+                pdfPath = if (c.isNull(7)) null else c.getString(7),
+            )
+        }
+    }
+
+    @Synchronized
+    fun createNotebook(
+        title: String,
+        folderId: String?,
+        template: PageTemplate,
+    ): NotebookRecord {
+        val trimmed = title.trim().ifEmpty { "Untitled Notebook" }
+        val now = System.currentTimeMillis()
+        val nbId = UUID.randomUUID().toString()
+        val pageId = UUID.randomUUID().toString()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", nbId)
+                if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                put("title", trimmed)
+                put("default_template", template.id)
+                putNull("pdf_path")
+                put("created_at", now)
+                put("updated_at", now)
+            })
+            db.insertOrThrow("pages", null, ContentValues().apply {
+                put("id", pageId)
+                put("notebook_id", nbId)
+                put("page_index", 0)
+                put("template", template.id)
+                put("pdf_page_index", -1)
+                put("width_px", 0)
+                put("height_px", 0)
+                put("shapes_blob", ByteArray(0))
+                put("updated_at", now)
+            })
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(nbId)
+        return NotebookRecord(nbId, folderId, trimmed, template, now, now, 1, null)
+    }
+
+    /**
+     * Imports a PDF from Uri or local File into private storage and creates a multi-page PDF notebook.
+     */
+    @Synchronized
+    fun importPdfNotebook(
+        sourceUri: Uri?,
+        sourceFile: File?,
+        title: String,
+        folderId: String?,
+    ): NotebookRecord {
+        val nbId = UUID.randomUUID().toString()
+        val destFile = File(pdfStorageDir, "$nbId.pdf")
+        if (sourceUri != null) {
+            appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
+                FileOutputStream(destFile).use { output -> input.copyTo(output) }
+            } ?: throw IllegalStateException("Cannot read selected PDF file")
+        } else if (sourceFile != null && sourceFile.exists()) {
+            sourceFile.copyTo(destFile, overwrite = true)
+        } else {
+            throw IllegalArgumentException("No PDF source provided")
+        }
+
+        val pageCount = PdfPageRenderer.getPageCount(destFile.absolutePath).coerceAtLeast(1)
+        val trimmed = title.removeSuffix(".pdf").removeSuffix(".PDF").trim().ifEmpty { "PDF Document" }
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", nbId)
+                if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                put("title", trimmed)
+                put("default_template", PageTemplate.BLANK.id)
+                put("pdf_path", destFile.absolutePath)
+                put("created_at", now)
+                put("updated_at", now)
+            })
+            for (i in 0 until pageCount) {
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", UUID.randomUUID().toString())
+                    put("notebook_id", nbId)
+                    put("page_index", i)
+                    put("template", PageTemplate.BLANK.id)
+                    put("pdf_page_index", i)
+                    put("width_px", 0)
+                    put("height_px", 0)
+                    put("shapes_blob", ByteArray(0))
+                    put("updated_at", now)
+                })
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(nbId)
+        return NotebookRecord(nbId, folderId, trimmed, PageTemplate.BLANK, now, now, pageCount, destFile.absolutePath)
+    }
+
+    /**
+     * Persists a notebook parsed from a Boox `.note` file directly into SQLite.
+     */
+    @Synchronized
+    fun createNotebookWithPages(
+        title: String,
+        folderId: String?,
+        template: PageTemplate,
+        pagesShapes: List<Pair<List<Shape>, Pair<Int, Int>>>,
+    ): NotebookRecord {
+        val trimmed = title.trim().ifEmpty { "Boox Note" }
+        val now = System.currentTimeMillis()
+        val nbId = UUID.randomUUID().toString()
+        val effectivePages = if (pagesShapes.isEmpty()) {
+            listOf(emptyList<Shape>() to (0 to 0))
+        } else {
+            pagesShapes
+        }
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", nbId)
+                if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                put("title", trimmed)
+                put("default_template", template.id)
+                putNull("pdf_path")
+                put("created_at", now)
+                put("updated_at", now)
+            })
+            effectivePages.forEachIndexed { idx, (shapes, dims) ->
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", UUID.randomUUID().toString())
+                    put("notebook_id", nbId)
+                    put("page_index", idx)
+                    put("template", template.id)
+                    put("pdf_page_index", -1)
+                    put("width_px", dims.first)
+                    put("height_px", dims.second)
+                    put("shapes_blob", ShapeCodec.encodeShapes(shapes))
+                    put("updated_at", now)
+                })
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(nbId)
+        return NotebookRecord(nbId, folderId, trimmed, template, now, now, effectivePages.size, null)
+    }
+
+    @Synchronized
+    fun renameNotebook(notebookId: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return
+        dbHelper.writableDatabase.update(
+            "notebooks",
+            ContentValues().apply {
+                put("title", trimmed)
+                put("updated_at", System.currentTimeMillis())
+            },
+            "id = ?",
+            arrayOf(notebookId),
+        )
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun moveNotebookToFolder(notebookId: String, folderId: String?) {
+        dbHelper.writableDatabase.update(
+            "notebooks",
+            ContentValues().apply {
+                if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                put("updated_at", System.currentTimeMillis())
+            },
+            "id = ?",
+            arrayOf(notebookId),
+        )
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun deleteNotebook(notebookId: String) {
+        val nb = getNotebook(notebookId)
+        val pages = listPages(notebookId)
+        val imagePaths = pages.flatMap { listPageImages(it.id).map { img -> img.filePath } }
+        dbHelper.writableDatabase.delete("notebooks", "id = ?", arrayOf(notebookId))
+        nb?.pdfPath?.let { path ->
+            PdfPageRenderer.evictPdf(path)
+            runCatching { File(path).delete() }
+        }
+        imagePaths.forEach { path -> runCatching { File(path).delete() } }
+        deleteNotebookFromCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun listPages(notebookId: String): List<PageRecord> {
+        val out = mutableListOf<PageRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT id, notebook_id, page_index, template, width_px, height_px, updated_at, pdf_page_index
+            FROM pages
+            WHERE notebook_id = ?
+            ORDER BY page_index ASC
+            """.trimIndent(),
+            arrayOf(notebookId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += PageRecord(
+                    id = c.getString(0),
+                    notebookId = c.getString(1),
+                    pageIndex = c.getInt(2),
+                    template = PageTemplate.fromId(c.getString(3)),
+                    widthPx = c.getInt(4),
+                    heightPx = c.getInt(5),
+                    updatedAt = c.getLong(6),
+                    pdfPageIndex = c.getInt(7),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun addPage(notebookId: String, template: PageTemplate): PageRecord {
+        val pages = listPages(notebookId)
+        val nextIndex = (pages.maxOfOrNull { it.pageIndex } ?: -1) + 1
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("pages", null, ContentValues().apply {
+                put("id", id)
+                put("notebook_id", notebookId)
+                put("page_index", nextIndex)
+                put("template", template.id)
+                put("pdf_page_index", -1)
+                put("width_px", 0)
+                put("height_px", 0)
+                put("shapes_blob", ByteArray(0))
+                put("updated_at", now)
+            })
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+        return PageRecord(id, notebookId, nextIndex, template, 0, 0, now, -1)
+    }
+
+    @Synchronized
+    fun duplicatePage(notebookId: String, sourcePageId: String): PageRecord? {
+        val pages = listPages(notebookId)
+        val src = pages.firstOrNull { it.id == sourcePageId } ?: return null
+        val srcBlob = loadRawShapesBlob(sourcePageId)
+        val srcImages = listPageImages(sourcePageId)
+        val nextIndex = (pages.maxOfOrNull { it.pageIndex } ?: -1) + 1
+        val now = System.currentTimeMillis()
+        val newId = UUID.randomUUID().toString()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("pages", null, ContentValues().apply {
+                put("id", newId)
+                put("notebook_id", notebookId)
+                put("page_index", nextIndex)
+                put("template", src.template.id)
+                put("pdf_page_index", src.pdfPageIndex)
+                put("width_px", src.widthPx)
+                put("height_px", src.heightPx)
+                put("shapes_blob", srcBlob)
+                put("updated_at", now)
+            })
+            for (img in srcImages) {
+                val copyId = UUID.randomUUID().toString()
+                val copyFile = File(imageStorageDir, "$copyId.png")
+                runCatching { File(img.filePath).copyTo(copyFile, overwrite = true) }
+                db.insertOrThrow("page_images", null, ContentValues().apply {
+                    put("id", copyId)
+                    put("page_id", newId)
+                    put("file_path", copyFile.absolutePath)
+                    put("x", img.x)
+                    put("y", img.y)
+                    put("width", img.width)
+                    put("height", img.height)
+                    put("z_order", img.zOrder)
+                })
+            }
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+        return PageRecord(newId, notebookId, nextIndex, src.template, src.widthPx, src.heightPx, now, src.pdfPageIndex)
+    }
+
+    @Synchronized
+    fun deletePage(notebookId: String, pageId: String): Boolean {
+        val pages = listPages(notebookId)
+        if (pages.size <= 1) return false
+        val imagePaths = listPageImages(pageId).map { it.filePath }
+        val db = dbHelper.writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            db.delete("pages", "id = ?", arrayOf(pageId))
+            val remaining = listPages(notebookId)
+            remaining.forEachIndexed { idx, p ->
+                if (p.pageIndex != idx) {
+                    db.update(
+                        "pages",
+                        ContentValues().apply { put("page_index", idx) },
+                        "id = ?",
+                        arrayOf(p.id),
+                    )
+                }
+            }
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        imagePaths.forEach { path -> runCatching { File(path).delete() } }
+        syncNotebookToCustomFolderAsync(notebookId)
+        return true
+    }
+
+    @Synchronized
+    fun insertPageAt(notebookId: String, insertIndex: Int, template: PageTemplate): PageRecord {
+        val existing = listPages(notebookId)
+        val clampedIndex = insertIndex.coerceIn(0, existing.size)
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (i in existing.size - 1 downTo clampedIndex) {
+                db.update(
+                    "pages",
+                    ContentValues().apply { put("page_index", i + 1) },
+                    "id = ?",
+                    arrayOf(existing[i].id),
+                )
+            }
+            db.insertOrThrow("pages", null, ContentValues().apply {
+                put("id", id)
+                put("notebook_id", notebookId)
+                put("page_index", clampedIndex)
+                put("template", template.id)
+                put("pdf_page_index", -1)
+                put("width_px", 0)
+                put("height_px", 0)
+                put("shapes_blob", ByteArray(0))
+                put("updated_at", now)
+            })
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+        return PageRecord(id, notebookId, clampedIndex, template, 0, 0, now, -1)
+    }
+
+    @Synchronized
+    fun reorderPages(notebookId: String, orderedPageIds: List<String>) {
+        if (orderedPageIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            orderedPageIds.forEachIndexed { idx, pageId ->
+                db.update(
+                    "pages",
+                    ContentValues().apply { put("page_index", idx) },
+                    "id = ? AND notebook_id = ?",
+                    arrayOf(pageId, notebookId),
+                )
+            }
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun deletePages(notebookId: String, pageIds: Set<String>): Int {
+        if (pageIds.isEmpty()) return 0
+        val allPages = listPages(notebookId)
+        if (allPages.size <= 1) return 0
+        // Always keep at least one page in the notebook
+        val toDelete = allPages.filter { it.id in pageIds }.let { candidates ->
+            if (candidates.size >= allPages.size) candidates.dropLast(1) else candidates
+        }
+        if (toDelete.isEmpty()) return 0
+        val imagePaths = toDelete.flatMap { listPageImages(it.id).map { img -> img.filePath } }
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (p in toDelete) {
+                db.delete("pages", "id = ? AND notebook_id = ?", arrayOf(p.id, notebookId))
+            }
+            val remaining = listPages(notebookId)
+            remaining.forEachIndexed { idx, p ->
+                if (p.pageIndex != idx) {
+                    db.update(
+                        "pages",
+                        ContentValues().apply { put("page_index", idx) },
+                        "id = ?",
+                        arrayOf(p.id),
+                    )
+                }
+            }
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        imagePaths.forEach { path -> runCatching { File(path).delete() } }
+        syncNotebookToCustomFolderAsync(notebookId)
+        return toDelete.size
+    }
+
+    @Synchronized
+    fun updatePageTemplate(notebookId: String, pageId: String, template: PageTemplate) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                "pages",
+                ContentValues().apply {
+                    put("template", template.id)
+                    put("updated_at", now)
+                },
+                "id = ?",
+                arrayOf(pageId),
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun loadPageShapes(pageId: String): List<Shape> {
+        return ShapeCodec.decodeShapes(loadRawShapesBlob(pageId))
+    }
+
+    @Synchronized
+    fun savePageShapes(
+        notebookId: String,
+        pageId: String,
+        shapes: List<Shape>,
+        widthPx: Int,
+        heightPx: Int,
+    ) {
+        val blob = ShapeCodec.encodeShapes(shapes)
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                "pages",
+                ContentValues().apply {
+                    put("shapes_blob", blob)
+                    if (widthPx > 0) put("width_px", widthPx)
+                    if (heightPx > 0) put("height_px", heightPx)
+                    put("updated_at", now)
+                },
+                "id = ?",
+                arrayOf(pageId),
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    // ---- Page Images & PDF Snips ----
+
+    @Synchronized
+    fun listPageImages(pageId: String): List<PageImage> {
+        val out = mutableListOf<PageImage>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT id, page_id, file_path, x, y, width, height, z_order
+            FROM page_images
+            WHERE page_id = ?
+            ORDER BY z_order ASC
+            """.trimIndent(),
+            arrayOf(pageId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += PageImage(
+                    id = c.getString(0),
+                    pageId = c.getString(1),
+                    filePath = c.getString(2),
+                    x = c.getFloat(3),
+                    y = c.getFloat(4),
+                    width = c.getFloat(5),
+                    height = c.getFloat(6),
+                    zOrder = c.getInt(7),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun importImageFromUri(sourceUri: Uri): File {
+        val id = UUID.randomUUID().toString()
+        val destFile = File(imageStorageDir, "$id.png")
+        val decoded = appContext.contentResolver.openInputStream(sourceUri)?.use { stream ->
+            BitmapFactory.decodeStream(stream)
+        } ?: throw IllegalStateException("Unable to decode image")
+        try {
+            val maxDim = 2048
+            val finalBmp = if (decoded.width > maxDim || decoded.height > maxDim) {
+                val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height)
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else {
+                decoded
+            }
+            FileOutputStream(destFile).use { out ->
+                finalBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (finalBmp !== decoded) finalBmp.recycle()
+        } finally {
+            decoded.recycle()
+        }
+        return destFile
+    }
+
+    @Synchronized
+    fun copyImageToStorage(sourceFile: File): File {
+        val destFile = File(imageStorageDir, "${UUID.randomUUID()}.png")
+        sourceFile.copyTo(destFile, overwrite = true)
+        return destFile
+    }
+
+    @Synchronized
+    fun upsertPageImage(notebookId: String, image: PageImage) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict(
+                "page_images",
+                null,
+                ContentValues().apply {
+                    put("id", image.id)
+                    put("page_id", image.pageId)
+                    put("file_path", image.filePath)
+                    put("x", image.x)
+                    put("y", image.y)
+                    put("width", image.width)
+                    put("height", image.height)
+                    put("z_order", image.zOrder)
+                },
+                android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun deletePageImage(notebookId: String, image: PageImage) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("page_images", "id = ?", arrayOf(image.id))
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        runCatching { File(image.filePath).delete() }
+        syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    // ---- Custom Default Notebook Folder Sync & Restore (SAF) ----
+
+    fun syncNotebookToCustomFolderAsync(notebookId: String) {
+        if (StorageSettings.getNotebookFolderUri(appContext) == null) return
+        syncExecutor.execute {
+            runCatching { syncNotebookToCustomFolder(notebookId) }
+        }
+    }
+
+    fun deleteNotebookFromCustomFolderAsync(notebookId: String) {
+        val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return
+        syncExecutor.execute {
+            runCatching {
+                StorageSettings.deleteFilesMatchingSuffixInTree(
+                    appContext,
+                    treeUri,
+                    NotebookArchiveCodec.idSuffix(notebookId),
+                )
+            }
+        }
+    }
+
+    fun syncNotebookToCustomFolder(notebookId: String): Boolean {
+        val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return false
+        val bundle = buildNotebookBundleSnapshot(notebookId) ?: return false
+        val fileName = NotebookArchiveCodec.archiveFileName(bundle.title, bundle.id)
+        val suffix = NotebookArchiveCodec.idSuffix(bundle.id)
+        // Clean up any older filename for the same notebook ID (e.g. after rename)
+        val existingWithId = StorageSettings.listFilesInTree(appContext, treeUri, suffix)
+        for ((oldName, oldUri) in existingWithId) {
+            if (!oldName.equals(fileName, ignoreCase = true)) {
+                runCatching { android.provider.DocumentsContract.deleteDocument(appContext.contentResolver, oldUri) }
+            }
+        }
+        StorageSettings.writeFileInTree(
+            context = appContext,
+            treeUri = treeUri,
+            fileName = fileName,
+            mimeType = NotebookArchiveCodec.MIME_TYPE,
+        ) { out ->
+            NotebookArchiveCodec.writeArchive(bundle, out)
+        }
+        return true
+    }
+
+    fun syncAllNotebooksToCustomFolder(): Int {
+        if (StorageSettings.getNotebookFolderUri(appContext) == null) return 0
+        val all = listNotebooks(null)
+        var synced = 0
+        for (nb in all) {
+            if (runCatching { syncNotebookToCustomFolder(nb.id) }.getOrDefault(false)) {
+                synced++
+            }
+        }
+        return synced
+    }
+
+    fun countArchivesInCustomFolder(): Int {
+        val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return 0
+        return StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.FILE_EXTENSION).size
+    }
+
+    fun restoreNotebooksFromCustomFolder(): Int {
+        val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return 0
+        val files = StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.FILE_EXTENSION)
+        var restored = 0
+        for ((_, docUri) in files) {
+            val bundle = runCatching {
+                appContext.contentResolver.openInputStream(docUri)?.use { input ->
+                    NotebookArchiveCodec.readArchive(input)
+                }
+            }.getOrNull() ?: continue
+            if (importNotebookBundleIfNewer(bundle)) {
+                restored++
+            }
+        }
+        return restored
+    }
+
+    @Synchronized
+    private fun buildNotebookBundleSnapshot(notebookId: String): NotebookArchiveCodec.NotebookBundle? {
+        val nb = getNotebook(notebookId) ?: return null
+        val folderName = nb.folderId?.let { fId ->
+            listFolders().firstOrNull { it.id == fId }?.name
+        }
+        val pageRecords = listPages(notebookId)
+        val pageBundles = pageRecords.map { p ->
+            NotebookArchiveCodec.PageBundle(
+                id = p.id,
+                pageIndex = p.pageIndex,
+                template = p.template,
+                pdfPageIndex = p.pdfPageIndex,
+                widthPx = p.widthPx,
+                heightPx = p.heightPx,
+                updatedAt = p.updatedAt,
+                shapesBlob = loadRawShapesBlob(p.id),
+            )
+        }
+        val imgBundles = mutableListOf<NotebookArchiveCodec.ImageBundle>()
+        for (p in pageRecords) {
+            for (img in listPageImages(p.id)) {
+                val f = File(img.filePath)
+                if (!f.exists()) continue
+                val bytes = runCatching { f.readBytes() }.getOrNull() ?: continue
+                imgBundles += NotebookArchiveCodec.ImageBundle(
+                    id = img.id,
+                    pageId = img.pageId,
+                    entryName = "${img.id}.png",
+                    x = img.x,
+                    y = img.y,
+                    width = img.width,
+                    height = img.height,
+                    zOrder = img.zOrder,
+                    fileBytes = bytes,
+                )
+            }
+        }
+        val pdfBytes = nb.pdfPath?.let { path ->
+            val f = File(path)
+            if (f.exists()) runCatching { f.readBytes() }.getOrNull() else null
+        }
+        return NotebookArchiveCodec.NotebookBundle(
+            id = nb.id,
+            title = nb.title,
+            folderName = folderName,
+            defaultTemplate = nb.defaultTemplate,
+            createdAt = nb.createdAt,
+            updatedAt = nb.updatedAt,
+            pages = pageBundles,
+            images = imgBundles,
+            pdfBytes = pdfBytes,
+        )
+    }
+
+    @Synchronized
+    private fun importNotebookBundleIfNewer(bundle: NotebookArchiveCodec.NotebookBundle): Boolean {
+        val existing = getNotebook(bundle.id)
+        if (existing != null && existing.updatedAt >= bundle.updatedAt) {
+            return false
+        }
+
+        val folderId = bundle.folderName?.takeIf { it.isNotBlank() }?.let { findOrCreateFolder(it).id }
+        val pdfPath = if (bundle.pdfBytes != null) {
+            val dest = File(pdfStorageDir, "${bundle.id}.pdf")
+            NotebookArchiveCodec.writeBytesToFile(bundle.pdfBytes, dest)
+            dest.absolutePath
+        } else {
+            null
+        }
+
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            if (existing != null) {
+                db.delete("notebooks", "id = ?", arrayOf(bundle.id))
+            }
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", bundle.id)
+                if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                put("title", bundle.title)
+                put("default_template", bundle.defaultTemplate.id)
+                if (pdfPath != null) put("pdf_path", pdfPath) else putNull("pdf_path")
+                put("created_at", bundle.createdAt)
+                put("updated_at", bundle.updatedAt)
+            })
+            val pagesToInsert = if (bundle.pages.isEmpty()) {
+                listOf(
+                    NotebookArchiveCodec.PageBundle(
+                        id = UUID.randomUUID().toString(),
+                        pageIndex = 0,
+                        template = bundle.defaultTemplate,
+                        pdfPageIndex = -1,
+                        widthPx = 0,
+                        heightPx = 0,
+                        updatedAt = bundle.updatedAt,
+                        shapesBlob = ByteArray(0),
+                    ),
+                )
+            } else {
+                bundle.pages
+            }
+            for (p in pagesToInsert) {
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", p.id)
+                    put("notebook_id", bundle.id)
+                    put("page_index", p.pageIndex)
+                    put("template", p.template.id)
+                    put("pdf_page_index", p.pdfPageIndex)
+                    put("width_px", p.widthPx)
+                    put("height_px", p.heightPx)
+                    put("shapes_blob", p.shapesBlob)
+                    put("updated_at", p.updatedAt)
+                })
+            }
+            for (img in bundle.images) {
+                val destImg = File(imageStorageDir, "${img.id}.png")
+                NotebookArchiveCodec.writeBytesToFile(img.fileBytes, destImg)
+                db.insertWithOnConflict(
+                    "page_images",
+                    null,
+                    ContentValues().apply {
+                        put("id", img.id)
+                        put("page_id", img.pageId)
+                        put("file_path", destImg.absolutePath)
+                        put("x", img.x)
+                        put("y", img.y)
+                        put("width", img.width)
+                        put("height", img.height)
+                        put("z_order", img.zOrder)
+                    },
+                    android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return true
+    }
+
+    private fun loadRawShapesBlob(pageId: String): ByteArray {
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT shapes_blob FROM pages WHERE id = ?",
+            arrayOf(pageId),
+        ).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return ByteArray(0)
+            return c.getBlob(0) ?: ByteArray(0)
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: NoteRepository? = null
+
+        fun getInstance(context: Context): NoteRepository {
+            return instance ?: synchronized(this) {
+                instance ?: NoteRepository(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}

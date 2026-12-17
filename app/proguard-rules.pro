@@ -1,0 +1,3 @@
+-keep class com.onyx.android.sdk.** { *; }
+-keep class android.onyx.** { *; }
+-dontwarn com.onyx.android.sdk.**

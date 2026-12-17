@@ -1,0 +1,144 @@
+package com.inkcraft.onyx.model;
+
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.RectF;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+/**
+ * Draws crisp monochrome E-Ink page templates (Blank, Ruled, Grid, Dot Grid, Cornell).
+ * Supports clipping to a dirty rect so partial erase redraws seamlessly restore template lines.
+ */
+public final class TemplateRenderer {
+
+    private static final int LINE_COLOR = 0xFFB8B8B8;
+    private static final int MARGIN_COLOR = 0xFF888888;
+    private static final int DOT_COLOR = 0xFF8C8C8C;
+
+    private TemplateRenderer() {
+    }
+
+    public static void drawTemplate(@NonNull Canvas canvas,
+                                    int width,
+                                    int height,
+                                    @Nullable PageTemplate template,
+                                    @Nullable RectF clipRect) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        int saveCount = canvas.save();
+        if (clipRect != null) {
+            canvas.clipRect(clipRect);
+        }
+        Paint bgPaint = new Paint();
+        bgPaint.setColor(Color.WHITE);
+        bgPaint.setStyle(Paint.Style.FILL);
+        bgPaint.setAntiAlias(false);
+        if (clipRect != null) {
+            canvas.drawRect(clipRect, bgPaint);
+        } else {
+            canvas.drawRect(0f, 0f, width, height, bgPaint);
+        }
+
+        PageTemplate effective = template != null ? template : PageTemplate.BLANK;
+        switch (effective) {
+            case LINED:
+                drawLined(canvas, width, height, Math.max(48f, height / 28f), false);
+                break;
+            case WIDE_LINED:
+                drawLined(canvas, width, height, Math.max(64f, height / 20f), false);
+                break;
+            case GRID:
+                drawGrid(canvas, width, height, Math.max(44f, width / 24f));
+                break;
+            case DOTTED:
+                drawDotted(canvas, width, height, Math.max(44f, width / 24f));
+                break;
+            case CORNELL:
+                drawCornell(canvas, width, height);
+                break;
+            case BLANK:
+            default:
+                break;
+        }
+        canvas.restoreToCount(saveCount);
+    }
+
+    public static void drawTemplate(@NonNull Canvas canvas,
+                                    @NonNull Rect bounds,
+                                    @Nullable PageTemplate template) {
+        drawTemplate(canvas, bounds.width(), bounds.height(), template, null);
+    }
+
+    private static void drawLined(Canvas canvas, int width, int height, float spacing, boolean withMargin) {
+        Paint linePaint = createLinePaint(LINE_COLOR, 1.5f);
+        float topMargin = spacing * 1.8f;
+        float marginX = width * 0.04f;
+        for (float y = topMargin; y < height - spacing * 0.5f; y += spacing) {
+            canvas.drawLine(marginX, y, width - marginX, y, linePaint);
+        }
+        if (withMargin) {
+            Paint marginPaint = createLinePaint(MARGIN_COLOR, 2.0f);
+            float cueX = width * 0.14f;
+            canvas.drawLine(cueX, 0f, cueX, height, marginPaint);
+        }
+    }
+
+    private static void drawGrid(Canvas canvas, int width, int height, float step) {
+        Paint linePaint = createLinePaint(LINE_COLOR, 1.25f);
+        float marginX = step * 0.5f;
+        float marginY = step * 0.5f;
+        for (float x = marginX; x <= width - marginX; x += step) {
+            canvas.drawLine(x, marginY, x, height - marginY, linePaint);
+        }
+        for (float y = marginY; y <= height - marginY; y += step) {
+            canvas.drawLine(marginX, y, width - marginX, y, linePaint);
+        }
+    }
+
+    private static void drawDotted(Canvas canvas, int width, int height, float step) {
+        Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        dotPaint.setColor(DOT_COLOR);
+        dotPaint.setStyle(Paint.Style.FILL);
+        float radius = Math.max(1.8f, step * 0.04f);
+        float marginX = step * 0.7f;
+        float marginY = step * 0.7f;
+        for (float y = marginY; y <= height - marginY; y += step) {
+            for (float x = marginX; x <= width - marginX; x += step) {
+                canvas.drawCircle(x, y, radius, dotPaint);
+            }
+        }
+    }
+
+    private static void drawCornell(Canvas canvas, int width, int height) {
+        float headerY = height * 0.10f;
+        float summaryY = height * 0.82f;
+        float cueX = width * 0.28f;
+        float spacing = Math.max(48f, (summaryY - headerY) / 22f);
+
+        Paint linePaint = createLinePaint(LINE_COLOR, 1.4f);
+        for (float y = headerY + spacing; y < summaryY - spacing * 0.3f; y += spacing) {
+            canvas.drawLine(cueX + 12f, y, width * 0.96f, y, linePaint);
+        }
+        for (float y = summaryY + spacing; y < height - spacing * 0.4f; y += spacing) {
+            canvas.drawLine(width * 0.04f, y, width * 0.96f, y, linePaint);
+        }
+
+        Paint dividerPaint = createLinePaint(MARGIN_COLOR, 2.5f);
+        canvas.drawLine(width * 0.04f, headerY, width * 0.96f, headerY, dividerPaint);
+        canvas.drawLine(width * 0.04f, summaryY, width * 0.96f, summaryY, dividerPaint);
+        canvas.drawLine(cueX, headerY, cueX, summaryY, dividerPaint);
+    }
+
+    private static Paint createLinePaint(int color, float strokeWidth) {
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(color);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(strokeWidth);
+        return paint;
+    }
+}

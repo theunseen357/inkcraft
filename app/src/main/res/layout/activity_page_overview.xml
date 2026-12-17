@@ -1,0 +1,276 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/white"
+    android:orientation="vertical">
+
+    <!-- Full-Screen Boox-Style Page Overview Header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="18dp">
+
+        <LinearLayout
+            android:id="@+id/btn_overview_back"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingEnd="10dp">
+
+            <ImageView
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:src="@drawable/ic_arrow_back"
+                app:tint="@color/black" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="Back"
+                android:textColor="@color/black"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/txt_overview_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="12dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="Thumbnails"
+            android:textColor="@color/black"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <!-- Add New Page Pill -->
+        <LinearLayout
+            android:id="@+id/btn_overview_add"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_island_active"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingHorizontal="14dp">
+
+            <ImageView
+                android:layout_width="16dp"
+                android:layout_height="16dp"
+                android:src="@drawable/ic_add"
+                app:tint="@color/white" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:text="Page"
+                android:textColor="@color/white"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Multi-Select Toggle (matching top-right checkbox in Boox Notes) -->
+        <FrameLayout
+            android:id="@+id/btn_overview_multiselect"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_editorial_pill_btn"
+            android:contentDescription="Select Multiple Pages">
+
+            <ImageView
+                android:id="@+id/icon_overview_multiselect"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_check_box_outline"
+                app:tint="@color/black" />
+        </FrameLayout>
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/black" />
+
+    <!-- Sub-Header Bar: Normal Mode ("Go to page (X/Y)" + 2/3/4 Grid Density Icons) -->
+    <LinearLayout
+        android:id="@+id/normal_sub_bar"
+        android:layout_width="match_parent"
+        android:layout_height="46dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="20dp">
+
+        <TextView
+            android:id="@+id/txt_goto_page"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingVertical="6dp"
+            android:text="Go to note page (1/1)"
+            android:textColor="@color/black"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="•  Hold &amp; drag any page to reorder"
+            android:textColor="@color/eink_muted"
+            android:textSize="12sp" />
+
+        <!-- 3 Grid Density Toggles: 2 cols | 3 cols | 4 cols -->
+        <FrameLayout
+            android:id="@+id/btn_grid_2"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="2 Columns">
+
+            <ImageView
+                android:id="@+id/icon_grid_2"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_grid_2"
+                app:tint="@color/eink_muted" />
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/btn_grid_3"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="3 Columns">
+
+            <ImageView
+                android:id="@+id/icon_grid_3"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_grid_3"
+                app:tint="@color/eink_muted" />
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/btn_grid_4"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_island_active"
+            android:contentDescription="4 Columns">
+
+            <ImageView
+                android:id="@+id/icon_grid_4"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_grid_4"
+                app:tint="@color/white" />
+        </FrameLayout>
+    </LinearLayout>
+
+    <!-- Sub-Header Bar: Multi-Select Batch Action Mode -->
+    <LinearLayout
+        android:id="@+id/multiselect_sub_bar"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="@color/eink_subtle"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="18dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/txt_selected_count"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="0 selected"
+            android:textColor="@color/black"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_select_all"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_editorial_pill_btn"
+            android:gravity="center"
+            android:paddingHorizontal="12dp"
+            android:text="Select All"
+            android:textColor="@color/black"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_batch_duplicate"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_editorial_pill_btn"
+            android:gravity="center"
+            android:paddingHorizontal="12dp"
+            android:text="Duplicate"
+            android:textColor="@color/black"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_batch_delete"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_editorial_pill_btn"
+            android:gravity="center"
+            android:paddingHorizontal="12dp"
+            android:text="Delete"
+            android:textColor="@color/black"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_multiselect_done"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_island_active"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="Done"
+            android:textColor="@color/white"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#FFD8D8D8" />
+
+    <!-- Full-Screen Drag-and-Drop Page Thumbnail Grid -->
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/overview_grid"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:clipToPadding="false"
+        android:paddingHorizontal="14dp"
+        android:paddingTop="14dp"
+        android:paddingBottom="28dp" />
+
+</LinearLayout>

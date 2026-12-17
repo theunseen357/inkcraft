@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="76dp"
+    android:layout_height="wrap_content"
+    android:layout_marginEnd="10dp"
+    android:gravity="center_horizontal"
+    android:orientation="vertical">
+
+    <FrameLayout
+        android:id="@+id/tpl_card_frame"
+        android:layout_width="72dp"
+        android:layout_height="92dp"
+        android:background="@drawable/bg_editorial_thumb"
+        android:padding="3dp">
+
+        <com.inkcraft.onyx.ui.TemplatePreviewView
+            android:id="@+id/tpl_preview"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/tpl_label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="5dp"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:maxLines="1"
+        android:textColor="@color/eink_muted"
+        android:textSize="11sp" />
+
+</LinearLayout>

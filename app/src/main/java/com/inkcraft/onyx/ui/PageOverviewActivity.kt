@@ -1,0 +1,640 @@
+package com.inkcraft.onyx.ui
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.RecyclerView
+import com.inkcraft.onyx.R
+import com.inkcraft.onyx.data.NoteRepository
+import com.inkcraft.onyx.data.NotebookThumbnailCache
+import com.inkcraft.onyx.databinding.ActivityPageOverviewBinding
+import com.inkcraft.onyx.databinding.ItemPageOverviewCardBinding
+import com.inkcraft.onyx.model.NotebookRecord
+import com.inkcraft.onyx.model.PageRecord
+import com.inkcraft.onyx.model.PageTemplate
+import com.onyx.android.sdk.api.device.epd.EpdController
+import com.onyx.android.sdk.api.device.epd.UpdateMode
+import java.util.Collections
+import java.util.concurrent.Executors
+
+/**
+ * Full-screen Boox-style Page Thumbnails Overview with:
+ *  - Live handwriting / PDF page previews
+ *  - Long-press Drag-and-Drop page reordering
+ *  - 2 / 3 / 4 column grid density switcher
+ *  - Multi-select batch Delete / Duplicate
+ *  - Per-page overflow menu (Insert Before / After, Duplicate, Move To Position, Delete)
+ *  - Quick "Go to note page (X/Y)" jump dialog
+ */
+class PageOverviewActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityPageOverviewBinding
+    private lateinit var repository: NoteRepository
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var notebook: NotebookRecord? = null
+    private var pages: MutableList<PageRecord> = mutableListOf()
+    private var currentPageId: String? = null
+    private var pagesModified: Boolean = false
+
+    private var spanCount: Int = 4
+    private var multiSelectMode: Boolean = false
+    private val selectedPageIds = LinkedHashSet<String>()
+
+    private val adapter = PageOverviewAdapter()
+    private var dragDirty = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityPageOverviewBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        FullscreenHelper.applyFullscreen(this)
+
+        repository = NoteRepository.getInstance(this)
+        val notebookId = intent.getStringExtra(EXTRA_NOTEBOOK_ID)
+        val initialIdx = intent.getIntExtra(EXTRA_CURRENT_PAGE_INDEX, 0)
+
+        val nb = notebookId?.let { repository.getNotebook(it) }
+        if (nb == null) {
+            finish()
+            return
+        }
+        notebook = nb
+        pages = repository.listPages(nb.id).toMutableList()
+        currentPageId = pages.getOrNull(initialIdx.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))?.id
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        spanCount = prefs.getInt(KEY_GRID_SPAN, 4).coerceIn(2, 4)
+
+        binding.txtOverviewTitle.text = nb.title
+        binding.overviewGrid.layoutManager = GridLayoutManager(this, spanCount)
+        binding.overviewGrid.adapter = adapter
+        attachDragAndDropHelper()
+
+        binding.btnOverviewBack.setOnClickListener { finishWithCurrentResult() }
+        binding.btnOverviewAdd.setOnClickListener { addNewPageAtEnd() }
+        binding.btnOverviewMultiselect.setOnClickListener { toggleMultiSelectMode(!multiSelectMode) }
+        binding.txtGotoPage.setOnClickListener { showGoToPageDialog() }
+
+        binding.btnGrid2.setOnClickListener { setGridSpan(2) }
+        binding.btnGrid3.setOnClickListener { setGridSpan(3) }
+        binding.btnGrid4.setOnClickListener { setGridSpan(4) }
+
+        binding.btnSelectAll.setOnClickListener {
+            if (selectedPageIds.size == pages.size) {
+                selectedPageIds.clear()
+            } else {
+                selectedPageIds.clear()
+                selectedPageIds.addAll(pages.map { it.id })
+            }
+            syncMultiSelectUi()
+            adapter.notifyDataSetChanged()
+            refreshScreenOnEink()
+        }
+        binding.btnBatchDuplicate.setOnClickListener { batchDuplicateSelected() }
+        binding.btnBatchDelete.setOnClickListener { batchDeleteSelected() }
+        binding.btnMultiselectDone.setOnClickListener { toggleMultiSelectMode(false) }
+
+        syncGridButtonsUi()
+        syncHeaderCounter()
+        val scrollIdx = currentPageIndex()
+        if (scrollIdx in pages.indices) {
+            binding.overviewGrid.scrollToPosition(scrollIdx)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        FullscreenHelper.applyFullscreen(this)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) FullscreenHelper.applyFullscreen(this)
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (multiSelectMode) {
+            toggleMultiSelectMode(false)
+        } else {
+            finishWithCurrentResult()
+        }
+    }
+
+    private fun currentPageIndex(): Int {
+        val id = currentPageId ?: return 0
+        return pages.indexOfFirst { it.id == id }.takeIf { it >= 0 } ?: 0
+    }
+
+    private fun finishWithSelectedPage(index: Int) {
+        val data = Intent()
+            .putExtra(RESULT_SELECTED_PAGE_INDEX, index.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
+            .putExtra(RESULT_PAGES_MODIFIED, pagesModified)
+        setResult(Activity.RESULT_OK, data)
+        finish()
+    }
+
+    private fun finishWithCurrentResult() {
+        finishWithSelectedPage(currentPageIndex())
+    }
+
+    private fun setGridSpan(newSpan: Int) {
+        if (spanCount == newSpan) return
+        spanCount = newSpan.coerceIn(2, 4)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_GRID_SPAN, spanCount)
+            .apply()
+        (binding.overviewGrid.layoutManager as? GridLayoutManager)?.spanCount = spanCount
+        syncGridButtonsUi()
+        adapter.notifyDataSetChanged()
+        refreshScreenOnEink()
+    }
+
+    private fun syncGridButtonsUi() {
+        styleGridButton(binding.btnGrid2, binding.iconGrid2, spanCount == 2)
+        styleGridButton(binding.btnGrid3, binding.iconGrid3, spanCount == 3)
+        styleGridButton(binding.btnGrid4, binding.iconGrid4, spanCount == 4)
+    }
+
+    private fun styleGridButton(container: FrameLayout, icon: ImageView, selected: Boolean) {
+        val white = ContextCompat.getColor(this, R.color.white)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+        container.setBackgroundResource(if (selected) R.drawable.bg_island_active else android.R.color.transparent)
+        icon.setColorFilter(if (selected) white else muted)
+    }
+
+    private fun syncHeaderCounter() {
+        val total = pages.size.coerceAtLeast(1)
+        val cur = (currentPageIndex() + 1).coerceIn(1, total)
+        binding.txtGotoPage.text = "Go to note page ($cur/$total)"
+    }
+
+    private fun toggleMultiSelectMode(enable: Boolean) {
+        multiSelectMode = enable
+        selectedPageIds.clear()
+        val white = ContextCompat.getColor(this, R.color.white)
+        val black = ContextCompat.getColor(this, R.color.black)
+        binding.btnOverviewMultiselect.setBackgroundResource(
+            if (enable) R.drawable.bg_island_active else R.drawable.bg_editorial_pill_btn,
+        )
+        binding.iconOverviewMultiselect.setColorFilter(if (enable) white else black)
+        binding.normalSubBar.visibility = if (enable) View.GONE else View.VISIBLE
+        binding.multiselectSubBar.visibility = if (enable) View.VISIBLE else View.GONE
+        syncMultiSelectUi()
+        adapter.notifyDataSetChanged()
+        refreshScreenOnEink()
+    }
+
+    private fun syncMultiSelectUi() {
+        val count = selectedPageIds.size
+        binding.txtSelectedCount.text = "$count selected"
+        binding.btnSelectAll.text = if (count == pages.size && pages.isNotEmpty()) "Clear All" else "Select All"
+        val hasSel = count > 0
+        binding.btnBatchDuplicate.isEnabled = hasSel
+        binding.btnBatchDuplicate.alpha = if (hasSel) 1f else 0.4f
+        val canDelete = hasSel && pages.size > 1
+        binding.btnBatchDelete.isEnabled = canDelete
+        binding.btnBatchDelete.alpha = if (canDelete) 1f else 0.4f
+    }
+
+    private fun attachDragAndDropHelper() {
+        val callback = object : ItemTouchHelper.SimpleCallback(
+            ItemTouchHelper.UP or ItemTouchHelper.DOWN or ItemTouchHelper.START or ItemTouchHelper.END,
+            0,
+        ) {
+            override fun isLongPressDragEnabled(): Boolean = !multiSelectMode
+
+            override fun onMove(
+                recyclerView: RecyclerView,
+                viewHolder: RecyclerView.ViewHolder,
+                target: RecyclerView.ViewHolder,
+            ): Boolean {
+                val from = viewHolder.adapterPosition
+                val to = target.adapterPosition
+                if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION || from == to) {
+                    return false
+                }
+                if (from < to) {
+                    for (i in from until to) {
+                        Collections.swap(pages, i, i + 1)
+                    }
+                } else {
+                    for (i in from downTo to + 1) {
+                        Collections.swap(pages, i, i - 1)
+                    }
+                }
+                adapter.notifyItemMoved(from, to)
+                dragDirty = true
+                return true
+            }
+
+            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) = Unit
+
+            override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+                super.clearView(recyclerView, viewHolder)
+                if (dragDirty) {
+                    dragDirty = false
+                    persistReorderedPages()
+                }
+            }
+        }
+        ItemTouchHelper(callback).attachToRecyclerView(binding.overviewGrid)
+    }
+
+    private fun persistReorderedPages() {
+        val nb = notebook ?: return
+        val orderedIds = pages.map { it.id }
+        pages = pages.mapIndexed { idx, p -> p.copy(pageIndex = idx) }.toMutableList()
+        pagesModified = true
+        syncHeaderCounter()
+        adapter.notifyDataSetChanged()
+        refreshScreenOnEink()
+        ioExecutor.execute {
+            repository.reorderPages(nb.id, orderedIds)
+            NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+        }
+    }
+
+    private fun showGoToPageDialog() {
+        val total = pages.size
+        val input = EditText(this).apply {
+            hint = "Page number (1 - $total)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("${currentPageIndex() + 1}")
+            setSelection(text.length)
+        }
+        val container = LinearLayout(this).apply {
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+            addView(
+                input,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Go to Page (1 – $total)")
+            .setView(container)
+            .setPositiveButton("Go") { _, _ ->
+                val target = input.text.toString().trim().toIntOrNull()
+                if (target != null && target in 1..total) {
+                    finishWithSelectedPage(target - 1)
+                } else {
+                    Toast.makeText(this, "Enter a page between 1 and $total", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun addNewPageAtEnd() {
+        val nb = notebook ?: return
+        val template = if (nb.isPdfNotebook) {
+            PageTemplate.LINED
+        } else {
+            pages.lastOrNull()?.template ?: nb.defaultTemplate
+        }
+        ioExecutor.execute {
+            val created = repository.addPage(nb.id, template)
+            NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+            mainHandler.post {
+                pages += created
+                currentPageId = created.id
+                pagesModified = true
+                syncHeaderCounter()
+                adapter.notifyDataSetChanged()
+                binding.overviewGrid.scrollToPosition(pages.lastIndex)
+                refreshScreenOnEink()
+            }
+        }
+    }
+
+    private fun showPageItemMenu(position: Int) {
+        val nb = notebook ?: return
+        val page = pages.getOrNull(position) ?: return
+        val options = mutableListOf(
+            "Open Page ${position + 1}",
+            "Insert Page Before",
+            "Insert Page After",
+            "Duplicate Page",
+            "Move Page to Position...",
+        )
+        if (pages.size > 1) {
+            options += "Delete Page"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Page ${position + 1}")
+            .setItems(options.toTypedArray()) { _, which ->
+                when (options[which]) {
+                    "Open Page ${position + 1}" -> finishWithSelectedPage(position)
+                    "Insert Page Before" -> insertPageAtIndex(position)
+                    "Insert Page After" -> insertPageAtIndex(position + 1)
+                    "Duplicate Page" -> duplicateSinglePage(page, position)
+                    "Move Page to Position..." -> showMovePageToIndexDialog(position)
+                    "Delete Page" -> confirmDeletePages(setOf(page.id))
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun insertPageAtIndex(insertIndex: Int) {
+        val nb = notebook ?: return
+        val template = if (nb.isPdfNotebook) PageTemplate.LINED else nb.defaultTemplate
+        ioExecutor.execute {
+            repository.insertPageAt(nb.id, insertIndex, template)
+            val refreshed = repository.listPages(nb.id)
+            NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+            mainHandler.post {
+                pages = refreshed.toMutableList()
+                pagesModified = true
+                syncHeaderCounter()
+                adapter.notifyDataSetChanged()
+                binding.overviewGrid.scrollToPosition(insertIndex.coerceIn(0, pages.lastIndex))
+                refreshScreenOnEink()
+            }
+        }
+    }
+
+    private fun duplicateSinglePage(page: PageRecord, position: Int) {
+        val nb = notebook ?: return
+        ioExecutor.execute {
+            val dup = repository.duplicatePage(nb.id, page.id)
+            if (dup != null) {
+                val all = repository.listPages(nb.id).toMutableList()
+                val dupIdx = all.indexOfFirst { it.id == dup.id }
+                val targetIdx = (position + 1).coerceAtMost(all.lastIndex)
+                if (dupIdx >= 0 && dupIdx != targetIdx) {
+                    val item = all.removeAt(dupIdx)
+                    all.add(targetIdx, item)
+                    repository.reorderPages(nb.id, all.map { it.id })
+                }
+                val refreshed = repository.listPages(nb.id)
+                NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+                mainHandler.post {
+                    pages = refreshed.toMutableList()
+                    pagesModified = true
+                    syncHeaderCounter()
+                    adapter.notifyDataSetChanged()
+                    refreshScreenOnEink()
+                }
+            }
+        }
+    }
+
+    private fun showMovePageToIndexDialog(fromIndex: Int) {
+        val total = pages.size
+        val input = EditText(this).apply {
+            hint = "New position (1 - $total)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("${fromIndex + 1}")
+            setSelection(text.length)
+        }
+        val container = LinearLayout(this).apply {
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+            addView(
+                input,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Move Page ${fromIndex + 1} to Position")
+            .setView(container)
+            .setPositiveButton("Move") { _, _ ->
+                val destNum = input.text.toString().trim().toIntOrNull()
+                if (destNum != null && destNum in 1..total) {
+                    val toIndex = destNum - 1
+                    if (toIndex != fromIndex) {
+                        val moved = pages.removeAt(fromIndex)
+                        pages.add(toIndex, moved)
+                        persistReorderedPages()
+                        binding.overviewGrid.scrollToPosition(toIndex)
+                    }
+                } else {
+                    Toast.makeText(this, "Enter a position between 1 and $total", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun batchDuplicateSelected() {
+        val nb = notebook ?: return
+        val ids = selectedPageIds.toList()
+        if (ids.isEmpty()) return
+        ioExecutor.execute {
+            for (id in ids) {
+                repository.duplicatePage(nb.id, id)
+            }
+            val refreshed = repository.listPages(nb.id)
+            NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+            mainHandler.post {
+                pages = refreshed.toMutableList()
+                pagesModified = true
+                toggleMultiSelectMode(false)
+                syncHeaderCounter()
+                Toast.makeText(this, "Duplicated ${ids.size} page(s)", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun batchDeleteSelected() {
+        val ids = selectedPageIds.toSet()
+        if (ids.isEmpty() || pages.size <= 1) return
+        confirmDeletePages(ids)
+    }
+
+    private fun confirmDeletePages(ids: Set<String>) {
+        val nb = notebook ?: return
+        val maxDeletable = (pages.size - 1).coerceAtLeast(0)
+        val actualCount = ids.size.coerceAtMost(maxDeletable)
+        if (actualCount <= 0) {
+            Toast.makeText(this, "Cannot delete the only page in a notebook", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val msg = if (actualCount == 1) {
+            "Permanently delete this page?"
+        } else {
+            "Permanently delete $actualCount selected pages?"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Delete Pages")
+            .setMessage(msg)
+            .setPositiveButton("Delete") { _, _ ->
+                ioExecutor.execute {
+                    val deleted = repository.deletePages(nb.id, ids)
+                    val refreshed = repository.listPages(nb.id)
+                    NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+                    mainHandler.post {
+                        pages = refreshed.toMutableList()
+                        if (pages.none { it.id == currentPageId }) {
+                            currentPageId = pages.firstOrNull()?.id
+                        }
+                        if (deleted > 0) pagesModified = true
+                        if (multiSelectMode) toggleMultiSelectMode(false)
+                        syncHeaderCounter()
+                        adapter.notifyDataSetChanged()
+                        refreshScreenOnEink()
+                        Toast.makeText(this, "Deleted $deleted page(s)", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshScreenOnEink() {
+        binding.root.invalidate()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
+    private inner class PageOverviewAdapter : RecyclerView.Adapter<PageOverviewAdapter.VH>() {
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val b = ItemPageOverviewCardBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+            return VH(b)
+        }
+
+        override fun getItemCount(): Int = pages.size
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val nb = notebook ?: return
+            val page = pages[position]
+            val b = holder.binding
+
+            // Maintain clean ~3:4 portrait page ratio for 2, 3, or 4 columns
+            val dm = resources.displayMetrics
+            val horizontalPadPx = (28 * dm.density).toInt()
+            val cardMarginsPx = (14 * dm.density).toInt() * spanCount
+            val cardW = ((dm.widthPixels - horizontalPadPx - cardMarginsPx) / spanCount).coerceAtLeast(100)
+            val thumbH = (cardW * 1.32f).toInt().coerceIn((130 * dm.density).toInt(), (380 * dm.density).toInt())
+            val lp = b.overviewThumbFrame.layoutParams
+            if (lp.height != thumbH) {
+                lp.height = thumbH
+                b.overviewThumbFrame.layoutParams = lp
+            }
+
+            val isCurrent = page.id == currentPageId
+            val isSelected = page.id in selectedPageIds
+            val highlighted = if (multiSelectMode) isSelected else isCurrent
+            val padPx = (2 * dm.density).toInt()
+
+            b.overviewThumbFrame.setBackgroundResource(
+                if (highlighted) R.drawable.bg_editorial_card_selected else R.drawable.bg_editorial_thumb,
+            )
+            b.overviewThumbFrame.setPadding(padPx, padPx, padPx, padPx)
+            b.overviewThumbFrame.clipToOutline = true
+
+            b.overviewPdfBadge.visibility = if (page.isPdfPage) View.VISIBLE else View.GONE
+            if (multiSelectMode) {
+                b.overviewSelectBadge.visibility = View.VISIBLE
+                if (isSelected) {
+                    b.overviewSelectBadge.setBackgroundResource(R.drawable.bg_island_active)
+                    b.overviewSelectBadge.text = "✓"
+                } else {
+                    b.overviewSelectBadge.setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                    b.overviewSelectBadge.text = ""
+                }
+            } else {
+                b.overviewSelectBadge.visibility = View.GONE
+            }
+
+            b.overviewPageNumber.text = if (isCurrent && !multiSelectMode) {
+                "${position + 1} •"
+            } else {
+                "${position + 1}"
+            }
+
+            val cacheKey = NotebookThumbnailCache.buildPageKey(page)
+            b.overviewThumbImage.tag = cacheKey
+            val cached = NotebookThumbnailCache.getCached(cacheKey)
+            if (cached != null) {
+                b.overviewThumbImage.setImageBitmap(cached)
+            } else {
+                b.overviewThumbImage.setImageDrawable(null)
+                b.overviewThumbImage.setBackgroundColor(Color.WHITE)
+                NotebookThumbnailCache.loadPageThumbnailAsync(
+                    context = this@PageOverviewActivity,
+                    repository = repository,
+                    pdfPath = nb.pdfPath,
+                    page = page,
+                ) { loadedKey, bmp ->
+                    if (b.overviewThumbImage.tag == loadedKey && bmp != null && !bmp.isRecycled) {
+                        b.overviewThumbImage.setImageBitmap(bmp)
+                    }
+                }
+            }
+
+            b.root.setOnClickListener {
+                val idx = holder.adapterPosition
+                if (idx == RecyclerView.NO_POSITION) return@setOnClickListener
+                val p = pages[idx]
+                if (multiSelectMode) {
+                    if (p.id in selectedPageIds) {
+                        selectedPageIds.remove(p.id)
+                    } else {
+                        selectedPageIds.add(p.id)
+                    }
+                    syncMultiSelectUi()
+                    notifyItemChanged(idx)
+                } else {
+                    finishWithSelectedPage(idx)
+                }
+            }
+
+            b.overviewPageMenu.visibility = if (multiSelectMode) View.INVISIBLE else View.VISIBLE
+            b.overviewPageMenu.setOnClickListener {
+                val idx = holder.adapterPosition
+                if (idx != RecyclerView.NO_POSITION) {
+                    showPageItemMenu(idx)
+                }
+            }
+        }
+
+        inner class VH(val binding: ItemPageOverviewCardBinding) : RecyclerView.ViewHolder(binding.root)
+    }
+
+    companion object {
+        const val EXTRA_NOTEBOOK_ID = "extra_notebook_id"
+        const val EXTRA_CURRENT_PAGE_INDEX = "extra_current_page_index"
+        const val RESULT_SELECTED_PAGE_INDEX = "result_selected_page_index"
+        const val RESULT_PAGES_MODIFIED = "result_pages_modified"
+
+        private const val PREFS_NAME = "inkcraft_page_overview_prefs"
+        private const val KEY_GRID_SPAN = "grid_span_count"
+    }
+}

@@ -1,0 +1,795 @@
+package com.inkcraft.onyx.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.util.AttributeSet
+import android.view.MotionEvent
+import android.view.View
+import com.inkcraft.onyx.data.LassoClipboard
+import com.inkcraft.onyx.model.PageImage
+import com.inkcraft.onyx.model.ViewportState
+import com.inkcraft.onyx.pen.shape.Shape
+import com.inkcraft.onyx.pen.util.ShapeUtils
+import com.onyx.android.sdk.api.device.epd.EpdController
+import com.onyx.android.sdk.api.device.epd.UpdateMode
+import com.onyx.android.sdk.data.note.TouchPoint
+import com.onyx.android.sdk.pen.data.TouchPointList
+import java.io.File
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * High-contrast monochrome E-Ink Lasso Overlay supporting BOTH handwritten strokes (Shapes) AND PageImages.
+ *
+ * Zero-latency architecture:
+ *  - Freehand lasso loops are drawn directly on Onyx's hardware raw drawing overlay (STROKE_STYLE_DASH)
+ *    at 0ms latency, then passed into [applyHardwareLassoLoop] on pen-up!
+ *  - Once items are selected, this overlay handles Move, 4-corner proportional Resize, Duplicate,
+ *    real Copy/Paste (via [LassoClipboard]), Recolor, Crop Image, and Delete.
+ *  - Uses crisp View-scoped UpdateMode.DU ONLY while dragging/resizing (never blurry ANIMATION_X).
+ */
+class LassoOverlayView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+) : View(context, attrs) {
+
+    data class SelectionSummary(
+        val strokeCount: Int,
+        val imageCount: Int,
+        val singleSelectedImage: PageImage?,
+    ) {
+        val isEmpty: Boolean get() = strokeCount == 0 && imageCount == 0
+    }
+
+    private enum class DragMode { NONE, MOVE, RESIZE_TL, RESIZE_TR, RESIZE_BL, RESIZE_BR }
+
+    private var viewport = ViewportState.IDENTITY
+    private val allShapes = mutableListOf<Shape>()
+    private val allImages = mutableListOf<PageImage>()
+    private val imgBitmapCache = HashMap<String, Bitmap>()
+
+    // Indices into allShapes / IDs of allImages currently selected
+    private val selectedShapeIndices = LinkedHashSet<Int>()
+    private val selectedImageIds = LinkedHashSet<String>()
+
+    // Live interactive transform delta applied to selection while dragging/resizing
+    private var selectionPageBounds = RectF()
+    private var dragMode = DragMode.NONE
+    private var dragStartPageX = 0f
+    private var dragStartPageY = 0f
+    private var anchorPageX = 0f
+    private var anchorPageY = 0f
+    private var origBounds = RectF()
+
+    private var liveTranslateX = 0f
+    private var liveTranslateY = 0f
+    private var liveScaleX = 1f
+    private var liveScaleY = 1f
+    private var livePivotX = 0f
+    private var livePivotY = 0f
+
+    var onSelectionChanged: ((SelectionSummary) -> Unit)? = null
+    var onMutationCommitted: ((updatedShapes: List<Shape>, updatedImages: List<PageImage>, shapesChanged: Boolean, deletedImages: List<PageImage>) -> Unit)? = null
+    /** Called after deleting a selection so editor can re-arm hardware dash lasso. */
+    var onDeselectedToDrawLoop: (() -> Unit)? = null
+    /** Called when user taps outside an active selection (lasso or image) to exit back to normal drawing mode. */
+    var onOutsideTapExitToNormal: (() -> Unit)? = null
+
+    /** Hardware-blit SurfaceView drag hooks for silky-smooth ~35fps E-Ink dragging & resizing. */
+    var onHardwareDragStart: ((
+        unselectedShapes: List<Shape>,
+        unselectedImages: List<PageImage>,
+        selectedShapes: List<Shape>,
+        selectedImages: List<PageImage>,
+        selectionPageBounds: RectF,
+    ) -> Unit)? = null
+    var onHardwareDragMove: ((currentSelectionPageBounds: RectF) -> Unit)? = null
+    var onHardwareDragEnd: (() -> Unit)? = null
+
+    private var hardwareDragging = false
+
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = DashPathEffect(floatArrayOf(12f, 7f), 0f)
+    }
+    private val previewBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    private val previewStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 3f
+    }
+    private val maskWhitePaint = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.FILL
+    }
+    private val handleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    fun loadPageData(
+        shapes: List<Shape>,
+        images: List<PageImage>,
+        currentViewport: ViewportState,
+        preselectImageId: String? = null,
+    ) {
+        recycleCaches()
+        viewport = currentViewport
+        allShapes.clear()
+        allShapes.addAll(shapes)
+        allImages.clear()
+        allImages.addAll(images)
+        selectedShapeIndices.clear()
+        selectedImageIds.clear()
+        resetLiveTransform()
+
+        for (img in allImages) {
+            val f = File(img.filePath)
+            if (f.exists()) {
+                BitmapFactory.decodeFile(f.absolutePath)?.let { imgBitmapCache[img.id] = it }
+            }
+        }
+        if (preselectImageId != null && allImages.any { it.id == preselectImageId }) {
+            selectedImageIds.add(preselectImageId)
+            recomputeSelectionBounds()
+            visibility = VISIBLE
+        } else {
+            visibility = GONE
+        }
+        notifySelection()
+        invalidate()
+    }
+
+    /**
+     * Evaluates a hardware-drawn dashed lasso loop (already converted to Page coordinates).
+     * Returns the resulting SelectionSummary and shows this overlay iff something was selected.
+     */
+    fun applyHardwareLassoLoop(pagePoints: TouchPointList): SelectionSummary {
+        selectedShapeIndices.clear()
+        selectedImageIds.clear()
+        resetLiveTransform()
+
+        val pts = pagePoints.points
+        if (pts == null || pts.isEmpty()) {
+            visibility = GONE
+            selectionPageBounds.setEmpty()
+            val summary = getSelectionSummary()
+            notifySelection()
+            return summary
+        }
+
+        val polyX = ArrayList<Float>(pts.size)
+        val polyY = ArrayList<Float>(pts.size)
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (p in pts) {
+            if (p == null) continue
+            polyX.add(p.x)
+            polyY.add(p.y)
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+        }
+        if (polyX.isEmpty()) {
+            visibility = GONE
+            selectionPageBounds.setEmpty()
+            val summary = getSelectionSummary()
+            notifySelection()
+            return summary
+        }
+
+        val lassoW = maxX - minX
+        val lassoH = maxY - minY
+        val endX = polyX.last()
+        val endY = polyY.last()
+
+        // Case A: Quick tap -> select topmost image or stroke under tap
+        if (polyX.size < 4 || (lassoW < 28f && lassoH < 28f)) {
+            val hitImg = allImages.asReversed().firstOrNull { img ->
+                endX in img.x..(img.x + img.width) && endY in img.y..(img.y + img.height)
+            }
+            if (hitImg != null) {
+                selectedImageIds.add(hitImg.id)
+            } else {
+                val hitStrokeIdx = allShapes.indices.reversed().firstOrNull { idx ->
+                    allShapes[idx].fastHitTest(endX, endY, 26f) &&
+                        allShapes[idx].hitTest(endX, endY, 26f)
+                }
+                if (hitStrokeIdx != null) {
+                    selectedShapeIndices.add(hitStrokeIdx)
+                }
+            }
+        } else {
+            // Case B: Freehand loop -> select shapes with >= 40% points inside polygon + intersecting images
+            val lassoBox = RectF(minX, minY, maxX, maxY)
+            for (idx in allShapes.indices) {
+                val s = allShapes[idx]
+                val br = s.boundingRect ?: continue
+                if (!RectF.intersects(br, lassoBox)) continue
+                val sPts = s.touchPointList?.points ?: continue
+                if (sPts.isEmpty()) continue
+                var inside = 0
+                val step = max(1, sPts.size / 30)
+                var sampled = 0
+                var i = 0
+                while (i < sPts.size) {
+                    val p = sPts[i]
+                    if (p != null) {
+                        sampled++
+                        if (pointInPolygon(p.x, p.y, polyX, polyY)) inside++
+                    }
+                    i += step
+                }
+                if (sampled > 0 && inside.toFloat() / sampled.toFloat() >= 0.4f) {
+                    selectedShapeIndices.add(idx)
+                }
+            }
+
+            for (img in allImages) {
+                val imgRect = RectF(img.x, img.y, img.x + img.width, img.y + img.height)
+                val cx = imgRect.centerX()
+                val cy = imgRect.centerY()
+                val inter = RectF(imgRect)
+                val overlapEnough = inter.intersect(lassoBox) &&
+                    (inter.width() * inter.height()) >= (imgRect.width() * imgRect.height() * 0.25f)
+                if (pointInPolygon(cx, cy, polyX, polyY) || overlapEnough) {
+                    selectedImageIds.add(img.id)
+                }
+            }
+        }
+
+        recomputeSelectionBounds()
+        val summary = getSelectionSummary()
+        visibility = if (summary.isEmpty) GONE else VISIBLE
+        notifySelection()
+        invalidate()
+        return summary
+    }
+
+    fun exitLassoMode() {
+        runCatching { EpdController.resetViewUpdateMode(this) }
+        visibility = GONE
+        selectedShapeIndices.clear()
+        selectedImageIds.clear()
+        resetLiveTransform()
+        recycleCaches()
+        allShapes.clear()
+        allImages.clear()
+    }
+
+    fun getSelectionSummary(): SelectionSummary {
+        val singleImg = if (selectedShapeIndices.isEmpty() && selectedImageIds.size == 1) {
+            val id = selectedImageIds.first()
+            allImages.firstOrNull { it.id == id }
+        } else {
+            null
+        }
+        return SelectionSummary(selectedShapeIndices.size, selectedImageIds.size, singleImg)
+    }
+
+    fun deleteSelection() {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
+        val shapesChanged = selectedShapeIndices.isNotEmpty()
+        val deletedImgs = allImages.filter { it.id in selectedImageIds }
+
+        val remainingShapes = allShapes.filterIndexed { idx, _ -> idx !in selectedShapeIndices }
+        val remainingImages = allImages.filter { it.id !in selectedImageIds }
+
+        allShapes.clear()
+        allShapes.addAll(remainingShapes)
+        allImages.clear()
+        allImages.addAll(remainingImages)
+        for (d in deletedImgs) {
+            imgBitmapCache.remove(d.id)?.recycle()
+        }
+        selectedShapeIndices.clear()
+        selectedImageIds.clear()
+        selectionPageBounds.setEmpty()
+        resetLiveTransform()
+        visibility = GONE
+
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, deletedImgs)
+        notifySelection()
+        onDeselectedToDrawLoop?.invoke()
+    }
+
+    fun recolorSelectedStrokes(newColor: Int) {
+        if (selectedShapeIndices.isEmpty()) return
+        for (idx in selectedShapeIndices) {
+            val orig = allShapes[idx]
+            val cloned = ShapeUtils.cloneShape(orig, orig.touchPointList)
+            cloned.strokeColor = newColor
+            allShapes[idx] = cloned
+        }
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), true, emptyList())
+        invalidate()
+    }
+
+    /**
+     * Copies current selection to [LassoClipboard] so user can Paste on this page or ANY other page/notebook.
+     */
+    fun copySelectionToClipboard(): Boolean {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return false
+        val selShapes = selectedShapeIndices.mapNotNull { allShapes.getOrNull(it) }
+        val selImages = allImages.filter { it.id in selectedImageIds }
+        LassoClipboard.copySelection(context, selShapes, selImages, selectionPageBounds)
+        return LassoClipboard.hasContent()
+    }
+
+    /**
+     * Pastes items from [LassoClipboard] centered in the current viewport and selects them for immediate drag/resize.
+     */
+    fun pasteFromClipboard(
+        pageId: String,
+        canvasW: Int,
+        canvasH: Int,
+        copyImageFile: (File) -> File,
+    ): Boolean {
+        if (!LassoClipboard.hasContent()) return false
+        val clipShapes = LassoClipboard.getShapesSnapshot()
+        val clipImages = LassoClipboard.getImagesSnapshot()
+        if (clipShapes.isEmpty() && clipImages.isEmpty()) return false
+
+        val (origCx, origCy) = LassoClipboard.getOriginCenter()
+        val targetCx = viewport.screenToPageX(canvasW * 0.5f)
+        val targetCy = viewport.screenToPageY(canvasH * 0.45f)
+        val dx = targetCx - origCx
+        val dy = targetCy - origCy
+
+        val newSelectedShapes = LinkedHashSet<Int>()
+        val newSelectedImgs = LinkedHashSet<String>()
+        var shapesChanged = false
+
+        for (src in clipShapes) {
+            val shiftedPts = transformPoints(src.touchPointList, dx, dy, 1f, 1f, 0f, 0f)
+            val pasted = ShapeUtils.cloneShape(src, shiftedPts)
+            allShapes.add(pasted)
+            newSelectedShapes.add(allShapes.lastIndex)
+            shapesChanged = true
+        }
+
+        for (cImg in clipImages) {
+            val srcFile = File(cImg.tempFilePath)
+            if (!srcFile.exists()) continue
+            val copiedFile = copyImageFile(srcFile)
+            val pastedImg = PageImage(
+                id = UUID.randomUUID().toString(),
+                pageId = pageId,
+                filePath = copiedFile.absolutePath,
+                x = (targetCx + cImg.relX).coerceAtLeast(16f),
+                y = (targetCy + cImg.relY).coerceAtLeast(16f),
+                width = cImg.width,
+                height = cImg.height,
+                zOrder = allImages.size,
+            )
+            allImages.add(pastedImg)
+            BitmapFactory.decodeFile(copiedFile.absolutePath)?.let { imgBitmapCache[pastedImg.id] = it }
+            newSelectedImgs.add(pastedImg.id)
+        }
+
+        selectedShapeIndices.clear()
+        selectedShapeIndices.addAll(newSelectedShapes)
+        selectedImageIds.clear()
+        selectedImageIds.addAll(newSelectedImgs)
+        resetLiveTransform()
+        recomputeSelectionBounds()
+        visibility = VISIBLE
+
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, emptyList())
+        notifySelection()
+        invalidate()
+        return true
+    }
+
+    /**
+     * In-place Duplicate: clones selected strokes & images with a small offset on the current page.
+     */
+    fun duplicateSelection(copyImageFile: (File) -> File) {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
+        val offset = 36f
+        val newSelectedShapes = LinkedHashSet<Int>()
+        val newSelectedImgs = LinkedHashSet<String>()
+        var shapesChanged = false
+
+        for (idx in selectedShapeIndices) {
+            val orig = allShapes[idx]
+            val shiftedPts = transformPoints(orig.touchPointList, offset, offset, 1f, 1f, 0f, 0f)
+            val dup = ShapeUtils.cloneShape(orig, shiftedPts)
+            allShapes.add(dup)
+            newSelectedShapes.add(allShapes.lastIndex)
+            shapesChanged = true
+        }
+
+        for (imgId in selectedImageIds.toList()) {
+            val orig = allImages.firstOrNull { it.id == imgId } ?: continue
+            val srcFile = File(orig.filePath)
+            if (!srcFile.exists()) continue
+            val copiedFile = copyImageFile(srcFile)
+            val dupImg = orig.copy(
+                id = UUID.randomUUID().toString(),
+                filePath = copiedFile.absolutePath,
+                x = orig.x + offset,
+                y = orig.y + offset,
+                zOrder = allImages.size,
+            )
+            allImages.add(dupImg)
+            BitmapFactory.decodeFile(copiedFile.absolutePath)?.let { imgBitmapCache[dupImg.id] = it }
+            newSelectedImgs.add(dupImg.id)
+        }
+
+        selectedShapeIndices.clear()
+        selectedShapeIndices.addAll(newSelectedShapes)
+        selectedImageIds.clear()
+        selectedImageIds.addAll(newSelectedImgs)
+        recomputeSelectionBounds()
+        visibility = VISIBLE
+
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, emptyList())
+        notifySelection()
+        invalidate()
+    }
+
+    fun replaceImageAfterCrop(imageId: String, newFilePath: String, newBmpW: Int, newBmpH: Int) {
+        val idx = allImages.indexOfFirst { it.id == imageId }
+        if (idx < 0) return
+        val old = allImages[idx]
+        val aspect = if (newBmpW > 0 && newBmpH > 0) newBmpW.toFloat() / newBmpH.toFloat() else (old.width / old.height.coerceAtLeast(1f))
+        val newW = old.width.coerceAtLeast(80f)
+        val newH = (newW / aspect).coerceAtLeast(60f)
+        val updated = old.copy(filePath = newFilePath, width = newW, height = newH)
+        allImages[idx] = updated
+        imgBitmapCache.remove(imageId)?.recycle()
+        BitmapFactory.decodeFile(newFilePath)?.let { imgBitmapCache[imageId] = it }
+        recomputeSelectionBounds()
+        visibility = VISIBLE
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), false, emptyList())
+        notifySelection()
+        invalidate()
+    }
+
+    private fun recycleCaches() {
+        for (b in imgBitmapCache.values) {
+            if (!b.isRecycled) b.recycle()
+        }
+        imgBitmapCache.clear()
+    }
+
+    private fun resetLiveTransform() {
+        liveTranslateX = 0f
+        liveTranslateY = 0f
+        liveScaleX = 1f
+        liveScaleY = 1f
+        livePivotX = 0f
+        livePivotY = 0f
+    }
+
+    private fun hasActiveLiveTransform(): Boolean {
+        return abs(liveTranslateX) > 0.5f || abs(liveTranslateY) > 0.5f ||
+            abs(liveScaleX - 1f) > 0.005f || abs(liveScaleY - 1f) > 0.005f
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (hardwareDragging) return
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
+
+        // While actively dragging/resizing, mask old area cleanly white & draw crisp monochrome preview
+        if (hasActiveLiveTransform()) {
+            val oldScreen = viewport.pageRectToScreen(selectionPageBounds)
+            oldScreen.inset(-6f, -6f)
+            canvas.drawRect(oldScreen, maskWhitePaint)
+
+            for (img in allImages) {
+                if (img.id !in selectedImageIds) continue
+                val bmp = imgBitmapCache[img.id] ?: continue
+                if (bmp.isRecycled) continue
+                val trPageRect = transformRect(RectF(img.x, img.y, img.x + img.width, img.y + img.height))
+                val trScreenRect = viewport.pageRectToScreen(trPageRect)
+                canvas.drawBitmap(bmp, null, trScreenRect, imgPaint)
+            }
+
+            for (idx in selectedShapeIndices) {
+                val shape = allShapes.getOrNull(idx) ?: continue
+                val pts = shape.touchPointList?.points ?: continue
+                if (pts.size < 2) continue
+                previewStrokePaint.color = shape.strokeColor
+                previewStrokePaint.strokeWidth = max(2f, shape.renderStrokeWidth * viewport.scale)
+                val path = Path()
+                var started = false
+                for (p in pts) {
+                    if (p == null) continue
+                    val sx = viewport.pageToScreenX(transformX(p.x))
+                    val sy = viewport.pageToScreenY(transformY(p.y))
+                    if (!started) {
+                        path.moveTo(sx, sy)
+                        started = true
+                    } else {
+                        path.lineTo(sx, sy)
+                    }
+                }
+                if (started) canvas.drawPath(path, previewStrokePaint)
+            }
+        }
+
+        // Draw crisp monochrome selection bounding box + 4 corner resize handles
+        val displayPageRect = if (hasActiveLiveTransform()) transformRect(selectionPageBounds) else selectionPageBounds
+        val screenBox = viewport.pageRectToScreen(displayPageRect)
+        screenBox.inset(-6f, -6f)
+        canvas.drawRect(screenBox, if (hasActiveLiveTransform()) previewBoxPaint else boxPaint)
+
+        val r = HANDLE_HALF
+        drawHandle(canvas, screenBox.left, screenBox.top, r)
+        drawHandle(canvas, screenBox.right, screenBox.top, r)
+        drawHandle(canvas, screenBox.left, screenBox.bottom, r)
+        drawHandle(canvas, screenBox.right, screenBox.bottom, r)
+    }
+
+    private fun drawHandle(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+        canvas.drawRect(cx - r, cy - r, cx + r, cy + r, handleFill)
+        canvas.drawRect(cx - r, cy - r, cx + r, cy + r, handleStroke)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val sx = event.x
+        val sy = event.y
+        val px = viewport.screenToPageX(sx)
+        val py = viewport.screenToPageY(sy)
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragStartPageX = px
+                dragStartPageY = py
+                resetLiveTransform()
+
+                val hit = hitTestSelection(sx, sy)
+                if (hit != DragMode.NONE) {
+                    dragMode = hit
+                    origBounds.set(selectionPageBounds)
+                    when (hit) {
+                        DragMode.RESIZE_TL -> { anchorPageX = origBounds.right; anchorPageY = origBounds.bottom }
+                        DragMode.RESIZE_TR -> { anchorPageX = origBounds.left; anchorPageY = origBounds.bottom }
+                        DragMode.RESIZE_BL -> { anchorPageX = origBounds.right; anchorPageY = origBounds.top }
+                        DragMode.RESIZE_BR -> { anchorPageX = origBounds.left; anchorPageY = origBounds.top }
+                        else -> { anchorPageX = origBounds.centerX(); anchorPageY = origBounds.centerY() }
+                    }
+                    livePivotX = anchorPageX
+                    livePivotY = anchorPageY
+                    val hwStart = onHardwareDragStart
+                    if (hwStart != null) {
+                        hardwareDragging = true
+                        val unselectedShapes = allShapes.filterIndexed { idx, _ -> idx !in selectedShapeIndices }
+                        val selectedShapes = allShapes.filterIndexed { idx, _ -> idx in selectedShapeIndices }
+                        val unselectedImgs = allImages.filter { it.id !in selectedImageIds }
+                        val selectedImgs = allImages.filter { it.id in selectedImageIds }
+                        hwStart.invoke(
+                            unselectedShapes,
+                            unselectedImgs,
+                            selectedShapes,
+                            selectedImgs,
+                            RectF(selectionPageBounds),
+                        )
+                        // Clear static overlay box once so SurfaceView owns 100% of drag frames
+                        invalidate()
+                    } else {
+                        runCatching { EpdController.setViewDefaultUpdateMode(this, UpdateMode.DU) }
+                        invalidate()
+                    }
+                } else {
+                    // Tapped outside active selection (lasso or image) -> exit selection back to normal pen mode!
+                    dragMode = DragMode.NONE
+                    selectedShapeIndices.clear()
+                    selectedImageIds.clear()
+                    selectionPageBounds.setEmpty()
+                    visibility = GONE
+                    notifySelection()
+                    if (onOutsideTapExitToNormal != null) {
+                        onOutsideTapExitToNormal?.invoke()
+                    } else {
+                        onDeselectedToDrawLoop?.invoke()
+                    }
+                    return true
+                }
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                when (dragMode) {
+                    DragMode.MOVE -> {
+                        liveTranslateX = px - dragStartPageX
+                        liveTranslateY = py - dragStartPageY
+                        if (hardwareDragging) {
+                            onHardwareDragMove?.invoke(transformRect(selectionPageBounds))
+                        } else {
+                            invalidate()
+                        }
+                    }
+
+                    DragMode.RESIZE_TL, DragMode.RESIZE_TR, DragMode.RESIZE_BL, DragMode.RESIZE_BR -> {
+                        val origW = origBounds.width().coerceAtLeast(30f)
+                        val origH = origBounds.height().coerceAtLeast(30f)
+                        val curW = abs(px - anchorPageX).coerceAtLeast(36f)
+                        val curH = abs(py - anchorPageY).coerceAtLeast(36f)
+                        val uniform = max(curW / origW, curH / origH).coerceIn(0.2f, 5.0f)
+                        liveScaleX = uniform
+                        liveScaleY = uniform
+                        if (hardwareDragging) {
+                            onHardwareDragMove?.invoke(transformRect(selectionPageBounds))
+                        } else {
+                            invalidate()
+                        }
+                    }
+
+                    DragMode.NONE -> Unit
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (hardwareDragging) {
+                    hardwareDragging = false
+                    onHardwareDragEnd?.invoke()
+                } else {
+                    runCatching { EpdController.resetViewUpdateMode(this) }
+                }
+                if (dragMode != DragMode.NONE && hasActiveLiveTransform()) {
+                    commitLiveTransform()
+                }
+                dragMode = DragMode.NONE
+                invalidate()
+            }
+        }
+        return true
+    }
+
+    private fun hitTestSelection(sx: Float, sy: Float): DragMode {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return DragMode.NONE
+        val box = viewport.pageRectToScreen(selectionPageBounds)
+        box.inset(-6f, -6f)
+        if (hypot(sx - box.left, sy - box.top) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_TL
+        if (hypot(sx - box.right, sy - box.top) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_TR
+        if (hypot(sx - box.left, sy - box.bottom) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_BL
+        if (hypot(sx - box.right, sy - box.bottom) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_BR
+        if (box.contains(sx, sy)) return DragMode.MOVE
+        return DragMode.NONE
+    }
+
+    private fun commitLiveTransform() {
+        var shapesChanged = false
+        for (idx in selectedShapeIndices) {
+            val orig = allShapes[idx]
+            val newPts = transformPoints(
+                orig.touchPointList,
+                liveTranslateX,
+                liveTranslateY,
+                liveScaleX,
+                liveScaleY,
+                livePivotX,
+                livePivotY,
+            )
+            allShapes[idx] = ShapeUtils.cloneShape(orig, newPts)
+            shapesChanged = true
+        }
+        for (i in allImages.indices) {
+            val img = allImages[i]
+            if (img.id !in selectedImageIds) continue
+            val r = transformRect(RectF(img.x, img.y, img.x + img.width, img.y + img.height))
+            allImages[i] = img.copy(
+                x = r.left,
+                y = r.top,
+                width = r.width().coerceAtLeast(48f),
+                height = r.height().coerceAtLeast(48f),
+            )
+        }
+        resetLiveTransform()
+        recomputeSelectionBounds()
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, emptyList())
+        notifySelection()
+    }
+
+    private fun recomputeSelectionBounds() {
+        selectionPageBounds.setEmpty()
+        var first = true
+        for (idx in selectedShapeIndices) {
+            val br = allShapes.getOrNull(idx)?.boundingRect ?: continue
+            if (first) {
+                selectionPageBounds.set(br)
+                first = false
+            } else {
+                selectionPageBounds.union(br)
+            }
+        }
+        for (img in allImages) {
+            if (img.id !in selectedImageIds) continue
+            val r = RectF(img.x, img.y, img.x + img.width, img.y + img.height)
+            if (first) {
+                selectionPageBounds.set(r)
+                first = false
+            } else {
+                selectionPageBounds.union(r)
+            }
+        }
+    }
+
+    private fun transformX(x: Float): Float = livePivotX + (x - livePivotX) * liveScaleX + liveTranslateX
+    private fun transformY(y: Float): Float = livePivotY + (y - livePivotY) * liveScaleY + liveTranslateY
+
+    private fun transformRect(r: RectF): RectF {
+        val x1 = transformX(r.left)
+        val y1 = transformY(r.top)
+        val x2 = transformX(r.right)
+        val y2 = transformY(r.bottom)
+        return RectF(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    }
+
+    private fun transformPoints(
+        src: TouchPointList,
+        tx: Float,
+        ty: Float,
+        sx: Float,
+        sy: Float,
+        px: Float,
+        py: Float,
+    ): TouchPointList {
+        val out = TouchPointList()
+        for (p in src.points) {
+            if (p == null) continue
+            val copy = TouchPoint(p)
+            copy.x = px + (p.x - px) * sx + tx
+            copy.y = py + (p.y - py) * sy + ty
+            out.add(copy)
+        }
+        return out
+    }
+
+    private fun pointInPolygon(x: Float, y: Float, polyX: List<Float>, polyY: List<Float>): Boolean {
+        val n = polyX.size
+        if (n < 3) return false
+        var inside = false
+        var j = n - 1
+        for (i in 0 until n) {
+            val xi = polyX[i]
+            val yi = polyY[i]
+            val xj = polyX[j]
+            val yj = polyY[j]
+            val intersect = ((yi > y) != (yj > y)) &&
+                (x < (xj - xi) * (y - yi) / ((yj - yi).takeIf { abs(it) > 1e-6f } ?: 1e-6f) + xi)
+            if (intersect) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
+    private fun notifySelection() {
+        onSelectionChanged?.invoke(getSelectionSummary())
+    }
+
+    companion object {
+        private const val HANDLE_HIT_RADIUS = 56f
+        private const val HANDLE_HALF = 11f
+    }
+}

@@ -1,0 +1,51 @@
+<resources>
+    <string name="app_name">InkCraft</string>
+
+    <!-- Official OnyxPenDemo Pen & Eraser Strings (100% English) -->
+    <string name="brush">Pen</string>
+    <string name="eraser">Eraser</string>
+    <string name="eraser_width">Eraser width</string>
+    <string name="erase_track">Erasing track</string>
+    <string name="erase_track_area">Show lasso track</string>
+    <string name="erase_track_move">Show move eraser track</string>
+    <string name="erase_track_stroke">Show stroke eraser track</string>
+    <string name="erase_track_app_layer_hint"> (app preview)</string>
+    <string name="pen_up_refresh">Pen-Up</string>
+    <string name="color">Color</string>
+    <string name="texture">Texture</string>
+    <string name="line_width">Line width</string>
+
+    <string name="fountain_pen">Fountain</string>
+    <string name="brush_pen">Brush</string>
+    <string name="ballpoint_pen">Ballpoint</string>
+    <string name="marker_pen">Marker</string>
+    <string name="pencil">Pencil</string>
+
+    <string name="black">Black</string>
+    <string name="dark_gray_color">Gray</string>
+    <string name="green">Green</string>
+    <string name="red">Red</string>
+    <string name="blue">Blue</string>
+
+    <string name="texture_1">Texture 1</string>
+    <string name="texture_2">Texture 2</string>
+
+    <string name="move_eraser">Move</string>
+    <string name="area_eraser">Lasso</string>
+    <string name="stroke_eraser">Stroke</string>
+
+    <!-- InkCraft Library & Editor Strings -->
+    <string name="all_notes">All Notes</string>
+    <string name="new_folder">+ Folder</string>
+    <string name="new_notebook">+ Notebook</string>
+    <string name="empty_library_hint">No notebooks in this folder.\nTap + Notebook to create one.</string>
+    <string name="undo">Undo</string>
+    <string name="redo">Redo</string>
+    <string name="template">Template</string>
+    <string name="palm_lock">Palm</string>
+    <string name="refresh">Refresh</string>
+    <string name="export">Export</string>
+    <string name="clear_page">Clear</string>
+    <string name="pen_settings">Pen…</string>
+    <string name="eraser_settings">Eraser…</string>
+</resources>

@@ -1,0 +1,103 @@
+package com.inkcraft.onyx
+
+import com.inkcraft.onyx.data.NotebookArchiveCodec
+import com.inkcraft.onyx.data.StorageSettings
+import com.inkcraft.onyx.model.PageTemplate
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+
+class StorageAndArchiveTest {
+
+    @Test
+    fun formatsSafTreeUrisCleanlyForUserDisplay() {
+        assertEquals(
+            "App Storage (Default)",
+            StorageSettings.formatTreeUriForDisplay(null),
+        )
+        assertEquals(
+            "Internal Storage / Documents/InkCraft",
+            StorageSettings.formatTreeUriForDisplay(
+                "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FInkCraft",
+            ),
+        )
+        assertEquals(
+            "Internal Storage (Root)",
+            StorageSettings.formatTreeUriForDisplay(
+                "content://com.android.externalstorage.documents/tree/primary%3A",
+            ),
+        )
+        assertEquals(
+            "External (ABCD-1234) / Notes/PDFs",
+            StorageSettings.formatTreeUriForDisplay(
+                "content://com.android.externalstorage.documents/tree/ABCD-1234%3ANotes%2FPDFs",
+            ),
+        )
+    }
+
+    @Test
+    fun roundTripsCompleteNotebookArchiveWithPagesImagesAndPdf() {
+        val sampleShapeBytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val sampleImgBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)
+        val samplePdfBytes = "%PDF-1.4\n%%EOF".toByteArray(Charsets.UTF_8)
+
+        val original = NotebookArchiveCodec.NotebookBundle(
+            id = "nb-12345678-aaaa-bbbb-cccc-ddddeeeeffff",
+            title = "Linear Algebra HW 3",
+            folderName = "Math 2026",
+            defaultTemplate = PageTemplate.GRID,
+            createdAt = 1700000000000L,
+            updatedAt = 1700000123456L,
+            pages = listOf(
+                NotebookArchiveCodec.PageBundle(
+                    id = "page-1",
+                    pageIndex = 0,
+                    template = PageTemplate.GRID,
+                    pdfPageIndex = 0,
+                    widthPx = 1860,
+                    heightPx = 2480,
+                    updatedAt = 1700000100000L,
+                    shapesBlob = sampleShapeBytes,
+                ),
+            ),
+            images = listOf(
+                NotebookArchiveCodec.ImageBundle(
+                    id = "img-1",
+                    pageId = "page-1",
+                    entryName = "img-1.png",
+                    x = 120.5f,
+                    y = 240.25f,
+                    width = 600f,
+                    height = 420f,
+                    zOrder = 0,
+                    fileBytes = sampleImgBytes,
+                ),
+            ),
+            pdfBytes = samplePdfBytes,
+        )
+
+        val out = ByteArrayOutputStream()
+        NotebookArchiveCodec.writeArchive(original, out)
+        val restored = NotebookArchiveCodec.readArchive(ByteArrayInputStream(out.toByteArray()))
+
+        assertNotNull(restored)
+        assertEquals(original.id, restored!!.id)
+        assertEquals(original.title, restored.title)
+        assertEquals(original.folderName, restored.folderName)
+        assertEquals(original.defaultTemplate, restored.defaultTemplate)
+        assertEquals(1, restored.pages.size)
+        assertArrayEquals(sampleShapeBytes, restored.pages[0].shapesBlob)
+        assertEquals(1, restored.images.size)
+        assertArrayEquals(sampleImgBytes, restored.images[0].fileBytes)
+        assertEquals(120.5f, restored.images[0].x, 0.01f)
+        assertNotNull(restored.pdfBytes)
+        assertArrayEquals(samplePdfBytes, restored.pdfBytes)
+
+        val fileName = NotebookArchiveCodec.archiveFileName(original.title, original.id)
+        assertTrue(fileName.endsWith(NotebookArchiveCodec.idSuffix(original.id)))
+    }
+}

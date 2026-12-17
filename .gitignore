@@ -1,0 +1,21 @@
+# Build artifacts
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.ap_
+*.aab
+
+# Local environment & IDE
+local.properties
+.idea/
+*.iml
+.DS_Store
+*.log
+
+# Private signing keys & credentials (NEVER commit to GitHub!)
+keystore.properties
+*.jks
+*.keystore
+*.p12

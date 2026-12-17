@@ -1,0 +1,770 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/editor_frame_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/white">
+
+    <LinearLayout
+        android:id="@+id/editor_root"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/white"
+        android:orientation="vertical">
+
+    <!-- Design 8: Floating Islands Top Dock (3 monochrome pill islands floating cleanly above open paper) -->
+    <LinearLayout
+        android:id="@+id/top_bar"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:background="@color/white"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="4dp">
+
+        <!-- Island 1 (Left): Back + Open Notebooks Sidebar + Undo / Redo -->
+        <LinearLayout
+            android:id="@+id/island_left"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:background="@drawable/bg_island"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="2dp">
+
+            <ImageButton
+                android:id="@+id/btn_back"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Back to Library"
+                android:padding="4dp"
+                android:src="@drawable/ic_arrow_back"
+                app:tint="@color/black" />
+
+            <!-- Open Parallel Notebooks & Folders Sidebar Button -->
+            <FrameLayout
+                android:id="@+id/btn_notebooks_sidebar"
+                android:layout_width="34dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Open Notebooks &amp; Folders">
+
+                <ImageView
+                    android:layout_width="19dp"
+                    android:layout_height="19dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_sidebar_books"
+                    app:tint="@color/black" />
+
+                <TextView
+                    android:id="@+id/txt_open_tabs_badge"
+                    android:layout_width="15dp"
+                    android:layout_height="15dp"
+                    android:layout_gravity="top|end"
+                    android:layout_marginTop="1dp"
+                    android:layout_marginEnd="1dp"
+                    android:background="@drawable/bg_island_active"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:text="2"
+                    android:textColor="@color/white"
+                    android:textSize="9sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <View
+                android:id="@+id/divider_undo"
+                android:layout_width="1dp"
+                android:layout_height="18dp"
+                android:layout_marginHorizontal="3dp"
+                android:background="#FFD0D0D0" />
+
+            <ImageButton
+                android:id="@+id/btn_undo"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Undo"
+                android:padding="4dp"
+                android:src="@drawable/ic_undo"
+                app:tint="@color/black" />
+
+            <ImageButton
+                android:id="@+id/btn_redo"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Redo"
+                android:padding="4dp"
+                android:src="@drawable/ic_redo"
+                app:tint="@color/black" />
+        </LinearLayout>
+
+        <!-- Island 2 (Center): Centered, Scroll-Safe Pen Dock + Eraser + Lasso + Image + Snip -->
+        <FrameLayout
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_marginHorizontal="8dp"
+            android:layout_weight="1">
+
+            <LinearLayout
+                android:id="@+id/island_center"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:layout_gravity="center"
+                android:background="@drawable/bg_island"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="8dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="2dp">
+
+                <HorizontalScrollView
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:overScrollMode="never"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <!-- Dynamically populated from ToolbarConfig.penSlots -->
+                        <LinearLayout
+                            android:id="@+id/pen_slots_container"
+                            android:layout_width="wrap_content"
+                            android:layout_height="match_parent"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal" />
+
+                        <!-- Add Pen / Customize Dock (+) -->
+                        <FrameLayout
+                            android:id="@+id/btn_customize_toolbar"
+                            android:layout_width="28dp"
+                            android:layout_height="30dp"
+                            android:layout_marginEnd="4dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Customize Top Bar">
+
+                            <ImageView
+                                android:layout_width="16dp"
+                                android:layout_height="16dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_add"
+                                app:tint="@color/eink_muted" />
+                        </FrameLayout>
+
+                        <View
+                            android:layout_width="1dp"
+                            android:layout_height="18dp"
+                            android:layout_marginEnd="5dp"
+                            android:background="#FFD0D0D0" />
+
+                        <!-- Eraser -->
+                        <FrameLayout
+                            android:id="@+id/tool_eraser"
+                            android:layout_width="34dp"
+                            android:layout_height="32dp"
+                            android:layout_marginEnd="3dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Eraser">
+
+                            <ImageView
+                                android:id="@+id/icon_eraser"
+                                android:layout_width="19dp"
+                                android:layout_height="19dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_eraser"
+                                app:tint="@color/black" />
+                        </FrameLayout>
+
+                        <!-- Lasso Selection -->
+                        <FrameLayout
+                            android:id="@+id/tool_lasso"
+                            android:layout_width="34dp"
+                            android:layout_height="32dp"
+                            android:layout_marginEnd="3dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Lasso Select">
+
+                            <ImageView
+                                android:id="@+id/icon_lasso"
+                                android:layout_width="19dp"
+                                android:layout_height="19dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_lasso"
+                                app:tint="@color/black" />
+                        </FrameLayout>
+
+                        <!-- Insert Image -->
+                        <FrameLayout
+                            android:id="@+id/btn_insert_image"
+                            android:layout_width="32dp"
+                            android:layout_height="32dp"
+                            android:layout_marginEnd="2dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Insert Image">
+
+                            <ImageView
+                                android:layout_width="19dp"
+                                android:layout_height="19dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_image"
+                                app:tint="@color/black" />
+                        </FrameLayout>
+
+                        <!-- Partial Screenshot / Snip -->
+                        <FrameLayout
+                            android:id="@+id/btn_pdf_snip"
+                            android:layout_width="32dp"
+                            android:layout_height="32dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Snip Page or PDF">
+
+                            <ImageView
+                                android:layout_width="19dp"
+                                android:layout_height="19dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_crop"
+                                app:tint="@color/black" />
+                        </FrameLayout>
+
+                    </LinearLayout>
+                </HorizontalScrollView>
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- Dynamic Status Pills (0dp when hidden; crisp pills when active) -->
+        <TextView
+            android:id="@+id/txt_pen_proximity"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/bg_editorial_pill_btn"
+            android:gravity="center"
+            android:paddingHorizontal="9dp"
+            android:text="PEN: AWAY"
+            android:textColor="@color/black"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:visibility="visible" />
+
+        <TextView
+            android:id="@+id/txt_shape_snapped_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/bg_island_active"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="Line ✓"
+            android:textColor="@color/white"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btn_zoom_reset"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginEnd="5dp"
+            android:background="@drawable/bg_island_active"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="150%"
+            android:textColor="@color/white"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <!-- Island 3 (Right): Page Counter + Palm + Refresh + Export + Settings + Zen -->
+        <LinearLayout
+            android:id="@+id/island_right"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:background="@drawable/bg_island"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="8dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="2dp">
+
+            <!-- Page Counter Pill (tap for Visual Page Manager) -->
+            <LinearLayout
+                android:id="@+id/btn_page_indicator_container"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_eink_subtle"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingHorizontal="9dp">
+
+                <ImageView
+                    android:layout_width="13dp"
+                    android:layout_height="13dp"
+                    android:src="@drawable/ic_grid_view"
+                    app:tint="@color/black" />
+
+                <TextView
+                    android:id="@+id/txt_page_indicator"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:text="1 / 1"
+                    android:textColor="@color/black"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="1dp"
+                android:layout_height="18dp"
+                android:layout_marginHorizontal="5dp"
+                android:background="#FFD0D0D0" />
+
+            <!-- Palm Lock -->
+            <FrameLayout
+                android:id="@+id/btn_palm_lock"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:layout_marginEnd="1dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Toggle Palm Lock">
+
+                <ImageView
+                    android:id="@+id/icon_palm_lock"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_palm_off"
+                    app:tint="@color/black" />
+            </FrameLayout>
+
+            <!-- Full E-Ink Refresh -->
+            <ImageButton
+                android:id="@+id/btn_refresh"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Full Refresh"
+                android:padding="5dp"
+                android:src="@drawable/ic_refresh"
+                app:tint="@color/black" />
+
+            <!-- Export PDF / PNG -->
+            <ImageButton
+                android:id="@+id/btn_export"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Export PDF"
+                android:padding="5dp"
+                android:src="@drawable/ic_export"
+                app:tint="@color/black" />
+
+            <!-- Paper Editorial Settings Sheet -->
+            <ImageButton
+                android:id="@+id/btn_settings"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Settings"
+                android:padding="5dp"
+                android:src="@drawable/ic_tune"
+                app:tint="@color/black" />
+
+            <!-- Zen Fullscreen -->
+            <ImageButton
+                android:id="@+id/btn_zen_fullscreen"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Hide Top Bar"
+                android:padding="5dp"
+                android:src="@drawable/ic_fullscreen"
+                app:tint="@color/black" />
+        </LinearLayout>
+
+    </LinearLayout>
+
+    <!-- Full-Width Unobstructed Onyx SurfaceView Container (zero full-width divider line; NEVER resized by Lasso!) -->
+    <FrameLayout
+        android:id="@+id/surfaceView_root"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <SurfaceView
+            android:id="@+id/surfaceView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <!-- Interactive Lasso Selection & Image Move/Resize/Crop Overlay -->
+        <com.inkcraft.onyx.ui.LassoOverlayView
+            android:id="@+id/lasso_overlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:visibility="gone" />
+
+        <!-- Floating Lasso Action Island (floats inside surfaceView_root so SurfaceView NEVER changes size!) -->
+        <HorizontalScrollView
+            android:id="@+id/lasso_action_bar"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginHorizontal="14dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_island_card"
+            android:overScrollMode="never"
+            android:paddingHorizontal="2dp"
+            android:paddingBottom="2dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="10dp">
+
+            <TextView
+                android:id="@+id/txt_lasso_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="10dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Lasso: draw loop or tap item"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <!-- Quick Recolor Swatches (shown when strokes are selected) -->
+            <LinearLayout
+                android:id="@+id/lasso_color_group"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <View
+                    android:id="@+id/btn_lasso_color_black"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@color/black"
+                    android:contentDescription="Black" />
+
+                <View
+                    android:id="@+id/btn_lasso_color_gray"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@color/dark_gray_color"
+                    android:contentDescription="Gray" />
+
+                <View
+                    android:id="@+id/btn_lasso_color_blue"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@color/shape_blue_color"
+                    android:contentDescription="Blue" />
+
+                <View
+                    android:id="@+id/btn_lasso_color_red"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:background="@color/shape_red_color"
+                    android:contentDescription="Red" />
+            </LinearLayout>
+
+            <!-- Crop Image -->
+            <TextView
+                android:id="@+id/btn_lasso_crop"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Crop"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Duplicate in-place -->
+            <TextView
+                android:id="@+id/btn_lasso_duplicate"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Duplicate"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Real Copy to Clipboard -->
+            <TextView
+                android:id="@+id/btn_lasso_copy"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Copy"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Paste from Clipboard -->
+            <TextView
+                android:id="@+id/btn_lasso_paste"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Paste"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Delete selection -->
+            <TextView
+                android:id="@+id/btn_lasso_delete"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Delete"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Exit Lasso mode -->
+            <TextView
+                android:id="@+id/btn_lasso_done"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_island_active"
+                android:gravity="center"
+                android:paddingHorizontal="12dp"
+                android:text="Done"
+                android:textColor="@color/white"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+            </LinearLayout>
+        </HorizontalScrollView>
+
+        <!-- Floating Island Zen Exit Button (shown ONLY in Zen Fullscreen; excluded in TouchHelper) -->
+        <ImageButton
+            android:id="@+id/btn_exit_zen"
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="12dp"
+            android:background="@drawable/bg_island"
+            android:contentDescription="Show Top Bar"
+            android:paddingStart="9dp"
+            android:paddingTop="9dp"
+            android:paddingEnd="11dp"
+            android:paddingBottom="11dp"
+            android:src="@drawable/ic_fullscreen_exit"
+            android:visibility="gone"
+            app:tint="@color/black" />
+
+    </FrameLayout>
+
+    </LinearLayout>
+
+    <!-- Paper Editorial Left Sidebar Drawer (Parallel Open Notebooks + Library & Folders; zero SurfaceView resize!) -->
+    <LinearLayout
+        android:id="@+id/sidebar_drawer_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <!-- Left Sidebar Panel (330dp wide, pure white E-Ink with sharp 1.5dp black right edge) -->
+        <LinearLayout
+            android:id="@+id/sidebar_panel"
+            android:layout_width="330dp"
+            android:layout_height="match_parent"
+            android:background="@color/white"
+            android:clickable="true"
+            android:focusable="true"
+            android:orientation="vertical">
+
+            <!-- Sidebar Header -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Notebooks"
+                    android:textColor="@color/black"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btn_sidebar_new_note"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_island_active"
+                    android:gravity="center"
+                    android:paddingHorizontal="12dp"
+                    android:text="+ New"
+                    android:textColor="@color/white"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <ImageButton
+                    android:id="@+id/btn_sidebar_close"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:background="@drawable/bg_editorial_pill_btn"
+                    android:contentDescription="Close Sidebar"
+                    android:padding="7dp"
+                    android:src="@drawable/ic_close"
+                    app:tint="@color/black" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/black" />
+
+            <ScrollView
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:overScrollMode="never"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <!-- Section 1: Open Tabs (Parallel Notebooks) -->
+                    <TextView
+                        android:id="@+id/txt_sidebar_open_header"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:letterSpacing="0.06"
+                        android:text="OPEN IN PARALLEL"
+                        android:textColor="@color/eink_muted"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:id="@+id/sidebar_open_tabs_container"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="vertical" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginVertical="12dp"
+                        android:background="#FFD4D4D4" />
+
+                    <!-- Section 2: Library & Folders Browser -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/btn_sidebar_folder_up"
+                            android:layout_width="wrap_content"
+                            android:layout_height="28dp"
+                            android:layout_marginEnd="8dp"
+                            android:background="@drawable/bg_editorial_pill_btn"
+                            android:gravity="center"
+                            android:paddingHorizontal="10dp"
+                            android:text="← Library"
+                            android:textColor="@color/black"
+                            android:textSize="11sp"
+                            android:textStyle="bold"
+                            android:visibility="gone" />
+
+                        <TextView
+                            android:id="@+id/txt_sidebar_library_header"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:ellipsize="end"
+                            android:letterSpacing="0.06"
+                            android:maxLines="1"
+                            android:text="LIBRARY &amp; FOLDERS"
+                            android:textColor="@color/eink_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/sidebar_library_container"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="vertical" />
+
+                </LinearLayout>
+            </ScrollView>
+        </LinearLayout>
+
+        <!-- Crisp 2dp Solid-Black Vertical Divider Edge (zero muddy gray shadow on E-Ink!) -->
+        <View
+            android:layout_width="2dp"
+            android:layout_height="match_parent"
+            android:background="@color/black" />
+
+        <!-- Tap outside to close sidebar cleanly -->
+        <View
+            android:id="@+id/sidebar_scrim"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@android:color/transparent"
+            android:clickable="true"
+            android:focusable="true" />
+    </LinearLayout>
+
+</FrameLayout>
