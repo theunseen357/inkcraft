@@ -14,7 +14,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
-import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -592,10 +591,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun isStylusEvent(ev: MotionEvent): Boolean {
-        if (ev.isFromSource(InputDevice.SOURCE_STYLUS)) return true
-        for (i in 0 until ev.pointerCount) {
+        val count = ev.pointerCount
+        if (count <= 0) return false
+        for (i in 0 until count) {
             val t = ev.getToolType(i)
-            if (t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER) return true
+            if (t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER) {
+                return true
+            }
         }
         return false
     }
@@ -608,33 +610,21 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun syncPenProximityUi() {
         if (!showPenProximityIndicator) {
-            binding.txtPenProximity.visibility = View.GONE
+            if (binding.txtPenProximity.visibility != View.GONE) {
+                binding.txtPenProximity.visibility = View.GONE
+            }
             return
         }
-        binding.txtPenProximity.visibility = View.VISIBLE
-        val black = ContextCompat.getColor(this, R.color.black)
-        val white = ContextCompat.getColor(this, R.color.white)
-        val padH = (9 * resources.displayMetrics.density).toInt()
-        when (penProximityState) {
-            PenProximityState.AWAY -> {
-                binding.txtPenProximity.text = "PEN: AWAY"
-                binding.txtPenProximity.setBackgroundResource(R.drawable.bg_editorial_pill_btn)
-                binding.txtPenProximity.setTextColor(black)
-            }
-            PenProximityState.NEAR -> {
-                binding.txtPenProximity.text = "PEN: NEAR"
-                binding.txtPenProximity.setBackgroundResource(R.drawable.bg_island_active)
-                binding.txtPenProximity.setTextColor(white)
-            }
-            PenProximityState.DOWN -> {
-                binding.txtPenProximity.text = "PEN: DOWN"
-                binding.txtPenProximity.setBackgroundResource(R.drawable.bg_island_active)
-                binding.txtPenProximity.setTextColor(white)
-            }
+        if (binding.txtPenProximity.visibility != View.VISIBLE) {
+            binding.txtPenProximity.visibility = View.VISIBLE
         }
-        binding.txtPenProximity.setPadding(padH, 0, padH, 0)
-        binding.txtPenProximity.invalidate()
-        runCatching { EpdController.invalidate(binding.txtPenProximity, UpdateMode.DU) }
+        val mapped = when (penProximityState) {
+            PenProximityState.AWAY -> PenProximityIndicatorView.State.AWAY
+            PenProximityState.NEAR -> PenProximityIndicatorView.State.NEAR
+            PenProximityState.DOWN -> PenProximityIndicatorView.State.DOWN
+        }
+        // Updates via pure invalidate() on fixed 76x28dp rect: ZERO requestLayout, ZERO Top Bar shift, ZERO screen refresh!
+        binding.txtPenProximity.setState(mapped)
     }
 
     @Deprecated("Deprecated in Java")

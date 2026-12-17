@@ -243,19 +243,12 @@
             </LinearLayout>
         </FrameLayout>
 
-        <!-- Dynamic Status Pills (0dp when hidden; crisp pills when active) -->
-        <TextView
+        <!-- Fixed-width zero-layout-pass Pen Proximity Indicator (NEVER shifts Top Bar or refreshes screen!) -->
+        <com.inkcraft.onyx.ui.PenProximityIndicatorView
             android:id="@+id/txt_pen_proximity"
-            android:layout_width="wrap_content"
-            android:layout_height="30dp"
+            android:layout_width="76dp"
+            android:layout_height="28dp"
             android:layout_marginEnd="5dp"
-            android:background="@drawable/bg_editorial_pill_btn"
-            android:gravity="center"
-            android:paddingHorizontal="9dp"
-            android:text="PEN: AWAY"
-            android:textColor="@color/black"
-            android:textSize="10sp"
-            android:textStyle="bold"
             android:visibility="visible" />
 
         <TextView

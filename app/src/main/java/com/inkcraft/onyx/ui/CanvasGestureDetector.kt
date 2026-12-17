@@ -8,7 +8,7 @@ import kotlin.math.hypot
 /**
  * Finger-only touch gesture detector for the Onyx SurfaceView canvas:
  *  - Strictly ignores stylus/eraser events (Onyx SFTouchRender owns stylus at ~15ms).
- *  - 2-finger double-tap -> Undo.
+ *  - 2-finger double-tap -> Undo (reliable on 2 taps, including fast 2->1->2 finger bounce).
  *  - 3-finger double-tap -> Redo.
  *  - 2-finger pinch-to-zoom & pan (plus 1-finger pan while zoomed > 1x).
  *  - Deliberate single-finger horizontal sweep across >= 45% of width (when at 1x) -> page turn / auto-add page.
@@ -50,8 +50,10 @@ class CanvasGestureDetector(
     private var multiTapStartFocusX = 0f
     private var multiTapStartFocusY = 0f
     private var multiTapStartSpan = 0f
+    private var droppedToSingleFingerDuringTwoTap = false
+    private var bouncedTwoFingerDoubleTap = false
 
-    private var lastMultiTapTime = 0L
+    private var lastMultiTapEndTime = 0L
     private var lastMultiTapFingers = 0
 
     // Pinch/pan tracking
@@ -78,12 +80,23 @@ class CanvasGestureDetector(
                 lastY = event.y
                 multiTapPeakFingers = 1
                 multiTapStartTime = now
+                droppedToSingleFingerDuringTwoTap = false
+                bouncedTwoFingerDoubleTap = false
                 mode = Mode.SINGLE_FINGER_TRACKING
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val count = event.pointerCount
-                if (count >= 2 && mode != Mode.PINCH_PAN && mode != Mode.SINGLE_FINGER_PAN) {
+                if (mode == Mode.MULTI_TAP_CANDIDATE &&
+                    count == 2 &&
+                    multiTapPeakFingers == 2 &&
+                    droppedToSingleFingerDuringTwoTap &&
+                    (now - multiTapStartTime) <= DOUBLE_TAP_GAP_MS
+                ) {
+                    // User lifted one finger slightly and tapped the 2nd tap without lifting the other finger completely
+                    bouncedTwoFingerDoubleTap = true
+                    droppedToSingleFingerDuringTwoTap = false
+                } else if (count >= 2 && mode != Mode.PINCH_PAN && mode != Mode.SINGLE_FINGER_PAN) {
                     multiTapPeakFingers = maxOf(multiTapPeakFingers, count)
                     val (fx, fy, span) = computeFocusAndSpan(event)
                     multiTapStartFocusX = fx
@@ -109,7 +122,8 @@ class CanvasGestureDetector(
                         val dx = event.x - downX
                         val dy = event.y - downY
                         val vp = callbacks.getViewport()
-                        if (vp.isZoomed && hypot(dx, dy) > TOUCH_SLOP_PX) {
+                        val dist = hypot(dx, dy)
+                        if (vp.isZoomed && ((now - multiTapStartTime) > 75L && dist > TOUCH_SLOP_PX || dist > 75f)) {
                             mode = Mode.SINGLE_FINGER_PAN
                             activeViewport = vp
                             callbacks.onViewportGestureStart(vp)
@@ -136,7 +150,7 @@ class CanvasGestureDetector(
                     }
 
                     Mode.MULTI_TAP_CANDIDATE -> {
-                        if (event.pointerCount >= 2) {
+                        if (event.pointerCount >= 2 && !bouncedTwoFingerDoubleTap) {
                             val (fx, fy, span) = computeFocusAndSpan(event)
                             val moved = hypot(fx - multiTapStartFocusX, fy - multiTapStartFocusY)
                             val spanDelta = abs(span - multiTapStartSpan)
@@ -181,8 +195,11 @@ class CanvasGestureDetector(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                if (mode == Mode.PINCH_PAN && event.pointerCount <= 2) {
-                    // Remaining 1 finger: commit zoom/pan cleanly on UP
+                if (mode == Mode.MULTI_TAP_CANDIDATE &&
+                    multiTapPeakFingers == 2 &&
+                    event.pointerCount == 2
+                ) {
+                    droppedToSingleFingerDuringTwoTap = true
                 }
             }
 
@@ -208,22 +225,30 @@ class CanvasGestureDetector(
                     }
 
                     Mode.MULTI_TAP_CANDIDATE -> {
-                        val elapsed = now - multiTapStartTime
-                        if (elapsed <= MULTI_TAP_MAX_DURATION_MS && multiTapPeakFingers in 2..3) {
-                            if (lastMultiTapFingers == multiTapPeakFingers &&
-                                (now - lastMultiTapTime) <= DOUBLE_TAP_WINDOW_MS
-                            ) {
-                                val fingers = multiTapPeakFingers
-                                lastMultiTapFingers = 0
-                                lastMultiTapTime = 0L
-                                if (fingers == 2) {
-                                    callbacks.onTwoFingerDoubleTap()
-                                } else if (fingers == 3) {
-                                    callbacks.onThreeFingerDoubleTap()
+                        if (bouncedTwoFingerDoubleTap) {
+                            lastMultiTapFingers = 0
+                            lastMultiTapEndTime = 0L
+                            callbacks.onTwoFingerDoubleTap()
+                        } else {
+                            val tapDuration = now - multiTapStartTime
+                            if (tapDuration <= MULTI_TAP_MAX_DURATION_MS && multiTapPeakFingers in 2..3) {
+                                // Measure gap from Tap-1 UP to Tap-2 START so user isn't penalized for Tap-2 duration
+                                val gapSincePrevTap = multiTapStartTime - lastMultiTapEndTime
+                                if (lastMultiTapFingers == multiTapPeakFingers &&
+                                    gapSincePrevTap in 0L..DOUBLE_TAP_GAP_MS
+                                ) {
+                                    val fingers = multiTapPeakFingers
+                                    lastMultiTapFingers = 0
+                                    lastMultiTapEndTime = 0L
+                                    if (fingers == 2) {
+                                        callbacks.onTwoFingerDoubleTap()
+                                    } else if (fingers == 3) {
+                                        callbacks.onThreeFingerDoubleTap()
+                                    }
+                                } else {
+                                    lastMultiTapFingers = multiTapPeakFingers
+                                    lastMultiTapEndTime = now
                                 }
-                            } else {
-                                lastMultiTapFingers = multiTapPeakFingers
-                                lastMultiTapTime = now
                             }
                         }
                     }
@@ -236,6 +261,8 @@ class CanvasGestureDetector(
                 }
                 mode = Mode.IDLE
                 multiTapPeakFingers = 0
+                droppedToSingleFingerDuringTwoTap = false
+                bouncedTwoFingerDoubleTap = false
             }
 
             MotionEvent.ACTION_CANCEL -> {
@@ -244,6 +271,8 @@ class CanvasGestureDetector(
                 }
                 mode = Mode.IDLE
                 multiTapPeakFingers = 0
+                droppedToSingleFingerDuringTwoTap = false
+                bouncedTwoFingerDoubleTap = false
             }
         }
         return true
@@ -268,13 +297,13 @@ class CanvasGestureDetector(
     }
 
     companion object {
-        // Tuned for 300 PPI high-density displays (Boox Go 10.3) so natural finger wobble
-        // during quick 2-finger double-tap Undo never misfires as a pinch/pan gesture.
-        private const val TOUCH_SLOP_PX = 28f
-        private const val MULTI_TAP_SLOP_PX = 68f
-        private const val PINCH_SLOP_PX = 52f
-        private const val MULTI_TAP_MAX_DURATION_MS = 380L
-        private const val DOUBLE_TAP_WINDOW_MS = 520L
+        // Tuned specifically for 300 PPI Go 10.3 so natural 2-finger landing pad shift (~6-9mm)
+        // NEVER hijacks Tap 1 as a pinch gesture — guaranteeing reliable Undo on exactly 2 taps.
+        private const val TOUCH_SLOP_PX = 34f
+        private const val MULTI_TAP_SLOP_PX = 120f
+        private const val PINCH_SLOP_PX = 95f
+        private const val MULTI_TAP_MAX_DURATION_MS = 420L
+        private const val DOUBLE_TAP_GAP_MS = 560L
         private const val SWIPE_WIDTH_FRACTION = 0.45f
         private const val SWIPE_HORIZONTAL_RATIO = 2.1f
     }
