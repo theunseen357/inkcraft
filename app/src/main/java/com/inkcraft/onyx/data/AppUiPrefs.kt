@@ -1,0 +1,72 @@
+package com.inkcraft.onyx.data
+
+import android.content.Context
+import android.content.res.Configuration
+import com.inkcraft.onyx.model.PageTemplate
+import kotlin.math.roundToInt
+
+/**
+ * Global UI preferences shared across Library, Editor, and Page Overview:
+ *  - Configurable UI Scale (Compact 1.0x, Large 1.15x [default], Extra Large 1.28x)
+ *    applied via Activity Configuration densityDpi without altering physical Application DPI
+ *    used by PenManager/Shape mm-to-px calculations.
+ *  - Default Paper Template for new notebooks (Blank, Ruled, Wide Ruled, Grid, Small Grid, Dot Grid, Cornell).
+ */
+object AppUiPrefs {
+
+    private const val PREFS_NAME = "inkcraft_ui_prefs"
+    private const val KEY_UI_SCALE = "ui_scale_mode"
+    private const val KEY_DEFAULT_TEMPLATE = "default_notebook_template"
+
+    enum class UiScale(val id: String, val label: String, val factor: Float) {
+        COMPACT("compact", "Standard", 1.0f),
+        LARGE("large", "Large", 1.15f),
+        XLARGE("xlarge", "Extra Large", 1.28f),
+        ;
+
+        companion object {
+            fun fromId(raw: String?): UiScale {
+                return values().firstOrNull { it.id == raw } ?: LARGE
+            }
+        }
+    }
+
+    fun getUiScale(context: Context): UiScale {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_UI_SCALE, UiScale.LARGE.id)
+        return UiScale.fromId(raw)
+    }
+
+    fun setUiScale(context: Context, scale: UiScale) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_UI_SCALE, scale.id)
+            .apply()
+    }
+
+    fun getDefaultTemplate(context: Context): PageTemplate {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DEFAULT_TEMPLATE, PageTemplate.LINED.id)
+        return PageTemplate.fromId(raw)
+    }
+
+    fun setDefaultTemplate(context: Context, template: PageTemplate) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DEFAULT_TEMPLATE, template.id)
+            .apply()
+    }
+
+    /**
+     * Wraps an Activity's base context with the user's chosen UI scale factor.
+     */
+    fun wrapContextForUiScale(base: Context): Context {
+        val scale = getUiScale(base)
+        if (scale.factor <= 1.01f) return base
+        val res = base.resources ?: return base
+        val config = Configuration(res.configuration)
+        val baseDpi = config.densityDpi.takeIf { it > 0 } ?: res.displayMetrics.densityDpi
+        config.densityDpi = (baseDpi * scale.factor).roundToInt().coerceIn(160, 640)
+        return base.createConfigurationContext(config)
+    }
+}

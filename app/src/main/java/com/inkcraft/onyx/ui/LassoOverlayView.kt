@@ -227,39 +227,111 @@ class LassoOverlayView @JvmOverloads constructor(
                 }
             }
         } else {
-            // Case B: Freehand loop -> select shapes with >= 40% points inside polygon + intersecting images
-            val lassoBox = RectF(minX, minY, maxX, maxY)
+            // Case B: Freehand loop -> select EVERY stroke & image that is INSIDE the loop OR TOUCHED/CROSSED by it!
+            val touchMargin = 16f
+            val lassoBox = RectF(minX - touchMargin, minY - touchMargin, maxX + touchMargin, maxY + touchMargin)
+
+            // Subsample lasso polyline for fast, accurate segment-intersection & touch checks
+            val lassoStep = max(1, polyX.size / 90)
+            val sampledLassoX = ArrayList<Float>()
+            val sampledLassoY = ArrayList<Float>()
+            var li = 0
+            while (li < polyX.size) {
+                sampledLassoX.add(polyX[li])
+                sampledLassoY.add(polyY[li])
+                li += lassoStep
+            }
+            if (sampledLassoX.isEmpty() ||
+                sampledLassoX.last() != polyX.last() ||
+                sampledLassoY.last() != polyY.last()
+            ) {
+                sampledLassoX.add(polyX.last())
+                sampledLassoY.add(polyY.last())
+            }
+
             for (idx in allShapes.indices) {
                 val s = allShapes[idx]
                 val br = s.boundingRect ?: continue
                 if (!RectF.intersects(br, lassoBox)) continue
                 val sPts = s.touchPointList?.points ?: continue
                 if (sPts.isEmpty()) continue
-                var inside = 0
-                val step = max(1, sPts.size / 30)
-                var sampled = 0
+
+                var hit = false
+                val step = max(1, sPts.size / 48)
+                var prevX = Float.NaN
+                var prevY = Float.NaN
                 var i = 0
-                while (i < sPts.size) {
+                while (i < sPts.size && !hit) {
                     val p = sPts[i]
                     if (p != null) {
-                        sampled++
-                        if (pointInPolygon(p.x, p.y, polyX, polyY)) inside++
+                        if (pointInPolygon(p.x, p.y, polyX, polyY) ||
+                            pointNearPolyline(p.x, p.y, sampledLassoX, sampledLassoY, touchMargin)
+                        ) {
+                            hit = true
+                        } else if (!prevX.isNaN() &&
+                            segmentIntersectsPolyline(prevX, prevY, p.x, p.y, sampledLassoX, sampledLassoY)
+                        ) {
+                            hit = true
+                        }
+                        prevX = p.x
+                        prevY = p.y
                     }
                     i += step
                 }
-                if (sampled > 0 && inside.toFloat() / sampled.toFloat() >= 0.4f) {
+                if (!hit) {
+                    val lastPt = sPts.lastOrNull()
+                    if (lastPt != null && (
+                        pointInPolygon(lastPt.x, lastPt.y, polyX, polyY) ||
+                            pointNearPolyline(lastPt.x, lastPt.y, sampledLassoX, sampledLassoY, touchMargin) ||
+                            (!prevX.isNaN() && segmentIntersectsPolyline(prevX, prevY, lastPt.x, lastPt.y, sampledLassoX, sampledLassoY))
+                        )
+                    ) {
+                        hit = true
+                    }
+                }
+                if (hit) {
                     selectedShapeIndices.add(idx)
                 }
             }
 
             for (img in allImages) {
                 val imgRect = RectF(img.x, img.y, img.x + img.width, img.y + img.height)
-                val cx = imgRect.centerX()
-                val cy = imgRect.centerY()
-                val inter = RectF(imgRect)
-                val overlapEnough = inter.intersect(lassoBox) &&
-                    (inter.width() * inter.height()) >= (imgRect.width() * imgRect.height() * 0.25f)
-                if (pointInPolygon(cx, cy, polyX, polyY) || overlapEnough) {
+                if (!RectF.intersects(imgRect, lassoBox)) continue
+                val expandedImg = RectF(
+                    imgRect.left - touchMargin,
+                    imgRect.top - touchMargin,
+                    imgRect.right + touchMargin,
+                    imgRect.bottom + touchMargin,
+                )
+                val cornerOrCenterInside =
+                    pointInPolygon(imgRect.centerX(), imgRect.centerY(), polyX, polyY) ||
+                        pointInPolygon(imgRect.left, imgRect.top, polyX, polyY) ||
+                        pointInPolygon(imgRect.right, imgRect.top, polyX, polyY) ||
+                        pointInPolygon(imgRect.left, imgRect.bottom, polyX, polyY) ||
+                        pointInPolygon(imgRect.right, imgRect.bottom, polyX, polyY)
+                var lassoTouchesImg = cornerOrCenterInside
+                if (!lassoTouchesImg) {
+                    for (k in sampledLassoX.indices) {
+                        val lx = sampledLassoX[k]
+                        val ly = sampledLassoY[k]
+                        if (expandedImg.contains(lx, ly)) {
+                            lassoTouchesImg = true
+                            break
+                        }
+                        if (k > 0 && segmentIntersectsRect(
+                                sampledLassoX[k - 1],
+                                sampledLassoY[k - 1],
+                                lx,
+                                ly,
+                                expandedImg,
+                            )
+                        ) {
+                            lassoTouchesImg = true
+                            break
+                        }
+                    }
+                }
+                if (lassoTouchesImg) {
                     selectedImageIds.add(img.id)
                 }
             }
@@ -782,6 +854,122 @@ class LassoOverlayView @JvmOverloads constructor(
             j = i
         }
         return inside
+    }
+
+    private fun pointNearPolyline(
+        px: Float,
+        py: Float,
+        polyX: List<Float>,
+        polyY: List<Float>,
+        radius: Float,
+    ): Boolean {
+        val n = polyX.size
+        if (n == 0) return false
+        val rSq = radius * radius
+        if (n == 1) {
+            val dx = px - polyX[0]
+            val dy = py - polyY[0]
+            return dx * dx + dy * dy <= rSq
+        }
+        for (i in 0 until n - 1) {
+            if (distSqPointToSegment(px, py, polyX[i], polyY[i], polyX[i + 1], polyY[i + 1]) <= rSq) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun distSqPointToSegment(
+        px: Float,
+        py: Float,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+    ): Float {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-6f) {
+            val ax = px - x1
+            val ay = py - y1
+            return ax * ax + ay * ay
+        }
+        val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+        val cx = x1 + t * dx
+        val cy = y1 + t * dy
+        val ex = px - cx
+        val ey = py - cy
+        return ex * ex + ey * ey
+    }
+
+    private fun segmentIntersectsPolyline(
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float,
+        polyX: List<Float>,
+        polyY: List<Float>,
+    ): Boolean {
+        val n = polyX.size
+        if (n < 2) return false
+        val sMinX = min(ax, bx)
+        val sMaxX = max(ax, bx)
+        val sMinY = min(ay, by)
+        val sMaxY = max(ay, by)
+        for (i in 0 until n - 1) {
+            val cx = polyX[i]
+            val cy = polyY[i]
+            val dx = polyX[i + 1]
+            val dy = polyY[i + 1]
+            if (max(cx, dx) < sMinX || min(cx, dx) > sMaxX ||
+                max(cy, dy) < sMinY || min(cy, dy) > sMaxY
+            ) {
+                continue
+            }
+            if (segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy)) return true
+        }
+        return false
+    }
+
+    private fun segmentsIntersect(
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float,
+        cx: Float,
+        cy: Float,
+        dx: Float,
+        dy: Float,
+    ): Boolean {
+        fun orient(px: Float, py: Float, qx: Float, qy: Float, rx: Float, ry: Float): Float {
+            return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+        }
+        val o1 = orient(ax, ay, bx, by, cx, cy)
+        val o2 = orient(ax, ay, bx, by, dx, dy)
+        val o3 = orient(cx, cy, dx, dy, ax, ay)
+        val o4 = orient(cx, cy, dx, dy, bx, by)
+        return ((o1 > 0f && o2 < 0f) || (o1 < 0f && o2 > 0f)) &&
+            ((o3 > 0f && o4 < 0f) || (o3 < 0f && o4 > 0f))
+    }
+
+    private fun segmentIntersectsRect(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        r: RectF,
+    ): Boolean {
+        if (r.contains(x1, y1) || r.contains(x2, y2)) return true
+        if (max(x1, x2) < r.left || min(x1, x2) > r.right ||
+            max(y1, y2) < r.top || min(y1, y2) > r.bottom
+        ) {
+            return false
+        }
+        return segmentsIntersect(x1, y1, x2, y2, r.left, r.top, r.right, r.top) ||
+            segmentsIntersect(x1, y1, x2, y2, r.right, r.top, r.right, r.bottom) ||
+            segmentsIntersect(x1, y1, x2, y2, r.right, r.bottom, r.left, r.bottom) ||
+            segmentsIntersect(x1, y1, x2, y2, r.left, r.bottom, r.left, r.top)
     }
 
     private fun notifySelection() {

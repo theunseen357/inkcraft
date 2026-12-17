@@ -389,7 +389,132 @@
 
     </LinearLayout>
 
-    <!-- Full-Width Unobstructed Onyx SurfaceView Container (zero full-width divider line; NEVER resized by Lasso!) -->
+    <!-- 50/50 Top-Bottom Split Screen: Secondary Top Notebook / PDF Pane (hidden when not split) -->
+    <LinearLayout
+        android:id="@+id/split_top_pane"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@color/white"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <!-- Compact Split Pane Control Strip -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="36dp"
+            android:background="@color/eink_subtle"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp">
+
+            <TextView
+                android:id="@+id/txt_split_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Reference Notebook"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <!-- Top Notebook Page Controls -->
+            <ImageButton
+                android:id="@+id/btn_split_prev"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Previous Page"
+                android:padding="4dp"
+                android:src="@drawable/ic_chevron_left"
+                app:tint="@color/black" />
+
+            <TextView
+                android:id="@+id/txt_split_page"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="8dp"
+                android:text="1 / 1"
+                android:textColor="@color/black"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <ImageButton
+                android:id="@+id/btn_split_next"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:layout_marginEnd="8dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Next Page"
+                android:padding="4dp"
+                android:src="@drawable/ic_chevron_right"
+                app:tint="@color/black" />
+
+            <!-- Snip from Top Notebook straight into Bottom Writing Notebook -->
+            <TextView
+                android:id="@+id/btn_split_snip"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="9dp"
+                android:text="Snip ↓"
+                android:textColor="@color/black"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <!-- Swap Top <-> Bottom Notebooks (so you can write at 0ms latency on EITHER!) -->
+            <TextView
+                android:id="@+id/btn_split_swap"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_island_active"
+                android:gravity="center"
+                android:paddingHorizontal="9dp"
+                android:text="⇅ Swap"
+                android:textColor="@color/white"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <!-- Close Split Screen -->
+            <ImageButton
+                android:id="@+id/btn_split_close"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:contentDescription="Close Split Screen"
+                android:padding="5dp"
+                android:src="@drawable/ic_close"
+                app:tint="@color/black" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#FFD0D0D0" />
+
+        <!-- Interactive Full-Width Scrollable & Zoomable Top Page Canvas -->
+        <com.inkcraft.onyx.ui.SplitNotebookPageView
+            android:id="@+id/split_page_view"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- Sharp 2dp Solid-Black Horizontal Split Divider -->
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="2dp"
+            android:background="@color/black" />
+    </LinearLayout>
+
+    <!-- Full-Width Unobstructed Onyx SurfaceView Container (Bottom 50% when Split Screen is active!) -->
     <FrameLayout
         android:id="@+id/surfaceView_root"
         android:layout_width="match_parent"

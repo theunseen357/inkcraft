@@ -7,9 +7,17 @@
     <color name="eink_border">#FF222222</color>
     <color name="eink_muted">#FF666666</color>
 
-    <!-- Pen ink colors (render grayscale on Go 10.3, export full color to PDF/PNG) -->
-    <color name="dark_gray_color">#FF404040</color>
+    <!-- Grayscale ink palette tuned for 16-level Carta 1200 E-Ink -->
+    <color name="ink_charcoal">#FF2A2A2A</color>
+    <color name="dark_gray_color">#FF4F4F4F</color>
+    <color name="ink_medium_gray">#FF7A7A7A</color>
+    <color name="ink_silver_gray">#FFA6A6A6</color>
+    <color name="ink_light_gray">#FFD0D0D0</color>
+
+    <!-- Accent ink colors (render distinct grays on Go 10.3, export full color to PDF/PNG) -->
     <color name="shape_blue_color">#FF000084</color>
-    <color name="shape_red_color">#FFFF6163</color>
-    <color name="shape_green_color">#FF00B036</color>
+    <color name="shape_red_color">#FFD93025</color>
+    <color name="shape_green_color">#FF008A2E</color>
+    <color name="ink_orange_color">#FFD97706</color>
+    <color name="ink_purple_color">#FF6D28D9</color>
 </resources>

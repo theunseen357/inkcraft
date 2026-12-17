@@ -67,5 +67,8 @@ class ToolbarConfigTest {
             cfg = cfg.removePenSlot(slot.id)
         }
         assertEquals(1, cfg.penSlots.size)
+        assertEquals("0.35", ToolbarConfig.formatWidthBadge(0.35f))
+        assertEquals("0.5", ToolbarConfig.formatWidthBadge(0.5f))
+        assertEquals("1", ToolbarConfig.formatWidthBadge(1.0f))
     }
 }

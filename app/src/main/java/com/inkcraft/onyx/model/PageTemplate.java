@@ -7,6 +7,7 @@ public enum PageTemplate {
     LINED("lined", "Ruled"),
     WIDE_LINED("wide_lined", "Wide Ruled"),
     GRID("grid", "Grid"),
+    SMALL_GRID("small_grid", "Small Grid"),
     DOTTED("dotted", "Dot Grid"),
     CORNELL("cornell", "Cornell");
 

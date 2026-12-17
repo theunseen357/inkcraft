@@ -77,6 +77,7 @@ public class PageHistoryAndTemplateTest {
         assertEquals(PageTemplate.LINED, PageTemplate.fromId("lined"));
         assertEquals(PageTemplate.CORNELL, PageTemplate.fromId("cornell"));
         assertEquals(PageTemplate.GRID, PageTemplate.fromId("grid"));
+        assertEquals(PageTemplate.SMALL_GRID, PageTemplate.fromId("small_grid"));
         assertEquals(PageTemplate.DOTTED, PageTemplate.fromId("dotted"));
         assertEquals(PageTemplate.BLANK, PageTemplate.fromId("unknown_id"));
         assertEquals(PageTemplate.BLANK, PageTemplate.fromId(null));

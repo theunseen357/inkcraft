@@ -172,19 +172,27 @@ data class ToolbarConfig(
 
         fun colorName(color: Int): String = when (color) {
             COLOR_BLACK -> "Black"
-            COLOR_DARK_GRAY -> "Gray"
-            COLOR_BLUE -> "Blue"
-            COLOR_RED -> "Red"
-            COLOR_GREEN -> "Green"
+            0xFF2A2A2A.toInt() -> "Charcoal"
+            0xFF4F4F4F.toInt(), COLOR_DARK_GRAY -> "Dark Gray"
+            0xFF7A7A7A.toInt() -> "Gray"
+            0xFFA6A6A6.toInt() -> "Silver"
+            0xFFD0D0D0.toInt() -> "Light Gray"
+            0xFFFFFFFF.toInt() -> "White"
+            COLOR_BLUE -> "Navy"
+            0xFFD93025.toInt(), COLOR_RED -> "Red"
+            0xFF008A2E.toInt(), COLOR_GREEN -> "Green"
+            0xFFD97706.toInt() -> "Orange"
+            0xFF6D28D9.toInt() -> "Purple"
             else -> String.format(Locale.US, "#%06X", color and 0xFFFFFF)
         }
 
         fun formatWidthBadge(widthMm: Float): String {
-            val rounded = kotlin.math.round(widthMm * 10f) / 10f
-            return if (rounded == rounded.toInt().toFloat()) {
-                rounded.toInt().toString()
-            } else {
-                String.format(Locale.US, "%.1f", rounded)
+            val rounded = kotlin.math.round(widthMm * 20f) / 20f
+            val hundredths = kotlin.math.round(rounded * 100f).toInt()
+            return when {
+                hundredths % 100 == 0 -> (hundredths / 100).toString()
+                hundredths % 10 == 0 -> String.format(Locale.US, "%.1f", rounded)
+                else -> String.format(Locale.US, "%.2f", rounded)
             }
         }
 

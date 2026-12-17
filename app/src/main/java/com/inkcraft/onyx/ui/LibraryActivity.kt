@@ -1,6 +1,7 @@
 package com.inkcraft.onyx.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -30,6 +31,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.inkcraft.onyx.BuildConfig
 import com.inkcraft.onyx.R
+import com.inkcraft.onyx.data.AppUiPrefs
 import com.inkcraft.onyx.data.AppUpdateManager
 import com.inkcraft.onyx.data.BooxNoteImporter
 import com.inkcraft.onyx.data.NoteExporter
@@ -142,7 +144,12 @@ class LibraryActivity : AppCompatActivity() {
     private var pendingExportNotebook: NotebookRecord? = null
     private var availableUpdate: AppUpdateManager.ReleaseInfo? = null
     private var pendingDownloadedApk: File? = null
+    private var appliedUiScale: AppUiPrefs.UiScale = AppUiPrefs.UiScale.LARGE
     private val updateExecutor = Executors.newSingleThreadExecutor()
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppUiPrefs.wrapContextForUiScale(newBase))
+    }
 
     private val savePdfDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/pdf"),
@@ -156,6 +163,7 @@ class LibraryActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appliedUiScale = AppUiPrefs.getUiScale(this)
         binding = ActivityLibraryBinding.inflate(layoutInflater)
         setContentView(binding.root)
         FullscreenHelper.applyFullscreen(this)
@@ -204,6 +212,10 @@ class LibraryActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (appliedUiScale != AppUiPrefs.getUiScale(this)) {
+            recreate()
+            return
+        }
         FullscreenHelper.applyFullscreen(this)
         reloadData()
         val pendingApk = pendingDownloadedApk
@@ -646,7 +658,7 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun showCreateNotebookDialog() {
-        var chosenTemplate = PageTemplate.LINED
+        var chosenTemplate = AppUiPrefs.getDefaultTemplate(this)
         val sheetBinding = DialogNewNotebookBinding.inflate(layoutInflater)
         val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 540)
 
@@ -713,11 +725,37 @@ class LibraryActivity : AppCompatActivity() {
             EditorialSheetHelper.styleTogglePill(sheetBinding.btnToggleAutoPdf, autoPdf)
             sheetBinding.storageSyncActionsRow.visibility = if (hasCustomNb) View.VISIBLE else View.GONE
             sheetBinding.btnResetStorage.visibility = if (hasCustomNb || hasCustomPdf) View.VISIBLE else View.GONE
+            sheetBinding.sectionLibraryPrefs.visibility = View.VISIBLE
+            val scale = AppUiPrefs.getUiScale(this)
+            EditorialSheetHelper.styleSegment(sheetBinding.segUiStandard, scale == AppUiPrefs.UiScale.COMPACT)
+            EditorialSheetHelper.styleSegment(sheetBinding.segUiLarge, scale == AppUiPrefs.UiScale.LARGE)
+            EditorialSheetHelper.styleSegment(sheetBinding.segUiXlarge, scale == AppUiPrefs.UiScale.XLARGE)
             sheetBinding.sectionAppUpdates.visibility = View.VISIBLE
             sheetBinding.txtAppVersionLabel.text = "APP UPDATES  •  v${BuildConfig.VERSION_NAME}"
             sheetBinding.txtGithubRepoLabel.text = AppUpdateManager.getConfiguredRepo(this)
             EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
         }
+
+        EditorialSheetHelper.populateTemplatePicker(
+            inflater = layoutInflater,
+            container = sheetBinding.defaultTemplateCardsContainer,
+            initialSelection = AppUiPrefs.getDefaultTemplate(this),
+        ) { chosen ->
+            AppUiPrefs.setDefaultTemplate(this, chosen)
+            Toast.makeText(this, "Default notebook template: ${chosen.label}", Toast.LENGTH_SHORT).show()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        fun applyUiScale(next: AppUiPrefs.UiScale) {
+            if (AppUiPrefs.getUiScale(this) == next) return
+            AppUiPrefs.setUiScale(this, next)
+            dialog.dismiss()
+            recreate()
+        }
+
+        sheetBinding.segUiStandard.setOnClickListener { applyUiScale(AppUiPrefs.UiScale.COMPACT) }
+        sheetBinding.segUiLarge.setOnClickListener { applyUiScale(AppUiPrefs.UiScale.LARGE) }
+        sheetBinding.segUiXlarge.setOnClickListener { applyUiScale(AppUiPrefs.UiScale.XLARGE) }
 
         sheetBinding.btnStorageDone.setOnClickListener { dialog.dismiss() }
         sheetBinding.btnChangeNotebookFolder.setOnClickListener {

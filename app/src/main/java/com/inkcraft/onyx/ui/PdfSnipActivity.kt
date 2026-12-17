@@ -1,6 +1,7 @@
 package com.inkcraft.onyx.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -13,6 +14,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.inkcraft.onyx.R
+import com.inkcraft.onyx.data.AppUiPrefs
 import com.inkcraft.onyx.data.NoteRepository
 import com.inkcraft.onyx.data.PdfPageRenderer
 import com.inkcraft.onyx.data.SnipClipboard
@@ -49,6 +51,10 @@ class PdfSnipActivity : AppCompatActivity() {
 
     private val isImageCropMode: Boolean
         get() = !sourceImagePath.isNullOrBlank()
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppUiPrefs.wrapContextForUiScale(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

@@ -164,7 +164,7 @@ object NoteExporter {
         return pdf
     }
 
-    private fun renderPageBitmap(
+    internal fun renderPageBitmap(
         width: Int,
         height: Int,
         template: PageTemplate,

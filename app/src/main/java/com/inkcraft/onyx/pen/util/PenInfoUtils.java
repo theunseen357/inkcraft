@@ -26,27 +26,31 @@ public class PenInfoUtils {
         }
     }
 
+    public static final float FINE_STROKE_STEP_MM = 0.05f;
+
     public static List<Float> getPenWidthRange(int shapeType) {
         float minStrokeWidth = getMinStrokeWidth(shapeType);
         float maxStrokeWidth = getMaxStrokeWidth(shapeType);
         List<Float> strokeWidthValues = new ArrayList<>();
         if (shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE) {
-            for (float i = minStrokeWidth; i <= maxStrokeWidth; i = i + PenConstant.MARKER_STROKE_WIDTH_GAP) {
-                strokeWidthValues.add(i);
+            for (float i = minStrokeWidth; i <= maxStrokeWidth + 0.001f; i += 0.25f) {
+                strokeWidthValues.add(roundToStep(i));
             }
         } else {
-            for (float i = minStrokeWidth;
-                 i < PenConstant.NORMAL_STROKE_WIDTH_DIVIDER;
-                 i += PenConstant.NORMAL_STROKE_WIDTH_MIN_GAP) {
-                strokeWidthValues.add(i);
+            // Fine 0.05 mm steps up to 3.0 mm, then 0.25 mm steps up to max
+            float fineCap = Math.min(3.0f, maxStrokeWidth);
+            for (float i = minStrokeWidth; i <= fineCap + 0.001f; i += FINE_STROKE_STEP_MM) {
+                strokeWidthValues.add(roundToStep(i));
             }
-            for (float i = PenConstant.NORMAL_STROKE_WIDTH_DIVIDER;
-                 i <= maxStrokeWidth;
-                 i += PenConstant.NORMAL_STROKE_WIDTH_MAX_GAP) {
-                strokeWidthValues.add(i);
+            for (float i = fineCap + 0.25f; i <= maxStrokeWidth + 0.001f; i += 0.25f) {
+                strokeWidthValues.add(roundToStep(i));
             }
         }
         return strokeWidthValues;
+    }
+
+    public static float roundToStep(float value) {
+        return Math.round(value * 20f) / 20f;
     }
 
     public static float getMaxStrokeWidth(int shapeType) {
@@ -61,21 +65,12 @@ public class PenInfoUtils {
         if (isMarkerStrokeStyle(shapeType)) {
             return PenConstant.MIN_MARKER_STROKE_WIDTH;
         } else {
-            return PenConstant.MIN_NORMAL_STROKE_WIDTH;
+            return Math.min(0.10f, PenConstant.MIN_NORMAL_STROKE_WIDTH);
         }
     }
 
     public static float getStrokeWidthGap(int shapeType, boolean plusClick, float strokeWidth) {
-        if (isMarkerStrokeStyle(shapeType)) {
-            return PenConstant.MARKER_STROKE_WIDTH_GAP;
-        }
-        if (plusClick) {
-            return strokeWidth < PenConstant.NORMAL_STROKE_WIDTH_DIVIDER ?
-                    PenConstant.NORMAL_STROKE_WIDTH_MIN_GAP : PenConstant.NORMAL_STROKE_WIDTH_MAX_GAP;
-        } else {
-            return strokeWidth <= PenConstant.NORMAL_STROKE_WIDTH_DIVIDER ?
-                    PenConstant.NORMAL_STROKE_WIDTH_MIN_GAP : PenConstant.NORMAL_STROKE_WIDTH_MAX_GAP;
-        }
+        return FINE_STROKE_STEP_MM;
     }
 
     public static boolean isMarkerStrokeStyle(int shapeType) {

@@ -23,6 +23,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import com.inkcraft.onyx.R
+import com.inkcraft.onyx.data.AppUiPrefs
 import com.inkcraft.onyx.data.NoteRepository
 import com.inkcraft.onyx.data.NotebookThumbnailCache
 import com.inkcraft.onyx.databinding.ActivityPageOverviewBinding
@@ -63,6 +64,10 @@ class PageOverviewActivity : AppCompatActivity() {
 
     private val adapter = PageOverviewAdapter()
     private var dragDirty = false
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppUiPrefs.wrapContextForUiScale(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

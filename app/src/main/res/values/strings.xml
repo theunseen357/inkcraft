@@ -22,10 +22,17 @@
     <string name="pencil">Pencil</string>
 
     <string name="black">Black</string>
-    <string name="dark_gray_color">Gray</string>
+    <string name="charcoal">Charcoal</string>
+    <string name="dark_gray_color">Dark</string>
+    <string name="medium_gray">Gray</string>
+    <string name="silver_gray">Silver</string>
+    <string name="light_gray">Light</string>
+    <string name="white_ink">White</string>
     <string name="green">Green</string>
     <string name="red">Red</string>
-    <string name="blue">Blue</string>
+    <string name="blue">Navy</string>
+    <string name="orange">Orange</string>
+    <string name="purple">Purple</string>
 
     <string name="texture_1">Texture 1</string>
     <string name="texture_2">Texture 2</string>

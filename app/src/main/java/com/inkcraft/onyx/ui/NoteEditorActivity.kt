@@ -12,14 +12,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.NonNull
@@ -28,6 +31,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.inkcraft.onyx.R
+import com.inkcraft.onyx.data.AppUiPrefs
 import com.inkcraft.onyx.data.LassoClipboard
 import com.inkcraft.onyx.data.NoteExporter
 import com.inkcraft.onyx.data.NoteRepository
@@ -163,6 +167,12 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var notebookModifiedThisSession: Boolean = false
     private var initialPageLoaded: Boolean = false
     private var snipAskDestination: Boolean = false
+
+    // 50/50 Top-Bottom Split Screen (Top Reference Notebook / PDF Pane)
+    private var splitNotebook: NotebookRecord? = null
+    private var splitPages: List<PageRecord> = emptyList()
+    private var splitPageIdx: Int = 0
+    private var splitRenderGeneration: Int = 0
 
     private enum class PenProximityState { AWAY, NEAR, DOWN }
 
@@ -300,6 +310,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         if (pageChanged && pages.isNotEmpty()) {
             loadPageIntoCanvas(pages[currentPageIdx], null)
         }
+    }
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppUiPrefs.wrapContextForUiScale(newBase))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -461,6 +475,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         mainHandler.removeCallbacks(hideShapeBadgeRunnable)
         mainHandler.removeCallbacks(penAwayFallbackRunnable)
         flushSaveBlockingIfDirty()
+        binding.splitPageView.releaseBitmap()
         TouchUtils.enableFingerTouch(this)
         penManager.destroy()
         penBundle.resetToolToBrushOnSessionEnd()
@@ -753,6 +768,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             populateNotebooksSidebar()
         }
         binding.btnSidebarNewNote.setOnClickListener { showCreateNotebookFromSidebarDialog() }
+        binding.txtSplitTitle.setOnClickListener { openNotebooksSidebar() }
+        binding.btnSplitPrev.setOnClickListener { navigateSplitPage(-1) }
+        binding.btnSplitNext.setOnClickListener { navigateSplitPage(+1) }
+        binding.txtSplitPage.setOnClickListener { showSplitGoToPageDialog() }
+        binding.btnSplitSnip.setOnClickListener { snipFromSplitTopPane() }
+        binding.btnSplitSwap.setOnClickListener { swapSplitTopAndBottom() }
+        binding.btnSplitClose.setOnClickListener { closeSplitScreen() }
         binding.btnUndo.setOnClickListener {
             if (lassoMode) exitLassoMode()
             performUndo()
@@ -1208,18 +1230,37 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun showPenSettingPopup(anchor: View) {
-        val popup = PenSettingPopup(this).setOnChanged {
-            toolbarConfig = toolbarConfig.updatePenSlot(
-                slotId = activePenSlotId,
-                shapeType = penBundle.currentShapeType,
-                widthMm = penBundle.currentStrokeWidth,
-                color = penBundle.currentStrokeColor,
-                texture = penBundle.currentTexture,
-            )
-            saveUserPrefs()
-            rebuildPenSlotsUi()
-        }
+        val canDelete = toolbarConfig.penSlots.size > 1
+        val popup = PenSettingPopup(this)
+            .setOnChanged {
+                toolbarConfig = toolbarConfig.updatePenSlot(
+                    slotId = activePenSlotId,
+                    shapeType = penBundle.currentShapeType,
+                    widthMm = penBundle.currentStrokeWidth,
+                    color = penBundle.currentStrokeColor,
+                    texture = penBundle.currentTexture,
+                )
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+            }
+            .setOnDeletePen(canDelete) {
+                deleteActivePenSlot()
+            }
         popup.showAsDropDown(anchor, 0, 6, Gravity.NO_GRAVITY)
+    }
+
+    private fun deleteActivePenSlot() {
+        val updated = toolbarConfig.removePenSlot(activePenSlotId)
+        if (updated.penSlots.size == toolbarConfig.penSlots.size) return
+        toolbarConfig = updated
+        val nextActive = toolbarConfig.penSlots.first()
+        activePenSlotId = nextActive.id
+        penBundle.isErasing = false
+        applyPenSlotToBundle(nextActive)
+        saveUserPrefs()
+        rebuildPenSlotsUi()
+        applyToolSwitch()
+        Toast.makeText(this, "Pen removed from Top Bar", Toast.LENGTH_SHORT).show()
     }
 
     private fun showEraseSettingPopup(anchor: View) {
@@ -1891,11 +1932,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             .subscribe({ (shapes, w, h) ->
                 currentPageDirty = false
                 val now = System.currentTimeMillis()
+                val saveW = maxOf(page.widthPx, w)
+                val saveH = maxOf(page.heightPx, h)
                 if (pageIdx in pages.indices && pages[pageIdx].id == pageId) {
-                    pages[pageIdx] = pages[pageIdx].copy(updatedAt = now, widthPx = w, heightPx = h)
+                    pages[pageIdx] = pages[pageIdx].copy(updatedAt = now, widthPx = saveW, heightPx = saveH)
                 }
                 ioExecutor.execute {
-                    repository.savePageShapes(nbId, pageId, shapes, w, h)
+                    repository.savePageShapes(nbId, pageId, shapes, saveW, saveH)
                     NotebookThumbnailCache.invalidateNotebook(this, nbId)
                     if (onSavedMainThread != null) {
                         mainHandler.post(onSavedMainThread)
@@ -1915,10 +1958,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val page = pages.getOrNull(currentPageIdx) ?: return
         try {
             val shapes = penManager.snapshotShapesForSave()
-            val w = penManager.canvasWidth
-            val h = penManager.canvasHeight
+            val saveW = maxOf(page.widthPx, penManager.canvasWidth)
+            val saveH = maxOf(page.heightPx, penManager.canvasHeight)
             currentPageDirty = false
-            repository.savePageShapes(nb.id, page.id, shapes, w, h)
+            repository.savePageShapes(nb.id, page.id, shapes, saveW, saveH)
             NotebookThumbnailCache.invalidateNotebook(this, nb.id)
         } catch (t: Throwable) {
             t.printStackTrace()
@@ -2138,6 +2181,21 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
         }
 
+        // UI Scale Segmented Picker
+        val currentUiScale = AppUiPrefs.getUiScale(this)
+        EditorialSheetHelper.styleSegment(sheetBinding.segEditorUiStandard, currentUiScale == AppUiPrefs.UiScale.COMPACT)
+        EditorialSheetHelper.styleSegment(sheetBinding.segEditorUiLarge, currentUiScale == AppUiPrefs.UiScale.LARGE)
+        EditorialSheetHelper.styleSegment(sheetBinding.segEditorUiXlarge, currentUiScale == AppUiPrefs.UiScale.XLARGE)
+        fun applyEditorUiScale(next: AppUiPrefs.UiScale) {
+            if (AppUiPrefs.getUiScale(this) == next) return
+            AppUiPrefs.setUiScale(this, next)
+            dialog.dismiss()
+            saveCurrentPageAsync { recreate() }
+        }
+        sheetBinding.segEditorUiStandard.setOnClickListener { applyEditorUiScale(AppUiPrefs.UiScale.COMPACT) }
+        sheetBinding.segEditorUiLarge.setOnClickListener { applyEditorUiScale(AppUiPrefs.UiScale.LARGE) }
+        sheetBinding.segEditorUiXlarge.setOnClickListener { applyEditorUiScale(AppUiPrefs.UiScale.XLARGE) }
+
         // Action Tiles
         sheetBinding.btnSettingsDone.setOnClickListener { dialog.dismiss() }
         sheetBinding.tileCustomizeToolbar.setOnClickListener {
@@ -2176,6 +2234,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
         sheetBinding.btnSyncNow.text = "Sync Notebook"
         sheetBinding.btnRestoreNow.visibility = View.GONE
+        sheetBinding.sectionLibraryPrefs.visibility = View.GONE
         sheetBinding.sectionAppUpdates.visibility = View.GONE
 
         fun syncSheetState() {
@@ -2317,6 +2376,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         for (tab in openTabs) {
             val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarOpenTabsContainer, false)
             val isCurrent = tab.notebookId == currentNbId
+            val isTopSplit = tab.notebookId == splitNotebook?.id
             item.sidebarItemRoot.setBackgroundResource(
                 if (isCurrent) R.drawable.bg_island_active else R.drawable.bg_editorial_tile,
             )
@@ -2325,7 +2385,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             item.sidebarItemIcon.setColorFilter(if (isCurrent) white else black)
             item.sidebarItemTitle.text = tab.title
             item.sidebarItemTitle.setTextColor(if (isCurrent) white else black)
-            item.sidebarItemSubtitle.text = "Page ${tab.currentPageIndex + 1} / ${tab.pageCount}"
+            val splitTag = if (isTopSplit) "  •  Top Split" else ""
+            item.sidebarItemSubtitle.text = "Page ${tab.currentPageIndex + 1} / ${tab.pageCount}$splitTag"
             item.sidebarItemSubtitle.setTextColor(if (isCurrent) 0xFFDDDDDD.toInt() else muted)
 
             item.sidebarItemRoot.setOnClickListener {
@@ -2336,11 +2397,22 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 }
             }
 
+            if (!isCurrent) {
+                item.sidebarItemSplit.visibility = View.VISIBLE
+                item.sidebarItemSplit.setColorFilter(black)
+                item.sidebarItemSplit.setOnClickListener {
+                    openNotebookInSplitTop(tab.notebookId)
+                }
+            } else {
+                item.sidebarItemSplit.visibility = View.GONE
+            }
+
             if (openTabs.size > 1) {
                 item.sidebarItemAction.visibility = View.VISIBLE
                 item.sidebarItemAction.setImageResource(R.drawable.ic_close)
                 item.sidebarItemAction.setColorFilter(if (isCurrent) white else black)
                 item.sidebarItemAction.setOnClickListener {
+                    if (isTopSplit) closeSplitScreen()
                     val nextId = OpenNotebooksManager.closeTab(tab.notebookId)
                     syncOpenTabsBadge()
                     if (isCurrent && nextId != null) {
@@ -2398,15 +2470,30 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         for (nb in visibleNotebooks) {
             val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarLibraryContainer, false)
             val alreadyOpen = nb.id in openIds
+            val isBottomActive = nb.id == currentNbId
+            val isTopSplit = nb.id == splitNotebook?.id
             item.sidebarItemIcon.setImageResource(if (nb.isPdfNotebook) R.drawable.ic_pdf else R.drawable.ic_note)
             item.sidebarItemIcon.setColorFilter(black)
             item.sidebarItemTitle.text = nb.title
             val kind = if (nb.isPdfNotebook) "PDF" else nb.defaultTemplate.label
-            val openTag = if (alreadyOpen) "  •  Open" else ""
-            item.sidebarItemSubtitle.text = "$kind  •  ${nb.pageCount}p$openTag"
+            val statusTag = when {
+                isTopSplit -> "  •  Top Split"
+                alreadyOpen -> "  •  Open"
+                else -> ""
+            }
+            item.sidebarItemSubtitle.text = "$kind  •  ${nb.pageCount}p$statusTag"
             item.sidebarItemAction.visibility = View.GONE
+            if (!isBottomActive) {
+                item.sidebarItemSplit.visibility = View.VISIBLE
+                item.sidebarItemSplit.setColorFilter(black)
+                item.sidebarItemSplit.setOnClickListener {
+                    openNotebookInSplitTop(nb.id)
+                }
+            } else {
+                item.sidebarItemSplit.visibility = View.GONE
+            }
             item.sidebarItemRoot.setOnClickListener {
-                if (nb.id == currentNbId) {
+                if (isBottomActive) {
                     closeNotebooksSidebar(resumeDrawing = true)
                 } else {
                     switchOpenNotebookInPlace(nb.id)
@@ -2422,6 +2509,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun switchOpenNotebookInPlace(targetNotebookId: String) {
         if (targetNotebookId == notebook?.id) {
             closeNotebooksSidebar(resumeDrawing = true)
+            return
+        }
+        if (targetNotebookId == splitNotebook?.id) {
+            closeNotebooksSidebar(resumeDrawing = false)
+            swapSplitTopAndBottom()
             return
         }
         val prevNb = notebook
@@ -2453,7 +2545,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun showCreateNotebookFromSidebarDialog() {
-        var chosenTemplate = PageTemplate.LINED
+        var chosenTemplate = AppUiPrefs.getDefaultTemplate(this)
         val sheetBinding = DialogNewNotebookBinding.inflate(layoutInflater)
         val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 520)
 
@@ -2483,6 +2575,229 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             binding.txtOpenTabsBadge.visibility = View.VISIBLE
         } else {
             binding.txtOpenTabsBadge.visibility = View.GONE
+        }
+    }
+
+    // ---- 50/50 Top-Bottom Split Screen Two Notebooks Engine ----
+
+    private fun openNotebookInSplitTop(targetNotebookId: String) {
+        if (targetNotebookId == notebook?.id) {
+            Toast.makeText(this, "That notebook is already open in the bottom half", Toast.LENGTH_SHORT).show()
+            closeNotebooksSidebar(resumeDrawing = true)
+            return
+        }
+        val topNb = repository.getNotebook(targetNotebookId) ?: return
+        val topPages = repository.listPages(topNb.id)
+        if (topPages.isEmpty()) return
+
+        splitNotebook = topNb
+        splitPages = topPages
+        splitPageIdx = OpenNotebooksManager.getSavedPageIndex(topNb.id).coerceIn(0, topPages.lastIndex)
+        OpenNotebooksManager.openOrUpdate(topNb, splitPageIdx, topPages.size)
+        syncOpenTabsBadge()
+
+        closeNotebooksSidebar(resumeDrawing = false)
+        val wasVisible = binding.splitTopPane.visibility == View.VISIBLE
+        binding.splitTopPane.visibility = View.VISIBLE
+        renderSplitTopPage()
+
+        if (!wasVisible) {
+            // SurfaceView resizes to bottom 50%; re-attach Onyx TouchHelper cleanly to the bottom half!
+            binding.surfaceView.post {
+                surfaceChangedFilter.onNext(true)
+            }
+        } else if (!lassoMode && activeDialogCount == 0) {
+            resumeRawDrawing(true, true, PenEvent.POPUP_RESUME_PEN_TIME_MS)
+        }
+    }
+
+    private fun renderSplitTopPage() {
+        val topNb = splitNotebook ?: return
+        val page = splitPages.getOrNull(splitPageIdx) ?: return
+        val total = splitPages.size.coerceAtLeast(1)
+        val cur = (splitPageIdx + 1).coerceIn(1, total)
+
+        binding.txtSplitTitle.text = topNb.title
+        binding.txtSplitPage.text = "$cur / $total"
+        binding.btnSplitPrev.alpha = if (splitPageIdx > 0) 1f else 0.35f
+        binding.btnSplitNext.alpha = if (splitPageIdx < total - 1) 1f else 0.35f
+        OpenNotebooksManager.openOrUpdate(topNb, splitPageIdx, total)
+
+        val gen = ++splitRenderGeneration
+        val renderW = (resources.displayMetrics.widthPixels).coerceIn(900, 1860)
+        val ratio = if (page.widthPx > 0 && page.heightPx > 0) {
+            page.heightPx.toFloat() / page.widthPx.toFloat()
+        } else {
+            4f / 3f
+        }
+        val renderH = (renderW * ratio).toInt().coerceIn(900, 2480)
+        val pdfPath = topNb.pdfPath
+
+        ioExecutor.execute {
+            try {
+                val shapes = repository.loadPageShapes(page.id)
+                val images = repository.listPageImages(page.id)
+                val bmp = NoteExporter.renderPageBitmap(
+                    width = renderW,
+                    height = renderH,
+                    template = page.template,
+                    pdfPath = pdfPath,
+                    pdfPageIndex = page.pdfPageIndex,
+                    images = images,
+                    shapes = shapes,
+                )
+                mainHandler.post {
+                    if (gen != splitRenderGeneration || splitNotebook == null || isFinishing || isDestroyed) {
+                        bmp.recycle()
+                        return@post
+                    }
+                    binding.splitPageView.setPageBitmap(bmp)
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            }
+        }
+    }
+
+    private fun navigateSplitPage(delta: Int) {
+        if (splitPages.isEmpty()) return
+        val next = (splitPageIdx + delta).coerceIn(0, splitPages.lastIndex)
+        if (next == splitPageIdx) return
+        splitPageIdx = next
+        renderSplitTopPage()
+    }
+
+    private fun showSplitGoToPageDialog() {
+        val total = splitPages.size
+        if (total <= 1) return
+        val input = EditText(this).apply {
+            hint = "Page number (1 - $total)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("${splitPageIdx + 1}")
+            setSelection(text.length)
+        }
+        val container = LinearLayout(this).apply {
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+            addView(
+                input,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Top Pane — Go to Page (1 – $total)")
+                .setView(container)
+                .setPositiveButton("Go") { _, _ ->
+                    val target = input.text.toString().trim().toIntOrNull()
+                    if (target != null && target in 1..total) {
+                        splitPageIdx = target - 1
+                        renderSplitTopPage()
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun snipFromSplitTopPane() {
+        val topNb = splitNotebook ?: return
+        val topPage = splitPages.getOrNull(splitPageIdx) ?: return
+        if (lassoMode) exitLassoMode()
+        snipAskDestination = false // Always drop snipped diagram straight into bottom active notebook!
+        if (!topNb.pdfPath.isNullOrBlank() && topPage.pdfPageIndex >= 0) {
+            launchingExternalActivity = true
+            pauseRawDrawing()
+            val intent = Intent(this, PdfSnipActivity::class.java)
+                .putExtra(PdfSnipActivity.EXTRA_PDF_PATH, topNb.pdfPath)
+                .putExtra(PdfSnipActivity.EXTRA_PDF_PAGE_INDEX, topPage.pdfPageIndex)
+                .putExtra(PdfSnipActivity.EXTRA_HINT_TEXT, "Snip from ${topNb.title} → bottom note")
+            pdfSnipLauncher.launch(intent)
+        } else {
+            launchingExternalActivity = true
+            pauseRawDrawing()
+            ioExecutor.execute {
+                try {
+                    val shapes = repository.loadPageShapes(topPage.id)
+                    val images = repository.listPageImages(topPage.id)
+                    val file = NoteExporter.exportPagePng(
+                        context = this,
+                        notebookTitle = "${topNb.title}_split_snip",
+                        pageIndex = splitPageIdx,
+                        template = topPage.template,
+                        pdfPath = topNb.pdfPath,
+                        pdfPageIndex = topPage.pdfPageIndex,
+                        images = images,
+                        shapes = shapes,
+                        widthPx = if (topPage.widthPx > 0) topPage.widthPx else 1860,
+                        heightPx = if (topPage.heightPx > 0) topPage.heightPx else 2480,
+                    )
+                    mainHandler.post {
+                        val intent = Intent(this, PdfSnipActivity::class.java)
+                            .putExtra(PdfSnipActivity.EXTRA_IMAGE_PATH, file.absolutePath)
+                            .putExtra(PdfSnipActivity.EXTRA_HINT_TEXT, "Snip ${topNb.title} p.${splitPageIdx + 1} → bottom note")
+                        pdfSnipLauncher.launch(intent)
+                    }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        launchingExternalActivity = false
+                        resumeRawDrawing(true, true, PenEvent.POPUP_RESUME_PEN_TIME_MS)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun swapSplitTopAndBottom() {
+        val bottomNb = notebook ?: return
+        val topNb = splitNotebook ?: return
+        if (lassoMode) exitLassoMode()
+
+        val prevBottomIdx = currentPageIdx
+        val prevTopIdx = splitPageIdx
+        OpenNotebooksManager.openOrUpdate(bottomNb, prevBottomIdx, pages.size)
+        OpenNotebooksManager.openOrUpdate(topNb, prevTopIdx, splitPages.size)
+
+        saveCurrentPageAsync {
+            triggerAutoExportPdfIfNeeded()
+            val refreshedTop = repository.getNotebook(topNb.id) ?: topNb
+            val refreshedTopPages = repository.listPages(refreshedTop.id).ifEmpty { splitPages }
+            val refreshedBottom = repository.getNotebook(bottomNb.id) ?: bottomNb
+            val refreshedBottomPages = repository.listPages(refreshedBottom.id).ifEmpty { pages }
+
+            // Move previous bottom notebook into Top Split Pane
+            splitNotebook = refreshedBottom
+            splitPages = refreshedBottomPages
+            splitPageIdx = prevBottomIdx.coerceIn(0, refreshedBottomPages.lastIndex)
+
+            // Move previous top notebook into Bottom Zero-Latency Writing Canvas
+            notebook = refreshedTop
+            pages = refreshedTopPages.toMutableList()
+            currentPageIdx = prevTopIdx.coerceIn(0, pages.lastIndex)
+            currentPageDirty = false
+            notebookModifiedThisSession = false
+
+            syncPageHeaderUi()
+            syncOpenTabsBadge()
+            renderSplitTopPage()
+            loadPageIntoCanvas(pages[currentPageIdx], null)
+            Toast.makeText(this, "Writing on \"${refreshedTop.title}\"", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun closeSplitScreen() {
+        if (splitNotebook == null && binding.splitTopPane.visibility != View.VISIBLE) return
+        splitRenderGeneration++
+        splitNotebook = null
+        splitPages = emptyList()
+        splitPageIdx = 0
+        binding.splitPageView.releaseBitmap()
+        binding.splitTopPane.visibility = View.GONE
+        binding.surfaceView.post {
+            surfaceChangedFilter.onNext(true)
         }
     }
 
@@ -2695,10 +3010,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             viewBinding.slotRoot.setPadding(padH, 0, padH, 0)
             viewBinding.slotIcon.setColorFilter(if (selected) white else black)
             viewBinding.slotWidth.setTextColor(if (selected) white else black)
-            val barColor = if (slot.color == ToolbarConfig.COLOR_BLACK) {
-                if (selected) white else black
-            } else {
-                slot.color
+            val barColor = when (slot.color) {
+                ToolbarConfig.COLOR_BLACK -> if (selected) white else black
+                android.graphics.Color.WHITE -> if (selected) 0xFFCCCCCC.toInt() else 0xFF999999.toInt()
+                else -> slot.color
             }
             viewBinding.slotColorBar.setBackgroundColor(barColor)
         }

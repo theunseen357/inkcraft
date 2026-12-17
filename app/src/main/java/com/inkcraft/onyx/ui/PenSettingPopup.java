@@ -2,6 +2,8 @@ package com.inkcraft.onyx.ui;
 
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -11,10 +13,12 @@ import android.widget.SeekBar;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.inkcraft.onyx.R;
+import com.inkcraft.onyx.databinding.ItemColorSwatchBinding;
 import com.inkcraft.onyx.databinding.LayoutBrushItemBinding;
 import com.inkcraft.onyx.databinding.LayoutPenSettingPopBinding;
 import com.inkcraft.onyx.pen.PenBundle;
@@ -26,7 +30,6 @@ import com.inkcraft.onyx.pen.data.ShapeType;
 import com.inkcraft.onyx.pen.data.StrokeColor;
 import com.inkcraft.onyx.pen.util.PenInfoUtils;
 import com.onyx.android.sdk.utils.CollectionUtils;
-import com.onyx.android.sdk.utils.ResManager;
 import com.onyx.android.sdk.utils.ViewUtils;
 
 import java.util.Arrays;
@@ -34,13 +37,16 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ViewBinding port of OnyxPenDemo's PenSettingPop.
+ * Paper Editorial Pen Settings Popup with 12 visual color/grayscale swatches,
+ * fine 0.05 mm stroke width stepping, texture selection, and direct Delete Pen button.
  */
 public class PenSettingPopup extends BasePopup {
     private LayoutPenSettingPopBinding binding;
     private List<Float> strokeWidthValues;
     @Nullable
     private Runnable onChanged;
+    @Nullable
+    private Runnable onDeletePen;
 
     public PenSettingPopup(Context context) {
         super(context);
@@ -49,6 +55,14 @@ public class PenSettingPopup extends BasePopup {
 
     public PenSettingPopup setOnChanged(@Nullable Runnable onChanged) {
         this.onChanged = onChanged;
+        return this;
+    }
+
+    public PenSettingPopup setOnDeletePen(boolean canDelete, @Nullable Runnable onDeletePen) {
+        this.onDeletePen = onDeletePen;
+        if (binding != null) {
+            binding.btnDeletePen.setVisibility(canDelete && onDeletePen != null ? View.VISIBLE : View.GONE);
+        }
         return this;
     }
 
@@ -66,15 +80,13 @@ public class PenSettingPopup extends BasePopup {
         binding = LayoutPenSettingPopBinding.inflate(LayoutInflater.from(context));
         setContentView(binding.getRoot());
 
-        setWidth(ResManager.getDimens(R.dimen.pen_popup_size));
+        int maxW = (int) (context.getResources().getDisplayMetrics().widthPixels * 0.92f);
+        int desiredW = context.getResources().getDimensionPixelSize(R.dimen.pen_popup_size);
+        setWidth(Math.min(desiredW, maxW));
         setHeight(WindowManager.LayoutParams.WRAP_CONTENT);
         setFocusable(true);
         setOutsideTouchable(true);
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(Color.WHITE);
-        drawable.setStroke(2, Color.BLACK);
-        drawable.setCornerRadius(8f);
-        setBackgroundDrawable(drawable);
+        setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
 
         initBrushList();
         initColorList();
@@ -91,6 +103,12 @@ public class PenSettingPopup extends BasePopup {
         binding.plus.setOnClickListener(v -> {
             float width = getClickStrokeWidth(true, getCurrentStrokeWidth());
             updateStrokeWidth(width);
+        });
+        binding.btnDeletePen.setOnClickListener(v -> {
+            dismiss();
+            if (onDeletePen != null) {
+                onDeletePen.run();
+            }
         });
     }
 
@@ -125,7 +143,7 @@ public class PenSettingPopup extends BasePopup {
         ColorSettingAdapter adapter = new ColorSettingAdapter(
                 Arrays.asList(StrokeColor.values()),
                 StrokeColor.find(getCurrentStrokeColor()));
-        binding.colorList.setLayoutManager(new GridLayoutManager(context, adapter.options.size()));
+        binding.colorList.setLayoutManager(new GridLayoutManager(context, 6));
         binding.colorList.setAdapter(adapter);
     }
 
@@ -146,11 +164,9 @@ public class PenSettingPopup extends BasePopup {
         updateStrokeWidth(width, false);
     }
 
-    private void updateStrokeWidth(final float lineWidth, boolean justInitView) {
-        String label = Math.floor(lineWidth) == lineWidth
-                ? String.format(Locale.US, "%.0f mm", lineWidth)
-                : String.format(Locale.US, "%.1f mm", lineWidth);
-        binding.width.setText(label);
+    private void updateStrokeWidth(final float rawWidth, boolean justInitView) {
+        float lineWidth = PenInfoUtils.roundToStep(rawWidth);
+        binding.width.setText(formatWidthLabel(lineWidth));
         int idx = findNearestWidthIndex(lineWidth);
         binding.widthSeekBar.setProgress(idx);
         if (!justInitView) {
@@ -158,6 +174,30 @@ public class PenSettingPopup extends BasePopup {
             PenBundle.getInstance().savePenLineWidth(getCurrentShapeType(), lineWidth);
             new StrokeWidthChangeAction(getCurrentShapeType(), lineWidth).execute();
             notifyChanged();
+        }
+    }
+
+    public static String formatWidthLabel(float lineWidth) {
+        float rounded = PenInfoUtils.roundToStep(lineWidth);
+        int hundredths = Math.round(rounded * 100f);
+        if (hundredths % 100 == 0) {
+            return String.format(Locale.US, "%.0f mm", rounded);
+        } else if (hundredths % 10 == 0) {
+            return String.format(Locale.US, "%.1f mm", rounded);
+        } else {
+            return String.format(Locale.US, "%.2f mm", rounded);
+        }
+    }
+
+    public static String formatCompactWidth(float lineWidth) {
+        float rounded = PenInfoUtils.roundToStep(lineWidth);
+        int hundredths = Math.round(rounded * 100f);
+        if (hundredths % 100 == 0) {
+            return String.format(Locale.US, "%.0f", rounded);
+        } else if (hundredths % 10 == 0) {
+            return String.format(Locale.US, "%.1f", rounded);
+        } else {
+            return String.format(Locale.US, "%.2f", rounded);
         }
     }
 
@@ -180,10 +220,12 @@ public class PenSettingPopup extends BasePopup {
     private float getClickStrokeWidth(boolean plusClick, float currentStrokeWidth) {
         int style = getCurrentShapeType();
         float gap = PenInfoUtils.getStrokeWidthGap(style, plusClick, currentStrokeWidth);
+        float next = plusClick ? (currentStrokeWidth + gap) : (currentStrokeWidth - gap);
+        next = PenInfoUtils.roundToStep(next);
         if (plusClick) {
-            return Math.min(currentStrokeWidth + gap, PenInfoUtils.getMaxStrokeWidth(style));
+            return Math.min(next, PenInfoUtils.getMaxStrokeWidth(style));
         } else {
-            return Math.max(currentStrokeWidth - gap, PenInfoUtils.getMinStrokeWidth(style));
+            return Math.max(next, PenInfoUtils.getMinStrokeWidth(style));
         }
     }
 
@@ -274,7 +316,7 @@ public class PenSettingPopup extends BasePopup {
         @NonNull
         @Override
         public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            LayoutBrushItemBinding item = LayoutBrushItemBinding.inflate(
+            ItemColorSwatchBinding item = ItemColorSwatchBinding.inflate(
                     LayoutInflater.from(parent.getContext()), parent, false);
             return new VH(item);
         }
@@ -282,9 +324,30 @@ public class PenSettingPopup extends BasePopup {
         @Override
         public void onBindViewHolder(@NonNull VH holder, int position) {
             StrokeColor item = options.get(position);
-            holder.binding.icon.setVisibility(View.GONE);
-            holder.binding.title.setText(item.getTextResId());
-            holder.binding.radio.setChecked(item == selected);
+            boolean isSelected = (item == selected);
+            float density = context.getResources().getDisplayMetrics().density;
+
+            GradientDrawable ring = new GradientDrawable();
+            ring.setShape(GradientDrawable.OVAL);
+            ring.setColor(Color.WHITE);
+            if (isSelected) {
+                ring.setStroke(Math.max(2, Math.round(2.4f * density)), Color.BLACK);
+            } else {
+                ring.setStroke(0, Color.TRANSPARENT);
+            }
+            holder.binding.swatchRing.setBackground(ring);
+
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(item.getValue());
+            circle.setStroke(Math.max(1, Math.round(1.2f * density)), 0xFF333333);
+            holder.binding.swatchCircle.setBackground(circle);
+
+            holder.binding.swatchLabel.setText(item.getTextResId());
+            holder.binding.swatchLabel.setTextColor(
+                    ContextCompat.getColor(context, isSelected ? R.color.black : R.color.eink_muted));
+            holder.binding.swatchLabel.setTypeface(null, isSelected ? Typeface.BOLD : Typeface.NORMAL);
+
             holder.itemView.setOnClickListener(v -> {
                 selected = item;
                 PenBundle.getInstance().setCurrentStrokeColor(selected.getValue());
@@ -300,9 +363,9 @@ public class PenSettingPopup extends BasePopup {
         }
 
         class VH extends RecyclerView.ViewHolder {
-            final LayoutBrushItemBinding binding;
+            final ItemColorSwatchBinding binding;
 
-            VH(LayoutBrushItemBinding binding) {
+            VH(ItemColorSwatchBinding binding) {
                 super(binding.getRoot());
                 this.binding = binding;
             }
