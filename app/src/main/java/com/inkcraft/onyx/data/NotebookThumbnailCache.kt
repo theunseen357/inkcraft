@@ -253,7 +253,7 @@ object NotebookThumbnailCache {
                 style = Paint.Style.FILL
             }
             val path = Path()
-            for (shape in shapes) {
+            for (shape in com.inkcraft.onyx.model.ShapeLayerOrder.orderedForRender(shapes)) {
                 val pts = shape.touchPointList?.points ?: continue
                 if (pts.isEmpty()) continue
 

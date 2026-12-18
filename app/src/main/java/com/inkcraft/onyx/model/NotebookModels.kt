@@ -17,6 +17,7 @@ data class FolderRecord(
     val name: String,
     val createdAt: Long,
     val notebookCount: Int = 0,
+    val deletedAt: Long = 0L,
 )
 
 data class NotebookRecord(
@@ -29,6 +30,7 @@ data class NotebookRecord(
     val pageCount: Int = 1,
     val pdfPath: String? = null,
     val scrollMode: NotebookScrollMode = NotebookScrollMode.PAGED,
+    val deletedAt: Long = 0L,
 ) {
     val isPdfNotebook: Boolean
         get() = !pdfPath.isNullOrBlank()

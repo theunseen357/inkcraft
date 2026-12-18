@@ -209,6 +209,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var showPenProximityIndicator = true
     private var fullRefreshAfterMotion = false
     private var sideRailOnRight = false
+    private var activeQrSession: QrShareSheetHelper.ActiveQrSession? = null
     private var sideButtonDoubleClickAction: SideButtonAction = SideButtonAction.NONE
     private val sideButtonDetector = SideButtonDoubleClickDetector()
 
@@ -496,6 +497,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         panPreviewGeneration++
         hideAndRecyclePanPreview()
         binding.interactiveShapeOverlay.cancelAndHide()
+        activeQrSession?.close()
+        activeQrSession = null
         runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         flushSplitSaveBlockingIfDirty()
@@ -543,6 +546,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         panPreviewGeneration++
         hideAndRecyclePanPreview()
         binding.interactiveShapeOverlay.cancelAndHide()
+        activeQrSession?.close()
+        activeQrSession = null
         runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         flushSplitSaveBlockingIfDirty()
@@ -1341,99 +1346,121 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun showPenSlotContextMenu(slot: PenSlot, anchor: View) {
         val idx = toolbarConfig.penSlots.indexOfFirst { it.id == slot.id }
-        val options = mutableListOf(
-            "Edit Pen Style & Width...",
-            "Duplicate This Pen Slot",
-        )
-        if (idx > 0) options += "Move Up"
-        if (idx >= 0 && idx < toolbarConfig.penSlots.lastIndex) options += "Move Down"
-        if (toolbarConfig.penSlots.size > 1) options += "Remove from Side Rail"
-        options += "Customize Side Rail..."
-
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle(ToolbarConfig.slotSummary(slot))
-                .setItems(options.toTypedArray()) { _, which ->
-                    when (options[which]) {
-                        "Edit Pen Style & Width..." -> {
-                            activePenSlotId = slot.id
-                            penBundle.isErasing = false
-                            applyPenSlotToBundle(slot)
-                            saveUserPrefs()
-                            syncToolButtons()
-                            runOnPenThread { it.applyErasePenParams() }
-                            mainHandler.postDelayed({ showPenSettingPopup(anchor) }, 120L)
-                        }
-                        "Duplicate This Pen Slot" -> {
-                            val res = toolbarConfig.duplicatePenSlot(slot.id)
-                            if (res != null) {
-                                toolbarConfig = res.first
-                                activePenSlotId = res.second.id
-                                penBundle.isErasing = false
-                                applyPenSlotToBundle(res.second)
-                                saveUserPrefs()
-                                rebuildPenSlotsUi()
-                                runOnPenThread { it.applyErasePenParams() }
-                                Toast.makeText(this, "Added duplicate pen slot", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(this, "Maximum ${ToolbarConfig.MAX_PEN_SLOTS} pen slots reached", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        "Move Up" -> {
-                            toolbarConfig = toolbarConfig.movePenSlot(slot.id, -1)
-                            saveUserPrefs()
-                            rebuildPenSlotsUi()
-                        }
-                        "Move Down" -> {
-                            toolbarConfig = toolbarConfig.movePenSlot(slot.id, 1)
-                            saveUserPrefs()
-                            rebuildPenSlotsUi()
-                        }
-                        "Remove from Side Rail" -> {
-                            toolbarConfig = toolbarConfig.removePenSlot(slot.id)
-                            val active = toolbarConfig.findSlot(activePenSlotId)
-                            activePenSlotId = active.id
-                            applyPenSlotToBundle(active)
-                            saveUserPrefs()
-                            rebuildPenSlotsUi()
-                            runOnPenThread { it.applyErasePenParams() }
-                        }
-                        "Customize Side Rail..." -> showCustomizeTopBarDialog()
-                    }
+        val actions = mutableListOf(
+            EditorialSheetHelper.SheetAction(
+                title = "Edit Pen Style & Width",
+                subtitle = "Change brush type, tip width, and color",
+            ) {
+                activePenSlotId = slot.id
+                penBundle.isErasing = false
+                applyPenSlotToBundle(slot)
+                saveUserPrefs()
+                syncToolButtons()
+                runOnPenThread { it.applyErasePenParams() }
+                mainHandler.postDelayed({ showPenSettingPopup(anchor) }, 120L)
+            },
+            EditorialSheetHelper.SheetAction(
+                title = "Duplicate This Pen Slot",
+                subtitle = "Create a second independent preset of this pen",
+            ) {
+                val res = toolbarConfig.duplicatePenSlot(slot.id)
+                if (res != null) {
+                    toolbarConfig = res.first
+                    activePenSlotId = res.second.id
+                    penBundle.isErasing = false
+                    applyPenSlotToBundle(res.second)
+                    saveUserPrefs()
+                    rebuildPenSlotsUi()
+                    runOnPenThread { it.applyErasePenParams() }
+                    Toast.makeText(this, "Added duplicate pen slot", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Maximum ${ToolbarConfig.MAX_PEN_SLOTS} pen slots reached", Toast.LENGTH_SHORT).show()
                 }
-                .setNegativeButton("Cancel", null),
+            },
+        )
+        if (idx > 0) {
+            actions += EditorialSheetHelper.SheetAction(title = "Move Up") {
+                toolbarConfig = toolbarConfig.movePenSlot(slot.id, -1)
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+            }
+        }
+        if (idx >= 0 && idx < toolbarConfig.penSlots.lastIndex) {
+            actions += EditorialSheetHelper.SheetAction(title = "Move Down") {
+                toolbarConfig = toolbarConfig.movePenSlot(slot.id, 1)
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+            }
+        }
+        if (toolbarConfig.penSlots.size > 1) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Remove from Side Rail",
+                destructive = true,
+            ) {
+                toolbarConfig = toolbarConfig.removePenSlot(slot.id)
+                val active = toolbarConfig.findSlot(activePenSlotId)
+                activePenSlotId = active.id
+                applyPenSlotToBundle(active)
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+                runOnPenThread { it.applyErasePenParams() }
+            }
+        }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Customize Side Rail...",
+            subtitle = "Add pens, reorder, or toggle utility buttons",
+        ) { showCustomizeTopBarDialog() }
+
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = ToolbarConfig.slotSummary(slot),
+                subtitle = "Pen Slot Options",
+                actions = actions,
+                closeText = "Close",
+            ),
         )
     }
 
     private fun showCustomizeTopBarDialog() {
-        val options = arrayOf(
-            "+ Add Pen Slot (Allows Multiple of Same Type)...",
-            "Manage / Reorder / Remove Pens (${toolbarConfig.penSlots.size})...",
-            "Show / Hide Side Rail Buttons...",
-            "Reset Side Rail to Default",
+        val actions = listOf(
+            EditorialSheetHelper.SheetAction(
+                title = "+ Add Pen Slot",
+                subtitle = "Add another pen (supports multiple presets of the same type)",
+                badge = "${toolbarConfig.penSlots.size}/${ToolbarConfig.MAX_PEN_SLOTS}",
+            ) { showAddPenSlotDialog() },
+            EditorialSheetHelper.SheetAction(
+                title = "Manage & Reorder Pens",
+                subtitle = "Edit, duplicate, move up/down, or remove existing pen slots",
+            ) { showManagePenSlotsDialog() },
+            EditorialSheetHelper.SheetAction(
+                title = "Show / Hide Utility Buttons",
+                subtitle = "Toggle Undo/Redo, Lasso, Image, Snip, Palm Lock, Refresh",
+            ) { showToggleToolbarButtonsDialog() },
+            EditorialSheetHelper.SheetAction(
+                title = "Reset Side Rail to Default",
+                subtitle = "Restore default pen set and utility buttons",
+                destructive = true,
+            ) {
+                toolbarConfig = ToolbarConfig.defaultConfig()
+                val first = toolbarConfig.penSlots.first()
+                activePenSlotId = first.id
+                penBundle.isErasing = false
+                applyPenSlotToBundle(first)
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+                runOnPenThread { it.applyErasePenParams() }
+                Toast.makeText(this, "Side Rail reset to default", Toast.LENGTH_SHORT).show()
+            },
         )
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Customize Side Rail")
-                .setItems(options) { _, which ->
-                    when (which) {
-                        0 -> showAddPenSlotDialog()
-                        1 -> showManagePenSlotsDialog()
-                        2 -> showToggleToolbarButtonsDialog()
-                        3 -> {
-                            toolbarConfig = ToolbarConfig.defaultConfig()
-                            val first = toolbarConfig.penSlots.first()
-                            activePenSlotId = first.id
-                            penBundle.isErasing = false
-                            applyPenSlotToBundle(first)
-                            saveUserPrefs()
-                            rebuildPenSlotsUi()
-                            runOnPenThread { it.applyErasePenParams() }
-                            Toast.makeText(this, "Side Rail reset to default", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-                .setNegativeButton("Close", null),
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Customize Side Rail",
+                subtitle = "Tailor your pens and tools on the vertical rail",
+                actions = actions,
+                closeText = "Done",
+            ),
         )
     }
 
@@ -1442,83 +1469,89 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             Toast.makeText(this, "Maximum ${ToolbarConfig.MAX_PEN_SLOTS} pen slots reached", Toast.LENGTH_SHORT).show()
             return
         }
-        val types = ShapeType.values()
-        val labels = types.map { getString(it.textResId) }.toTypedArray()
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Add Pen to Side Rail")
-                .setItems(labels) { _, which ->
-                    val chosen = types[which]
-                    val (updated, created) = toolbarConfig.addPenSlot(chosen.value)
-                    toolbarConfig = updated
-                    lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
-                    activePenSlotId = created.id
-                    penBundle.isErasing = false
-                    applyPenSlotToBundle(created)
-                    saveUserPrefs()
-                    rebuildPenSlotsUi()
-                    runOnPenThread { it.applyErasePenParams() }
-                    Toast.makeText(this, "Added ${ToolbarConfig.shapeTypeName(created.shapeType)} — tap again to edit settings", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("Cancel", null),
+        val actions = ShapeType.values().map { chosen ->
+            EditorialSheetHelper.SheetAction(
+                title = getString(chosen.textResId),
+                subtitle = "Tap added slot again to tune line width & color",
+            ) {
+                val (updated, created) = toolbarConfig.addPenSlot(chosen.value)
+                toolbarConfig = updated
+                lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
+                activePenSlotId = created.id
+                penBundle.isErasing = false
+                applyPenSlotToBundle(created)
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+                runOnPenThread { it.applyErasePenParams() }
+                Toast.makeText(this, "Added ${ToolbarConfig.shapeTypeName(created.shapeType)} — tap again to edit settings", Toast.LENGTH_SHORT).show()
+            }
+        }
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Add Pen to Side Rail",
+                subtitle = "Choose brush type to add (${toolbarConfig.penSlots.size}/${ToolbarConfig.MAX_PEN_SLOTS})",
+                actions = actions,
+                closeText = "Cancel",
+            ),
         )
     }
 
     private fun showManagePenSlotsDialog() {
         val slots = toolbarConfig.penSlots
-        val labels = slots.mapIndexed { idx, s ->
-            val mark = if (s.id == activePenSlotId) "  ★" else ""
-            "${idx + 1}. ${ToolbarConfig.slotSummary(s)}$mark"
-        }.toTypedArray()
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Side Rail Pen Slots (Tap to Edit or Remove)")
-                .setItems(labels) { _, which ->
-                    val slot = slots[which]
-                    val anchor = penSlotViews[slot.id]?.root ?: binding.btnCustomizeToolbar
-                    showPenSlotContextMenu(slot, anchor)
-                }
-                .setPositiveButton("+ Add Pen") { _, _ -> showAddPenSlotDialog() }
-                .setNegativeButton("Done", null),
+        val actions = slots.mapIndexed { idx, s ->
+            val isActive = s.id == activePenSlotId
+            EditorialSheetHelper.SheetAction(
+                title = "${idx + 1}. ${ToolbarConfig.slotSummary(s)}",
+                subtitle = "Tap to edit, duplicate, reorder, or remove",
+                selected = isActive,
+                badge = if (isActive) "ACTIVE" else null,
+            ) {
+                val anchor = penSlotViews[s.id]?.root ?: binding.btnCustomizeToolbar
+                showPenSlotContextMenu(s, anchor)
+            }
+        }
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Side Rail Pen Slots",
+                subtitle = "${slots.size} of ${ToolbarConfig.MAX_PEN_SLOTS} slots configured",
+                actions = actions,
+                closeText = "Done",
+                footerPrimaryText = "+ Add Pen",
+                onFooterPrimary = { showAddPenSlotDialog() },
+            ),
         )
     }
 
     private fun showToggleToolbarButtonsDialog() {
-        val labels = arrayOf(
-            "Undo / Redo",
-            "Lasso Tool",
-            "Insert Image",
-            "Partial Screenshot / Snip",
-            "Palm Lock",
-            "Full Refresh",
+        val items = listOf(
+            "Undo / Redo" to toolbarConfig.showUndoRedo,
+            "Lasso Tool" to toolbarConfig.showLasso,
+            "Insert Image" to toolbarConfig.showImage,
+            "Partial Screenshot / Snip" to toolbarConfig.showSnip,
+            "Palm Lock" to toolbarConfig.showPalmLock,
+            "Full Refresh" to toolbarConfig.showRefresh,
         )
-        val checked = booleanArrayOf(
-            toolbarConfig.showUndoRedo,
-            toolbarConfig.showLasso,
-            toolbarConfig.showImage,
-            toolbarConfig.showSnip,
-            toolbarConfig.showPalmLock,
-            toolbarConfig.showRefresh,
-        )
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Side Rail Utility Buttons")
-                .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                    checked[which] = isChecked
-                }
-                .setPositiveButton("Save") { _, _ ->
-                    toolbarConfig = toolbarConfig.copy(
-                        showUndoRedo = checked[0],
-                        showLasso = checked[1],
-                        showImage = checked[2],
-                        showSnip = checked[3],
-                        showPalmLock = checked[4],
-                        showRefresh = checked[5],
-                    )
-                    saveUserPrefs()
-                    rebuildPenSlotsUi()
-                }
-                .setNegativeButton("Cancel", null),
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildMultiChoiceSheetDialog(
+                activity = this,
+                title = "Side Rail Utility Buttons",
+                subtitle = "Toggle which buttons stay visible on your rail",
+                items = items,
+                saveText = "Save",
+            ) { checked ->
+                toolbarConfig = toolbarConfig.copy(
+                    showUndoRedo = checked[0],
+                    showLasso = checked[1],
+                    showImage = checked[2],
+                    showSnip = checked[3],
+                    showPalmLock = checked[4],
+                    showRefresh = checked[5],
+                )
+                saveUserPrefs()
+                rebuildPenSlotsUi()
+            },
         )
     }
 
@@ -1581,30 +1614,22 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun showRenameCurrentNotebookDialog() {
         val nb = notebook ?: return
-        val input = EditText(this).apply {
-            setText(nb.title)
-            setSelection(nb.title.length)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            setSingleLine(true)
-        }
-        val pad = (20 * resources.displayMetrics.density).toInt()
-        val container = FrameLayout(this).apply {
-            setPadding(pad, pad / 2, pad, 0)
-            addView(input)
-        }
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Rename Notebook")
-                .setView(container)
-                .setPositiveButton("Save") { _, _ ->
-                    val newTitle = input.text.toString().trim()
-                    if (newTitle.isNotEmpty() && newTitle != nb.title) {
-                        repository.renameNotebook(nb.id, newTitle)
-                        notebook = nb.copy(title = newTitle)
-                        syncPageHeaderUi()
-                    }
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildInputSheetDialog(
+                activity = this,
+                title = "Rename Notebook",
+                initialText = nb.title,
+                hint = "Notebook title",
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+                confirmText = "Save",
+            ) { raw ->
+                val newTitle = raw.trim()
+                if (newTitle.isNotEmpty() && newTitle != nb.title) {
+                    repository.renameNotebook(nb.id, newTitle)
+                    notebook = nb.copy(title = newTitle)
+                    syncPageHeaderUi()
                 }
-                .setNegativeButton("Cancel", null),
+            },
         )
     }
 
@@ -2314,38 +2339,51 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     // ---- Image Insertion & Partial Screenshot / Snip (Notebook Page OR PDF) ----
 
     private fun showInsertImageMenu() {
-        val options = mutableListOf("Insert Image from Device")
+        val actions = mutableListOf(
+            EditorialSheetHelper.SheetAction(
+                title = "Insert Image from Device",
+                subtitle = "Pick a photo, screenshot, or diagram from storage",
+            ) { pickImageLauncher.launch(arrayOf("image/*")) },
+        )
         val hasClip = SnipClipboard.getValidSnipFile() != null
-        if (hasClip) options += "Paste Last Snip"
-        if (currentPageImages.isNotEmpty()) options += "Move / Resize / Crop Images (Lasso)"
+        if (hasClip) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Paste Last Snip",
+                subtitle = "Drop your most recent partial screenshot onto this page",
+                badge = "SNIP",
+            ) {
+                val clip = SnipClipboard.getValidSnipFile()
+                if (clip != null) {
+                    ioExecutor.execute {
+                        val copied = repository.copyImageToStorage(clip)
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(copied.absolutePath, opts)
+                        mainHandler.post {
+                            insertImageOntoCurrentPage(copied, opts.outWidth, opts.outHeight)
+                        }
+                    }
+                }
+            }
+        }
+        if (currentPageImages.isNotEmpty()) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Move / Resize / Crop Images",
+                subtitle = "Select and edit images already placed on this page",
+            ) { enterLassoMode(currentPageImages.lastOrNull()?.id) }
+        }
 
-        if (options.size == 1) {
+        if (actions.size == 1) {
             pickImageLauncher.launch(arrayOf("image/*"))
             return
         }
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Images")
-                .setItems(options.toTypedArray()) { _, which ->
-                    when (options[which]) {
-                        "Insert Image from Device" -> pickImageLauncher.launch(arrayOf("image/*"))
-                        "Paste Last Snip" -> {
-                            val clip = SnipClipboard.getValidSnipFile()
-                            if (clip != null) {
-                                ioExecutor.execute {
-                                    val copied = repository.copyImageToStorage(clip)
-                                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                    BitmapFactory.decodeFile(copied.absolutePath, opts)
-                                    mainHandler.post {
-                                        insertImageOntoCurrentPage(copied, opts.outWidth, opts.outHeight)
-                                    }
-                                }
-                            }
-                        }
-                        "Move / Resize / Crop Images (Lasso)" -> enterLassoMode(currentPageImages.lastOrNull()?.id)
-                    }
-                }
-                .setNegativeButton("Cancel", null),
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Images",
+                subtitle = "Insert or edit diagrams and photos",
+                actions = actions,
+                closeText = "Cancel",
+            ),
         )
     }
 
@@ -2423,44 +2461,50 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val isOnPdfPage = nb != null && !nb.pdfPath.isNullOrBlank() && page != null && page.isPdfPage
 
         val pdfNotebooks = repository.listPdfNotebooks()
-        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
 
-        // 1. Always allow Partial Screenshot / Snip directly from the current notebook page!
-        actions += "Snip Current Notebook Page" to {
-            launchNotebookPageSnip()
-        }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Snip Current Notebook Page",
+            subtitle = "Capture any diagram, equation, or region from this page",
+            badge = "PAGE",
+        ) { launchNotebookPageSnip() }
 
-        // 2. If currently viewing a PDF page, offer direct 300 PPI PDF page snip
         if (isOnPdfPage && nb != null && page != null) {
-            actions += "Snip Current PDF Page (300 PPI High-Res)" to {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Snip Current PDF Page",
+                subtitle = "300 PPI high-resolution crop straight from PDF",
+                badge = "300 PPI",
+            ) {
                 snipAskDestination = true
                 launchPdfSnipActivity(nb.pdfPath!!, page.pdfPageIndex, "Snip Region")
             }
         }
 
-        // 3. Other imported PDF notebooks
         for (p in pdfNotebooks) {
             if (isOnPdfPage && p.id == nb?.id) continue
             val pdfPath = p.pdfPath ?: continue
-            actions += "Snip from PDF: ${p.title} (${p.pageCount} pages)" to {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Snip from PDF: ${p.title}",
+                subtitle = "${p.pageCount} page(s)  •  inserts directly onto this page",
+            ) {
                 snipAskDestination = false
                 launchPdfSnipActivity(pdfPath, 0, "Snip & Insert")
             }
         }
 
-        // 4. Open any PDF file from device storage
-        actions += "Open PDF File from Device..." to {
-            pickPdfForSnipLauncher.launch(arrayOf("application/pdf"))
-        }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Open PDF File from Device...",
+            subtitle = "Pick any external PDF to crop a figure or problem",
+        ) { pickPdfForSnipLauncher.launch(arrayOf("application/pdf")) }
 
-        val labels = actions.map { it.first }.toTypedArray()
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Partial Screenshot / Snip")
-                .setItems(labels) { _, which ->
-                    actions[which].second.invoke()
-                }
-                .setNegativeButton("Cancel", null),
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Partial Screenshot / Snip",
+                subtitle = "Choose a source to crop a diagram or question",
+                actions = actions,
+                closeText = "Cancel",
+            ),
         )
     }
 
@@ -2516,85 +2560,107 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             return
         }
 
-        val options = arrayOf(
-            "Insert on Current Page",
-            "Insert on New Blank Page Here",
-            "Send to Another Notebook...",
-            "Copy to Snip Clipboard Only",
-        )
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Snip Ready")
-                .setItems(options) { _, which ->
-                    when (which) {
-                        0 -> insertImageOntoCurrentPage(file, w, h)
-                        1 -> {
-                            val nb = notebook ?: return@setItems
-                            saveCurrentPageAsync {
-                                ioExecutor.execute {
-                                    val newPage = repository.addPage(nb.id, PageTemplate.LINED)
-                                    mainHandler.post {
-                                        pages += newPage
-                                        currentPageIdx = pages.lastIndex
-                                        syncPageHeaderUi()
-                                        loadPageIntoCanvas(newPage) {
-                                            insertImageOntoCurrentPage(file, w, h)
-                                        }
-                                    }
-                                }
+        val actions = listOf(
+            EditorialSheetHelper.SheetAction(
+                title = "Insert on Current Page",
+                subtitle = "Places the snip right here for moving and resizing",
+            ) { insertImageOntoCurrentPage(file, w, h) },
+            EditorialSheetHelper.SheetAction(
+                title = "Insert on New Page Here",
+                subtitle = "Creates a fresh lined page and drops the snip at the top",
+            ) {
+                val nb = notebook ?: return@SheetAction
+                saveCurrentPageAsync {
+                    ioExecutor.execute {
+                        val newPage = repository.addPage(nb.id, PageTemplate.LINED)
+                        mainHandler.post {
+                            pages += newPage
+                            currentPageIdx = pages.lastIndex
+                            syncPageHeaderUi()
+                            loadPageIntoCanvas(newPage) {
+                                insertImageOntoCurrentPage(file, w, h)
                             }
                         }
-                        2 -> showSendSnipToNotebookDialog(file, w, h)
-                        3 -> Toast.makeText(this, "Snip copied — paste from Image menu in any note", Toast.LENGTH_LONG).show()
                     }
                 }
-                .setNegativeButton("Close", null),
+            },
+            EditorialSheetHelper.SheetAction(
+                title = "Send to Another Notebook...",
+                subtitle = "Paste into an existing notebook or create a new one",
+            ) { showSendSnipToNotebookDialog(file, w, h) },
+            EditorialSheetHelper.SheetAction(
+                title = "Copy to Snip Clipboard Only",
+                subtitle = "Paste later from the Image menu in any notebook",
+            ) { Toast.makeText(this, "Snip copied — paste from Image menu in any note", Toast.LENGTH_LONG).show() },
+        )
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Snip Ready",
+                subtitle = "Where would you like to place this capture?",
+                actions = actions,
+                closeText = "Close",
+            ),
         )
     }
 
     private fun showSendSnipToNotebookDialog(file: File, w: Int, h: Int) {
         val allNotes = repository.listNotebooks(null).filter { it.id != notebook?.id }
-        val names = mutableListOf("+ New Lined Notebook for This Snip")
-        allNotes.forEach { names += it.title }
 
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Paste Snip Into Notebook")
-                .setItems(names.toTypedArray()) { _, which ->
-                    ioExecutor.execute {
-                        val targetNb = if (which == 0) {
-                            repository.createNotebook("${notebook?.title ?: "Note"} Snips", notebook?.folderId, PageTemplate.LINED)
-                        } else {
-                            allNotes[which - 1]
-                        }
-                        val targetPages = repository.listPages(targetNb.id)
-                        val targetPage = targetPages.lastOrNull() ?: repository.addPage(targetNb.id, targetNb.defaultTemplate)
-                        val copied = repository.copyImageToStorage(file)
-                        val aspect = if (w > 0 && h > 0) w.toFloat() / h.toFloat() else 1.5f
-                        val canvasW = penManager.canvasWidth.takeIf { it > 0 } ?: 1800
-                        val targetW = canvasW * 0.78f
-                        val targetH = (targetW / aspect).coerceAtMost(1100f)
-                        val img = PageImage(
-                            id = UUID.randomUUID().toString(),
-                            pageId = targetPage.id,
-                            filePath = copied.absolutePath,
-                            x = (canvasW - targetH * aspect) / 2f,
-                            y = 60f,
-                            width = targetH * aspect,
-                            height = targetH,
-                            zOrder = repository.listPageImages(targetPage.id).size,
-                        )
-                        repository.upsertPageImage(targetNb.id, img)
-                        mainHandler.post {
-                            Toast.makeText(this, "Snip added to \"${targetNb.title}\"", Toast.LENGTH_SHORT).show()
-                            val openIntent = Intent(this, NoteEditorActivity::class.java)
-                                .putExtra(EXTRA_NOTEBOOK_ID, targetNb.id)
-                                .putExtra(EXTRA_PAGE_INDEX, (targetPages.size - 1).coerceAtLeast(0))
-                            startActivity(openIntent)
-                        }
-                    }
+        fun sendTo(targetNb: NotebookRecord?) {
+            ioExecutor.execute {
+                val resolved = targetNb
+                    ?: repository.createNotebook("${notebook?.title ?: "Note"} Snips", notebook?.folderId, PageTemplate.LINED)
+                val targetPages = repository.listPages(resolved.id)
+                val targetPage = targetPages.lastOrNull() ?: repository.addPage(resolved.id, resolved.defaultTemplate)
+                val copied = repository.copyImageToStorage(file)
+                val aspect = if (w > 0 && h > 0) w.toFloat() / h.toFloat() else 1.5f
+                val canvasW = penManager.canvasWidth.takeIf { it > 0 } ?: 1754
+                val targetW = canvasW * 0.78f
+                val targetH = (targetW / aspect).coerceAtMost(1100f)
+                val img = PageImage(
+                    id = UUID.randomUUID().toString(),
+                    pageId = targetPage.id,
+                    filePath = copied.absolutePath,
+                    x = (canvasW - targetH * aspect) / 2f,
+                    y = 60f,
+                    width = targetH * aspect,
+                    height = targetH,
+                    zOrder = repository.listPageImages(targetPage.id).size,
+                )
+                repository.upsertPageImage(resolved.id, img)
+                mainHandler.post {
+                    Toast.makeText(this, "Snip added to \"${resolved.title}\"", Toast.LENGTH_SHORT).show()
+                    val openIntent = Intent(this, NoteEditorActivity::class.java)
+                        .putExtra(EXTRA_NOTEBOOK_ID, resolved.id)
+                        .putExtra(EXTRA_PAGE_INDEX, (targetPages.size - 1).coerceAtLeast(0))
+                    startActivity(openIntent)
                 }
-                .setNegativeButton("Cancel", null),
+            }
+        }
+
+        val actions = mutableListOf(
+            EditorialSheetHelper.SheetAction(
+                title = "+ New Lined Notebook for This Snip",
+                subtitle = "Creates \"${notebook?.title ?: "Note"} Snips\"",
+                badge = "NEW",
+            ) { sendTo(null) },
+        )
+        allNotes.forEach { target ->
+            actions += EditorialSheetHelper.SheetAction(
+                title = target.title,
+                subtitle = "${target.pageCount} page(s)  •  appends to last page",
+            ) { sendTo(target) }
+        }
+
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Paste Snip Into Notebook",
+                subtitle = "Select destination notebook",
+                actions = actions,
+                closeText = "Cancel",
+            ),
         )
     }
 
@@ -2938,42 +3004,55 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             pages.getOrNull(currentPageIdx)?.template ?: nb.defaultTemplate
         }
         val curNum = currentPageIdx + 1
-        val options = arrayOf(
-            "Insert Page After Current (Page ${curNum + 1})",
-            "Insert Page Before Current (Page $curNum)",
-            "Insert After with Custom Template...",
-            "Insert Before with Custom Template...",
+        val actions = listOf(
+            EditorialSheetHelper.SheetAction(
+                title = "Insert Page After Current",
+                subtitle = "Adds a ${defaultTpl.label} page as Page ${curNum + 1}",
+                badge = "AFTER",
+            ) { insertNewPageRelative(insertBefore = false, template = defaultTpl) },
+            EditorialSheetHelper.SheetAction(
+                title = "Insert Page Before Current",
+                subtitle = "Adds a ${defaultTpl.label} page right at Page $curNum",
+                badge = "BEFORE",
+            ) { insertNewPageRelative(insertBefore = true, template = defaultTpl) },
+            EditorialSheetHelper.SheetAction(
+                title = "Insert After with Custom Template...",
+                subtitle = "Pick Blank, Ruled, Grid, Dot Grid, or Cornell",
+            ) { showChooseTemplateAndInsertDialog(insertBefore = false, defaultTpl = defaultTpl) },
+            EditorialSheetHelper.SheetAction(
+                title = "Insert Before with Custom Template...",
+                subtitle = "Pick Blank, Ruled, Grid, Dot Grid, or Cornell",
+            ) { showChooseTemplateAndInsertDialog(insertBefore = true, defaultTpl = defaultTpl) },
         )
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Insert Page (${defaultTpl.label})")
-                .setItems(options) { _, which ->
-                    when (which) {
-                        0 -> insertNewPageRelative(insertBefore = false, template = defaultTpl)
-                        1 -> insertNewPageRelative(insertBefore = true, template = defaultTpl)
-                        2 -> showChooseTemplateAndInsertDialog(insertBefore = false, defaultTpl = defaultTpl)
-                        3 -> showChooseTemplateAndInsertDialog(insertBefore = true, defaultTpl = defaultTpl)
-                    }
-                }
-                .setNegativeButton("Cancel", null),
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Insert Page",
+                subtitle = "Current page: $curNum of ${pages.size.coerceAtLeast(1)}  •  ${defaultTpl.label}",
+                actions = actions,
+                closeText = "Cancel",
+            ),
         )
     }
 
     private fun showChooseTemplateAndInsertDialog(insertBefore: Boolean, defaultTpl: PageTemplate) {
-        val templates = PageTemplate.values()
-        val labels = templates.map { it.label }.toTypedArray()
-        val checkedIdx = templates.indexOf(defaultTpl).coerceAtLeast(0)
-        var selected = defaultTpl
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle(if (insertBefore) "Insert Page Before — Template" else "Insert Page After — Template")
-                .setSingleChoiceItems(labels, checkedIdx) { _, which ->
-                    selected = templates[which]
-                }
-                .setPositiveButton("Insert") { _, _ ->
-                    insertNewPageRelative(insertBefore = insertBefore, template = selected)
-                }
-                .setNegativeButton("Cancel", null),
+        val actions = PageTemplate.values().map { tpl ->
+            EditorialSheetHelper.SheetAction(
+                title = tpl.label,
+                selected = tpl == defaultTpl,
+                badge = if (tpl == defaultTpl) "CURRENT" else null,
+            ) {
+                insertNewPageRelative(insertBefore = insertBefore, template = tpl)
+            }
+        }
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = if (insertBefore) "Insert Page Before" else "Insert Page After",
+                subtitle = "Choose paper template for the new page",
+                actions = actions,
+                closeText = "Cancel",
+            ),
         )
     }
 
@@ -3082,8 +3161,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 ioExecutor.execute {
                     repository.savePageShapes(nbId, pageId, shapes, saveW, saveH)
                     NotebookThumbnailCache.invalidateNotebook(this, nbId)
-                    if (onSavedMainThread != null) {
-                        mainHandler.post(onSavedMainThread)
+                    mainHandler.post {
+                        if (splitNotebook?.id == nbId &&
+                            splitPages.getOrNull(splitPageIdx)?.id == pageId &&
+                            !splitPageDirty
+                        ) {
+                            loadSplitTopPageIntoCanvas()
+                        }
+                        onSavedMainThread?.invoke()
                     }
                 }
             }, {
@@ -3185,14 +3270,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }, { it.printStackTrace() })
     }
 
-    private fun showDialogPausingRawDrawing(builder: AlertDialog.Builder) {
-        showCustomDialogPausingRawDrawing(builder.create())
-    }
-
-    private fun showCustomDialogPausingRawDrawing(dialog: AlertDialog) {
+    private fun showCustomDialogPausingRawDrawing(
+        dialog: AlertDialog,
+        onDismissExtra: (() -> Unit)? = null,
+    ) {
         activeDialogCount++
         pauseRawDrawing()
         dialog.setOnDismissListener {
+            onDismissExtra?.invoke()
             activeDialogCount = (activeDialogCount - 1).coerceAtLeast(0)
             FullscreenHelper.applyFullscreen(this)
             if (activeDialogCount == 0 && !lassoMode && !launchingExternalActivity) {
@@ -3208,7 +3293,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val activePage = pages.getOrNull(currentPageIdx)
         val nb = notebook
         val sheetBinding = DialogEditorSettingsBinding.inflate(layoutInflater)
-        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 560)
+        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 620)
 
         sheetBinding.txtSettingsTitle.text = nb?.title ?: "Notebook Settings"
         val pageMeta = if (activePage?.isPdfPage == true) {
@@ -3465,6 +3550,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         sheetBinding.btnRestoreNow.visibility = View.GONE
         sheetBinding.sectionLibraryPrefs.visibility = View.GONE
         sheetBinding.sectionAppUpdates.visibility = View.GONE
+        sheetBinding.sectionLibraryBackup.visibility = View.GONE
 
         fun syncSheetState() {
             val hasCustomNb = StorageSettings.getNotebookFolderUri(this) != null
@@ -3530,16 +3616,17 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun showClearPageDialog() {
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Clear Page Ink")
-                .setMessage("Clear all handwritten strokes on this page? (You can Undo afterward.)")
-                .setPositiveButton("Clear") { _, _ ->
-                    penManager.createObservable()
-                        .map { it.clearPageAndRender() }
-                        .subscribe({}, { it.printStackTrace() })
-                }
-                .setNegativeButton("Cancel", null),
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildConfirmSheetDialog(
+                activity = this,
+                title = "Clear Page Ink",
+                message = "Clear all handwritten strokes on this page? You can still Undo right afterward.",
+                confirmText = "Clear Ink",
+            ) {
+                penManager.createObservable()
+                    .map { it.clearPageAndRender() }
+                    .subscribe({}, { it.printStackTrace() })
+            },
         )
     }
 
@@ -3626,14 +3713,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 }
             }
 
-            if (!isCurrent) {
-                item.sidebarItemSplit.visibility = View.VISIBLE
-                item.sidebarItemSplit.setColorFilter(black)
-                item.sidebarItemSplit.setOnClickListener {
-                    openNotebookInSplitTop(tab.notebookId)
-                }
-            } else {
-                item.sidebarItemSplit.visibility = View.GONE
+            // Allow 50/50 split on BOTH other notebooks AND 2 different pages of the SAME active notebook!
+            item.sidebarItemSplit.visibility = View.VISIBLE
+            item.sidebarItemSplit.setColorFilter(if (isCurrent) white else black)
+            item.sidebarItemSplit.setOnClickListener {
+                openNotebookInSplitTop(tab.notebookId)
             }
 
             if (openTabs.size > 1) {
@@ -3712,14 +3796,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }
             item.sidebarItemSubtitle.text = "$kind  •  ${nb.pageCount}p$statusTag"
             item.sidebarItemAction.visibility = View.GONE
-            if (!isBottomActive) {
-                item.sidebarItemSplit.visibility = View.VISIBLE
-                item.sidebarItemSplit.setColorFilter(black)
-                item.sidebarItemSplit.setOnClickListener {
-                    openNotebookInSplitTop(nb.id)
-                }
-            } else {
-                item.sidebarItemSplit.visibility = View.GONE
+            item.sidebarItemSplit.visibility = View.VISIBLE
+            item.sidebarItemSplit.setColorFilter(black)
+            item.sidebarItemSplit.setOnClickListener {
+                openNotebookInSplitTop(nb.id)
             }
             item.sidebarItemRoot.setOnClickListener {
                 if (isBottomActive) {
@@ -3864,8 +3944,15 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 ioExecutor.execute {
                     repository.savePageShapes(nbId, pageId, shapes, saveW, saveH)
                     NotebookThumbnailCache.invalidateNotebook(this, nbId)
-                    if (onSavedMainThread != null) {
-                        mainHandler.post(onSavedMainThread)
+                    mainHandler.post {
+                        if (notebook?.id == nbId &&
+                            !isContinuousNotebook &&
+                            pages.getOrNull(currentPageIdx)?.id == pageId &&
+                            !currentPageDirty
+                        ) {
+                            loadPageIntoCanvas(pages[currentPageIdx], null)
+                        }
+                        onSavedMainThread?.invoke()
                     }
                 }
             }, {
@@ -3893,11 +3980,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun openNotebookInSplitTop(targetNotebookId: String) {
-        if (targetNotebookId == notebook?.id) {
-            Toast.makeText(this, "That notebook is already open in the bottom half", Toast.LENGTH_SHORT).show()
-            closeNotebooksSidebar(resumeDrawing = true)
-            return
-        }
+        val sameAsBottom = targetNotebookId == notebook?.id
         val topNb = repository.getNotebook(targetNotebookId) ?: return
         val topPages = repository.listPages(topNb.id).toMutableList()
         if (topPages.isEmpty()) return
@@ -3907,20 +3990,39 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
 
         closeNotebooksSidebar(resumeDrawing = false)
-        saveSplitPageAsync {
-            splitNotebook = topNb
-            splitPages = topPages
-            splitPageIdx = OpenNotebooksManager.getSavedPageIndex(topNb.id).coerceIn(0, topPages.lastIndex)
-            splitPageDirty = false
-            lastHoveredTopPane = null
-            OpenNotebooksManager.openOrUpdate(topNb, splitPageIdx, topPages.size)
-            syncOpenTabsBadge()
+        val proceed: () -> Unit = {
+            saveSplitPageAsync {
+                val refreshedPages = repository.listPages(topNb.id).toMutableList().ifEmpty { topPages }
+                splitNotebook = topNb
+                splitPages = refreshedPages
+                splitPageIdx = if (sameAsBottom) {
+                    // Open a complementary page of the same notebook (e.g. Page 1 formula sheet while working on Page N)
+                    if (refreshedPages.size >= 2) {
+                        if (currentPageIdx == 0) 1 else 0
+                    } else {
+                        0
+                    }
+                } else {
+                    OpenNotebooksManager.getSavedPageIndex(topNb.id).coerceIn(0, refreshedPages.lastIndex)
+                }
+                splitPageDirty = false
+                lastHoveredTopPane = null
+                if (!sameAsBottom) {
+                    OpenNotebooksManager.openOrUpdate(topNb, splitPageIdx, refreshedPages.size)
+                }
+                syncOpenTabsBadge()
 
-            binding.splitTopPane.visibility = View.VISIBLE
-            penManager.setLogicalPageHeightPx(computeLogicalPageHeightPx())
-            binding.splitTopPane.post {
-                loadSplitTopPageIntoCanvas()
+                binding.splitTopPane.visibility = View.VISIBLE
+                penManager.setLogicalPageHeightPx(computeLogicalPageHeightPx())
+                binding.splitTopPane.post {
+                    loadSplitTopPageIntoCanvas()
+                }
             }
+        }
+        if (sameAsBottom) {
+            saveCurrentPageAsync(proceed)
+        } else {
+            proceed()
         }
     }
 
@@ -4003,6 +4105,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     mainHandler.post {
                         splitPages += created
                         splitPageIdx = splitPages.lastIndex
+                        if (topNb.id == notebook?.id && pages.none { it.id == created.id }) {
+                            pages += created
+                            syncPageHeaderUi()
+                        }
                         Toast.makeText(this, "Top pane: added page ${splitPages.size}", Toast.LENGTH_SHORT).show()
                         loadSplitTopPageIntoCanvas()
                     }
@@ -4020,37 +4126,24 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun showSplitGoToPageDialog() {
         val total = splitPages.size
         if (total <= 1) return
-        val input = EditText(this).apply {
-            hint = "Page number (1 - $total)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText("${splitPageIdx + 1}")
-            setSelection(text.length)
-        }
-        val container = LinearLayout(this).apply {
-            val pad = (20 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad / 2, pad, 0)
-            addView(
-                input,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Top Pane — Go to Page (1 – $total)")
-                .setView(container)
-                .setPositiveButton("Go") { _, _ ->
-                    val target = input.text.toString().trim().toIntOrNull()
-                    if (target != null && target in 1..total && target - 1 != splitPageIdx) {
-                        saveSplitPageAsync {
-                            splitPageIdx = target - 1
-                            loadSplitTopPageIntoCanvas()
-                        }
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildInputSheetDialog(
+                activity = this,
+                title = "Top Pane — Go to Page",
+                subtitle = "Enter page number (1 – $total)",
+                initialText = "${splitPageIdx + 1}",
+                hint = "Page number (1 - $total)",
+                inputType = InputType.TYPE_CLASS_NUMBER,
+                confirmText = "Go",
+            ) { raw ->
+                val target = raw.trim().toIntOrNull()
+                if (target != null && target in 1..total && target - 1 != splitPageIdx) {
+                    saveSplitPageAsync {
+                        splitPageIdx = target - 1
+                        loadSplitTopPageIntoCanvas()
                     }
                 }
-                .setNegativeButton("Cancel", null),
+            },
         )
     }
 
@@ -4179,35 +4272,86 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun showExportDialog() {
         val nb = notebook ?: return
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
-        val options = mutableListOf<String>()
-        if (defaultTree != null) {
-            options += "Save PDF to Default Folder (${StorageSettings.getPdfExportFolderLabel(this)})"
-        }
-        options += "Save PDF to Device..."
-        options += "Export & Share PDF (Full Notebook)"
-        options += "Export Current Page as PNG"
-        options += if (defaultTree != null) "Change Default PDF Export Folder..." else "Set Default PDF Export Folder..."
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
 
-        showDialogPausingRawDrawing(
-            AlertDialog.Builder(this)
-                .setTitle("Export")
-                .setItems(options.toTypedArray()) { _, which ->
-                    when (val chosen = options[which]) {
-                        "Save PDF to Device..." -> savePdfDocumentLauncher.launch("${nb.title}.pdf")
-                        "Export & Share PDF (Full Notebook)" -> exportNotebookToPdf(destinationUri = null)
-                        "Export Current Page as PNG" -> exportCurrentPagePng()
-                        "Change Default PDF Export Folder...", "Set Default PDF Export Folder..." -> {
-                            pickPdfExportFolderLauncher.launch(defaultTree)
-                        }
-                        else -> {
-                            if (chosen.startsWith("Save PDF to Default Folder") && defaultTree != null) {
-                                exportNotebookToDefaultFolder(defaultTree)
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Share PDF via QR Code",
+            subtitle = "100% private local Wi-Fi transfer — scan with phone or laptop",
+            badge = "QR",
+        ) { exportNotebookPdfViaQr() }
+
+        if (defaultTree != null) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Save PDF to Default Folder",
+                subtitle = StorageSettings.getPdfExportFolderLabel(this),
+            ) { exportNotebookToDefaultFolder(defaultTree) }
+        }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Save PDF to Device...",
+            subtitle = "Export full notebook (${pages.size} page(s)) to any folder",
+        ) { savePdfDocumentLauncher.launch("${nb.title}.pdf") }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Export & Share PDF",
+            subtitle = "Quick Share, email, messaging, or Drive",
+        ) { exportNotebookToPdf(destinationUri = null) }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Export Current Page as PNG",
+            subtitle = "High-resolution single-page image",
+        ) { exportCurrentPagePng() }
+        actions += EditorialSheetHelper.SheetAction(
+            title = if (defaultTree != null) "Change Default PDF Export Folder" else "Set Default PDF Export Folder",
+        ) { pickPdfExportFolderLauncher.launch(defaultTree) }
+
+        showCustomDialogPausingRawDrawing(
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Export",
+                subtitle = "${nb.title}  •  ${pages.size} page(s)",
+                actions = actions,
+                closeText = "Cancel",
+            ),
+        )
+    }
+
+    private fun exportNotebookPdfViaQr() {
+        val nb = notebook ?: return
+        saveCurrentPageAsync {
+            Toast.makeText(this, "Preparing PDF for QR sharing...", Toast.LENGTH_SHORT).show()
+            ioExecutor.execute {
+                try {
+                    val file = NoteExporter.exportNotebookPdf(
+                        context = this,
+                        repository = repository,
+                        notebookId = nb.id,
+                        notebookTitle = nb.title,
+                        fallbackWidthPx = penManager.canvasWidth,
+                        fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
+                        destinationUri = null,
+                    )
+                    mainHandler.post {
+                        if (isFinishing || isDestroyed || file == null) return@post
+                        activeQrSession?.close()
+                        val session = QrShareSheetHelper.buildQrPdfShareSession(
+                            activity = this,
+                            pdfFile = file,
+                            notebookTitle = nb.title,
+                        ) { shareExportedFile(file, "application/pdf") }
+                        activeQrSession = session
+                        showCustomDialogPausingRawDrawing(session.dialog) {
+                            runCatching { session.server?.close() }
+                            if (activeQrSession === session) {
+                                activeQrSession = null
                             }
                         }
                     }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
-                .setNegativeButton("Cancel", null),
-        )
+            }
+        }
     }
 
     private fun exportNotebookToDefaultFolder(treeUri: Uri) {

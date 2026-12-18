@@ -289,36 +289,22 @@ class PageOverviewActivity : AppCompatActivity() {
 
     private fun showGoToPageDialog() {
         val total = pages.size
-        val input = EditText(this).apply {
-            hint = "Page number (1 - $total)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText("${currentPageIndex() + 1}")
-            setSelection(text.length)
-        }
-        val container = LinearLayout(this).apply {
-            val pad = (20 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad / 2, pad, 0)
-            addView(
-                input,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Go to Page (1 – $total)")
-            .setView(container)
-            .setPositiveButton("Go") { _, _ ->
-                val target = input.text.toString().trim().toIntOrNull()
-                if (target != null && target in 1..total) {
-                    finishWithSelectedPage(target - 1)
-                } else {
-                    Toast.makeText(this, "Enter a page between 1 and $total", Toast.LENGTH_SHORT).show()
-                }
+        EditorialSheetHelper.buildInputSheetDialog(
+            activity = this,
+            title = "Go to Page",
+            subtitle = "Enter a page number between 1 and $total",
+            initialText = "${currentPageIndex() + 1}",
+            hint = "Page number (1 - $total)",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            confirmText = "Go",
+        ) { raw ->
+            val target = raw.trim().toIntOrNull()
+            if (target != null && target in 1..total) {
+                finishWithSelectedPage(target - 1)
+            } else {
+                Toast.makeText(this, "Enter a page between 1 and $total", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.show()
     }
 
     private fun addNewPageAtEnd() {
@@ -344,33 +330,28 @@ class PageOverviewActivity : AppCompatActivity() {
     }
 
     private fun showPageItemMenu(position: Int) {
-        val nb = notebook ?: return
         val page = pages.getOrNull(position) ?: return
-        val options = mutableListOf(
-            "Open Page ${position + 1}",
-            "Insert Page Before",
-            "Insert Page After",
-            "Duplicate Page",
-            "Move Page to Position...",
+        val actions = mutableListOf(
+            EditorialSheetHelper.SheetAction(title = "Open Page ${position + 1}") { finishWithSelectedPage(position) },
+            EditorialSheetHelper.SheetAction(title = "Insert Page Before", subtitle = "Creates a fresh page before page ${position + 1}") { insertPageAtIndex(position) },
+            EditorialSheetHelper.SheetAction(title = "Insert Page After", subtitle = "Creates a fresh page after page ${position + 1}") { insertPageAtIndex(position + 1) },
+            EditorialSheetHelper.SheetAction(title = "Duplicate Page", subtitle = "Clones ink and images into a copy right after") { duplicateSinglePage(page, position) },
+            EditorialSheetHelper.SheetAction(title = "Move Page to Position...", subtitle = "Reorder this page anywhere in the notebook") { showMovePageToIndexDialog(position) },
         )
         if (pages.size > 1) {
-            options += "Delete Page"
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Delete Page",
+                destructive = true,
+            ) { confirmDeletePages(setOf(page.id)) }
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Page ${position + 1}")
-            .setItems(options.toTypedArray()) { _, which ->
-                when (options[which]) {
-                    "Open Page ${position + 1}" -> finishWithSelectedPage(position)
-                    "Insert Page Before" -> insertPageAtIndex(position)
-                    "Insert Page After" -> insertPageAtIndex(position + 1)
-                    "Duplicate Page" -> duplicateSinglePage(page, position)
-                    "Move Page to Position..." -> showMovePageToIndexDialog(position)
-                    "Delete Page" -> confirmDeletePages(setOf(page.id))
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Page ${position + 1}",
+            subtitle = "${page.template.label}  •  ${pages.size} pages total",
+            actions = actions,
+            closeText = "Close",
+        ).show()
     }
 
     private fun insertPageAtIndex(insertIndex: Int) {
@@ -419,42 +400,28 @@ class PageOverviewActivity : AppCompatActivity() {
 
     private fun showMovePageToIndexDialog(fromIndex: Int) {
         val total = pages.size
-        val input = EditText(this).apply {
-            hint = "New position (1 - $total)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText("${fromIndex + 1}")
-            setSelection(text.length)
-        }
-        val container = LinearLayout(this).apply {
-            val pad = (20 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad / 2, pad, 0)
-            addView(
-                input,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Move Page ${fromIndex + 1} to Position")
-            .setView(container)
-            .setPositiveButton("Move") { _, _ ->
-                val destNum = input.text.toString().trim().toIntOrNull()
-                if (destNum != null && destNum in 1..total) {
-                    val toIndex = destNum - 1
-                    if (toIndex != fromIndex) {
-                        val moved = pages.removeAt(fromIndex)
-                        pages.add(toIndex, moved)
-                        persistReorderedPages()
-                        binding.overviewGrid.scrollToPosition(toIndex)
-                    }
-                } else {
-                    Toast.makeText(this, "Enter a position between 1 and $total", Toast.LENGTH_SHORT).show()
+        EditorialSheetHelper.buildInputSheetDialog(
+            activity = this,
+            title = "Move Page ${fromIndex + 1}",
+            subtitle = "Enter new position (1 – $total)",
+            initialText = "${fromIndex + 1}",
+            hint = "New position (1 - $total)",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            confirmText = "Move",
+        ) { raw ->
+            val destNum = raw.trim().toIntOrNull()
+            if (destNum != null && destNum in 1..total) {
+                val toIndex = destNum - 1
+                if (toIndex != fromIndex) {
+                    val moved = pages.removeAt(fromIndex)
+                    pages.add(toIndex, moved)
+                    persistReorderedPages()
+                    binding.overviewGrid.scrollToPosition(toIndex)
                 }
+            } else {
+                Toast.makeText(this, "Enter a position between 1 and $total", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.show()
     }
 
     private fun batchDuplicateSelected() {
@@ -496,30 +463,30 @@ class PageOverviewActivity : AppCompatActivity() {
         } else {
             "Permanently delete $actualCount selected pages?"
         }
-        AlertDialog.Builder(this)
-            .setTitle("Delete Pages")
-            .setMessage(msg)
-            .setPositiveButton("Delete") { _, _ ->
-                ioExecutor.execute {
-                    val deleted = repository.deletePages(nb.id, ids)
-                    val refreshed = repository.listPages(nb.id)
-                    NotebookThumbnailCache.invalidateNotebook(this, nb.id)
-                    mainHandler.post {
-                        pages = refreshed.toMutableList()
-                        if (pages.none { it.id == currentPageId }) {
-                            currentPageId = pages.firstOrNull()?.id
-                        }
-                        if (deleted > 0) pagesModified = true
-                        if (multiSelectMode) toggleMultiSelectMode(false)
-                        syncHeaderCounter()
-                        adapter.notifyDataSetChanged()
-                        refreshScreenOnEink()
-                        Toast.makeText(this, "Deleted $deleted page(s)", Toast.LENGTH_SHORT).show()
+        EditorialSheetHelper.buildConfirmSheetDialog(
+            activity = this,
+            title = "Delete Pages",
+            message = msg,
+            confirmText = "Delete",
+        ) {
+            ioExecutor.execute {
+                val deleted = repository.deletePages(nb.id, ids)
+                val refreshed = repository.listPages(nb.id)
+                NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+                mainHandler.post {
+                    pages = refreshed.toMutableList()
+                    if (pages.none { it.id == currentPageId }) {
+                        currentPageId = pages.firstOrNull()?.id
                     }
+                    if (deleted > 0) pagesModified = true
+                    if (multiSelectMode) toggleMultiSelectMode(false)
+                    syncHeaderCounter()
+                    adapter.notifyDataSetChanged()
+                    refreshScreenOnEink()
+                    Toast.makeText(this, "Deleted $deleted page(s)", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.show()
     }
 
     private fun refreshScreenOnEink() {

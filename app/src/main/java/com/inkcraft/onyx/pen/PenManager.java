@@ -21,6 +21,7 @@ import com.inkcraft.onyx.model.ContinuousPageMapper;
 import com.inkcraft.onyx.model.PageHistory;
 import com.inkcraft.onyx.model.PageImage;
 import com.inkcraft.onyx.model.PageTemplate;
+import com.inkcraft.onyx.model.ShapeLayerOrder;
 import com.inkcraft.onyx.model.StudyTape;
 import com.inkcraft.onyx.model.StudyTapeRenderer;
 import com.inkcraft.onyx.model.TemplateRenderer;
@@ -1022,7 +1023,7 @@ public class PenManager {
                     ctx.bitmap = snapshot;
                     ctx.canvas = c;
                     ctx.viewPoint = new Point(0, 0);
-                    for (Shape s : drawShape) {
+                    for (Shape s : ShapeLayerOrder.orderedForRender(drawShape)) {
                         if (s != null) {
                             s.setTransparent(false);
                             s.render(ctx);
@@ -1162,7 +1163,7 @@ public class PenManager {
                     ctx.bitmap = snap;
                     ctx.canvas = c;
                     ctx.viewPoint = new Point(0, 0);
-                    for (Shape s : drawShape) {
+                    for (Shape s : ShapeLayerOrder.orderedForRender(drawShape)) {
                         if (s == null) continue;
                         RectF br = s.getBoundingRect();
                         if (br != null && (br.bottom < originY || br.top > endY)) continue;
@@ -1232,7 +1233,7 @@ public class PenManager {
             ctx.bitmap = snap;
             ctx.canvas = c;
             ctx.viewPoint = new Point(0, 0);
-            for (Shape s : shapes) {
+            for (Shape s : ShapeLayerOrder.orderedForRender(shapes)) {
                 if (s != null) {
                     s.setTransparent(false);
                     s.render(ctx);
@@ -1912,7 +1913,7 @@ public class PenManager {
         boolean cullContinuous = !topPane && continuousModeEnabled;
         float visTop = cullContinuous ? vp.screenToPageY(0f) - 80f : -Float.MAX_VALUE;
         float visBottom = cullContinuous ? vp.screenToPageY(paneRect.height()) + 80f : Float.MAX_VALUE;
-        for (Shape s : shapes) {
+        for (Shape s : ShapeLayerOrder.orderedForRender(shapes)) {
             if (s == null) continue;
             if (cullContinuous) {
                 RectF br = s.getBoundingRect();
@@ -2839,7 +2840,7 @@ public class PenManager {
 
     @WorkerThread
     public void renderToBitmap(List<Shape> shapes) {
-        getRendererHelper().renderToBitmap(getCurrentMode(), shapes);
+        getRendererHelper().renderToBitmap(getCurrentMode(), ShapeLayerOrder.orderedForRender(shapes));
     }
 
 }

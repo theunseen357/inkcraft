@@ -18,12 +18,12 @@ import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.EditText
-import android.widget.LinearLayout
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -34,6 +34,7 @@ import com.inkcraft.onyx.R
 import com.inkcraft.onyx.data.AppUiPrefs
 import com.inkcraft.onyx.data.AppUpdateManager
 import com.inkcraft.onyx.data.BooxNoteImporter
+import com.inkcraft.onyx.data.LibraryBackupManager
 import com.inkcraft.onyx.data.NoteExporter
 import com.inkcraft.onyx.data.NoteRepository
 import com.inkcraft.onyx.data.NotebookThumbnailCache
@@ -42,9 +43,17 @@ import com.inkcraft.onyx.databinding.ActivityLibraryBinding
 import com.inkcraft.onyx.databinding.DialogNewNotebookBinding
 import com.inkcraft.onyx.databinding.DialogStorageSettingsBinding
 import com.inkcraft.onyx.databinding.ItemFolderCardBinding
+import com.inkcraft.onyx.databinding.ItemFolderCardCompactBinding
+import com.inkcraft.onyx.databinding.ItemFolderRowBinding
 import com.inkcraft.onyx.databinding.ItemNotebookCardBinding
+import com.inkcraft.onyx.databinding.ItemNotebookCardCompactBinding
+import com.inkcraft.onyx.databinding.ItemNotebookRowBinding
 import com.inkcraft.onyx.model.FolderRecord
+import com.inkcraft.onyx.model.LibrarySortOrder
+import com.inkcraft.onyx.model.LibrarySorter
+import com.inkcraft.onyx.model.LibraryViewMode
 import com.inkcraft.onyx.model.NotebookRecord
+import com.inkcraft.onyx.model.NotebookScrollMode
 import com.inkcraft.onyx.model.PageTemplate
 import com.onyx.android.sdk.api.device.epd.EpdController
 import com.onyx.android.sdk.api.device.epd.UpdateMode
@@ -79,9 +88,13 @@ class LibraryActivity : AppCompatActivity() {
     private var activeFolder: FolderRecord? = null
     private var activeFilter: LibraryFilter = LibraryFilter.ALL
     private var searchQuery: String = ""
+    private var currentSortOrder: LibrarySortOrder = LibrarySortOrder.MODIFIED_DESC
+    private var currentViewMode: LibraryViewMode = LibraryViewMode.LARGE_GRID
+    private var activeQrSession: QrShareSheetHelper.ActiveQrSession? = null
 
     private val gridAdapter = LibraryGridAdapter()
     private val dateFormat = SimpleDateFormat("MMM d, HH:mm", Locale.US)
+    private val backupDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
     private val pdfPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -141,6 +154,22 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
+    private val exportZipBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            exportFullZipBackup(uri)
+        }
+    }
+
+    private val restoreZipBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            confirmAndRestoreZipBackup(uri)
+        }
+    }
+
     private var pendingExportNotebook: NotebookRecord? = null
     private var availableUpdate: AppUpdateManager.ReleaseInfo? = null
     private var pendingDownloadedApk: File? = null
@@ -164,16 +193,18 @@ class LibraryActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         appliedUiScale = AppUiPrefs.getUiScale(this)
+        currentSortOrder = AppUiPrefs.getLibrarySortOrder(this)
+        currentViewMode = AppUiPrefs.getLibraryViewMode(this)
+
         binding = ActivityLibraryBinding.inflate(layoutInflater)
         setContentView(binding.root)
         FullscreenHelper.applyFullscreen(this)
 
         repository = NoteRepository.getInstance(this)
+        repository.purgeExpiredTrash()
         repository.ensureStarterNotebook()
 
-        val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
-        val spanCount = (widthDp / 190f).toInt().coerceIn(3, 5)
-        binding.libraryGrid.layoutManager = GridLayoutManager(this, spanCount)
+        applyGridLayoutManager()
         binding.libraryGrid.adapter = gridAdapter
 
         binding.btnFolderBack.setOnClickListener { openFolder(null) }
@@ -183,6 +214,10 @@ class LibraryActivity : AppCompatActivity() {
         binding.btnNewNotebook.setOnClickListener { showCreateNotebookDialog() }
         binding.btnLibrarySettings.setOnClickListener { showStorageSettingsDialog() }
         binding.btnEmptyCreate.setOnClickListener { showCreateNotebookDialog() }
+        binding.btnSortOrder.setOnClickListener { showSortOrderDialog() }
+        binding.btnViewMode.setOnClickListener { showViewModeDialog() }
+        binding.btnOpenTrash.setOnClickListener { showTrashSheet() }
+
         binding.btnUpdateNow.setOnClickListener {
             availableUpdate?.let { showUpdateAvailableDialog(it) }
         }
@@ -207,6 +242,7 @@ class LibraryActivity : AppCompatActivity() {
         binding.btnClearSearch.setOnClickListener { binding.editSearch.setText("") }
 
         syncFilterTabsUi()
+        syncOrderAndViewControlsUi()
         autoCheckGitHubUpdates()
     }
 
@@ -225,12 +261,20 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        activeQrSession?.close()
+        activeQrSession = null
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) FullscreenHelper.applyFullscreen(this)
     }
 
     override fun onDestroy() {
+        activeQrSession?.close()
+        activeQrSession = null
         ioExecutor.shutdown()
         updateExecutor.shutdown()
         super.onDestroy()
@@ -243,6 +287,90 @@ class LibraryActivity : AppCompatActivity() {
         } else {
             super.onBackPressed()
         }
+    }
+
+    private fun applyGridLayoutManager() {
+        val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val spanCount = LibrarySorter.computeSpanCount(widthDp, currentViewMode)
+        val existing = binding.libraryGrid.layoutManager as? GridLayoutManager
+        if (existing == null || existing.spanCount != spanCount) {
+            binding.libraryGrid.layoutManager = GridLayoutManager(this, spanCount)
+        }
+    }
+
+    private fun syncOrderAndViewControlsUi() {
+        binding.btnSortOrder.text = "Order: ${currentSortOrder.shortLabel} ▾"
+        binding.btnViewMode.text = "View: ${currentViewMode.shortLabel} ▾"
+        val trashed = repository.countTrashedItems()
+        binding.btnOpenTrash.text = if (trashed > 0) "Trash ($trashed)" else "Trash"
+        binding.btnOpenTrash.setBackgroundResource(
+            if (trashed > 0) R.drawable.bg_editorial_pill_btn else R.drawable.bg_seg_normal,
+        )
+    }
+
+    private fun showSortOrderDialog() {
+        val actions = LibrarySortOrder.values().map { order ->
+            EditorialSheetHelper.SheetAction(
+                title = order.label,
+                selected = order == currentSortOrder,
+                badge = if (order == currentSortOrder) "ACTIVE" else null,
+            ) {
+                if (currentSortOrder != order) {
+                    currentSortOrder = order
+                    AppUiPrefs.setLibrarySortOrder(this, order)
+                    syncOrderAndViewControlsUi()
+                    reloadData()
+                    runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+                }
+            }
+        }
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Order Library",
+            subtitle = "Choose how folders and notebooks are sorted",
+            actions = actions,
+            closeText = "Close",
+        ).show()
+    }
+
+    private fun showViewModeDialog() {
+        val actions = listOf(
+            EditorialSheetHelper.SheetAction(
+                title = LibraryViewMode.LARGE_GRID.label,
+                subtitle = "Large notebook cover previews (3–4 per row)",
+                selected = currentViewMode == LibraryViewMode.LARGE_GRID,
+                badge = if (currentViewMode == LibraryViewMode.LARGE_GRID) "ACTIVE" else null,
+            ) { applyViewMode(LibraryViewMode.LARGE_GRID) },
+            EditorialSheetHelper.SheetAction(
+                title = LibraryViewMode.COMPACT_GRID.label,
+                subtitle = "Smaller cards to see more notebooks at once (4–6 per row)",
+                selected = currentViewMode == LibraryViewMode.COMPACT_GRID,
+                badge = if (currentViewMode == LibraryViewMode.COMPACT_GRID) "ACTIVE" else null,
+            ) { applyViewMode(LibraryViewMode.COMPACT_GRID) },
+            EditorialSheetHelper.SheetAction(
+                title = LibraryViewMode.LIST.label,
+                subtitle = "Clean horizontal rows with thumbnail, template & timestamp",
+                selected = currentViewMode == LibraryViewMode.LIST,
+                badge = if (currentViewMode == LibraryViewMode.LIST) "ACTIVE" else null,
+            ) { applyViewMode(LibraryViewMode.LIST) },
+        )
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Library Layout",
+            subtitle = "Choose how notebooks and folders are displayed",
+            actions = actions,
+            closeText = "Close",
+        ).show()
+    }
+
+    private fun applyViewMode(mode: LibraryViewMode) {
+        if (currentViewMode == mode) return
+        currentViewMode = mode
+        AppUiPrefs.setLibraryViewMode(this, mode)
+        applyGridLayoutManager()
+        syncOrderAndViewControlsUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
     }
 
     private fun selectFilter(filter: LibraryFilter) {
@@ -284,7 +412,7 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun reloadData() {
-        allFolders = repository.listFolders()
+        allFolders = LibrarySorter.sortFolders(repository.listFolders(), currentSortOrder)
         if (activeFolder != null && allFolders.none { it.id == activeFolder?.id }) {
             activeFolder = null
         }
@@ -300,11 +428,12 @@ class LibraryActivity : AppCompatActivity() {
         val q = searchQuery.lowercase(Locale.US)
         val newEntries = mutableListOf<GridEntry>()
 
-        val allNotebooks = if (folder == null) {
+        val rawNotebooks = if (folder == null) {
             repository.listNotebooks(null)
         } else {
             repository.listNotebooks(folder.id)
         }
+        val allNotebooks = LibrarySorter.sortNotebooks(rawNotebooks, currentSortOrder)
 
         val deviceLabel = run {
             val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
@@ -354,6 +483,8 @@ class LibraryActivity : AppCompatActivity() {
 
         entries = newEntries
         gridAdapter.notifyDataSetChanged()
+        syncOrderAndViewControlsUi()
+        binding.txtLibraryCount.text = if (entries.size == 1) "1 item" else "${entries.size} items"
 
         val empty = entries.isEmpty()
         binding.emptyState.visibility = if (empty) View.VISIBLE else View.GONE
@@ -379,23 +510,152 @@ class LibraryActivity : AppCompatActivity() {
         startActivity(intent)
     }
 
+    // ---- 30-Day Trash / Recently Deleted Sheet ----
+
+    private fun showTrashSheet() {
+        repository.purgeExpiredTrash()
+        val trashedFolders = repository.listTrashedFolders()
+        val trashedNotebooks = repository.listTrashedNotebooks()
+        val total = trashedFolders.size + trashedNotebooks.size
+
+        if (total == 0) {
+            EditorialSheetHelper.buildConfirmSheetDialog(
+                activity = this,
+                title = "Trash is Empty",
+                message = "Deleted notebooks and folders are kept safely in Trash for ${NoteRepository.TRASH_RETENTION_DAYS} days before automatic permanent removal.",
+                confirmText = "OK",
+                cancelText = "Close",
+            ) {}.show()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+
+        for (f in trashedFolders) {
+            val daysLeft = computeDaysLeftInTrash(f.deletedAt, now)
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Folder: ${f.name}",
+                subtitle = "${f.notebookCount} note(s)  •  ${daysLeft}d left — tap to restore or delete",
+                badge = "FOLDER",
+            ) { showTrashedFolderActions(f) }
+        }
+        for (nb in trashedNotebooks) {
+            val daysLeft = computeDaysLeftInTrash(nb.deletedAt, now)
+            val kind = if (nb.isPdfNotebook) "PDF" else nb.defaultTemplate.label
+            actions += EditorialSheetHelper.SheetAction(
+                title = nb.title,
+                subtitle = "$kind  •  ${nb.pageCount}p  •  ${daysLeft}d left",
+                badge = "RESTORE",
+            ) { showTrashedNotebookActions(nb) }
+        }
+
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Trash ($total)",
+            subtitle = "Items are automatically removed after ${NoteRepository.TRASH_RETENTION_DAYS} days",
+            actions = actions,
+            closeText = "Close",
+            footerPrimaryText = "Empty Trash",
+            onFooterPrimary = {
+                EditorialSheetHelper.buildConfirmSheetDialog(
+                    activity = this,
+                    title = "Empty Trash",
+                    message = "Permanently delete all $total item(s) in Trash? This cannot be undone.",
+                    confirmText = "Empty Trash",
+                ) {
+                    val count = repository.emptyTrash()
+                    reloadData()
+                    Toast.makeText(this, "Permanently removed $count item(s)", Toast.LENGTH_SHORT).show()
+                }.show()
+            },
+        ).show()
+    }
+
+    private fun showTrashedNotebookActions(nb: NotebookRecord) {
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = nb.title,
+            subtitle = "Deleted notebook (${nb.pageCount} pages)",
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(
+                    title = "Restore to Library",
+                    subtitle = "Brings back all pages, strokes, and images",
+                    badge = "RESTORE",
+                ) {
+                    repository.restoreNotebook(nb.id)
+                    reloadData()
+                    Toast.makeText(this, "Restored \"${nb.title}\"", Toast.LENGTH_SHORT).show()
+                },
+                EditorialSheetHelper.SheetAction(
+                    title = "Delete Forever",
+                    subtitle = "Permanently removes notebook and frees storage",
+                    destructive = true,
+                ) {
+                    repository.permanentlyDeleteNotebook(nb.id)
+                    NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+                    reloadData()
+                    Toast.makeText(this, "Permanently deleted \"${nb.title}\"", Toast.LENGTH_SHORT).show()
+                },
+            ),
+            closeText = "Back",
+        ).show()
+    }
+
+    private fun showTrashedFolderActions(folder: FolderRecord) {
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Folder: ${folder.name}",
+            subtitle = "Includes ${folder.notebookCount} notebook(s)",
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(
+                    title = "Restore Folder & Notes",
+                    subtitle = "Restores this folder and all notebooks inside it",
+                    badge = "RESTORE",
+                ) {
+                    repository.restoreFolder(folder.id)
+                    reloadData()
+                    Toast.makeText(this, "Restored folder \"${folder.name}\"", Toast.LENGTH_SHORT).show()
+                },
+                EditorialSheetHelper.SheetAction(
+                    title = "Delete Forever",
+                    subtitle = "Permanently deletes this folder and its trashed notes",
+                    destructive = true,
+                ) {
+                    repository.permanentlyDeleteFolder(folder.id)
+                    reloadData()
+                    Toast.makeText(this, "Permanently deleted \"${folder.name}\"", Toast.LENGTH_SHORT).show()
+                },
+            ),
+            closeText = "Back",
+        ).show()
+    }
+
+    private fun computeDaysLeftInTrash(deletedAt: Long, nowMs: Long): Int {
+        val elapsed = (nowMs - deletedAt).coerceAtLeast(0L)
+        val remainingMs = (NoteRepository.TRASH_RETENTION_MS - elapsed).coerceAtLeast(0L)
+        return ((remainingMs + 86_399_999L) / 86_400_000L).toInt().coerceIn(1, NoteRepository.TRASH_RETENTION_DAYS)
+    }
+
     // ---- Combined Import Menu (PDF + Boox Notes) ----
 
     private fun showImportOptionsDialog() {
-        val options = arrayOf(
-            "Import PDF Document...",
-            "Import Boox Notes (.note / Scan Device)...",
-        )
-        AlertDialog.Builder(this)
-            .setTitle("Import")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> pdfPickerLauncher.launch(arrayOf("application/pdf"))
-                    1 -> showImportBooxNotesDialog()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Import",
+            subtitle = "Open external PDFs or migrate existing Boox notes",
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(
+                    title = "Import PDF Document",
+                    subtitle = "Open any PDF file and annotate directly on every page",
+                ) { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Import Boox Notes (.note)",
+                    subtitle = "Scan device /note backups or pick a .note archive",
+                ) { showImportBooxNotesDialog() },
+            ),
+            closeText = "Cancel",
+        ).show()
     }
 
     // ---- PDF Import ----
@@ -423,33 +683,37 @@ class LibraryActivity : AppCompatActivity() {
     // ---- Boox Notes Import (.note archives & /sdcard/note scanner) ----
 
     private fun showImportBooxNotesDialog() {
-        val options = arrayOf(
-            "Scan Device Boox Folder (/note & /note/backup/local)",
-            "Pick Boox .note or PDF File...",
-            "How to Export from Boox Notes App",
-        )
-        AlertDialog.Builder(this)
-            .setTitle("Import Existing Boox Notes")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> requestScanDeviceBooxFolder()
-                    1 -> booxNotePickerLauncher.launch(arrayOf("*/*"))
-                    2 -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("Importing from Boox Notes")
-                            .setMessage(
-                                "Android isolates Boox Notes' private database, so to import your existing Boox notebooks as editable notes:\n\n" +
-                                    "1. In Boox Notes, open Menu → Backup & Restore → Local Backup (creates a .note archive in /note/backup/local/ containing ALL your notes).\n" +
-                                    "2. Or open any notebook in Boox Notes → Share/Export → Export as .note (or PDF).\n" +
-                                    "3. Come back here and tap \"Scan Device Boox Folder\" or \"Pick Boox .note File\"!",
-                            )
-                            .setPositiveButton("Got it", null)
-                            .show()
-                    }
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Import Existing Boox Notes",
+            subtitle = "Bring editable strokes from Boox Notes into InkCraft",
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(
+                    title = "Scan Device Boox Folder",
+                    subtitle = "Searches /note & /note/backup/local automatically",
+                ) { requestScanDeviceBooxFolder() },
+                EditorialSheetHelper.SheetAction(
+                    title = "Pick Boox .note or PDF File",
+                    subtitle = "Choose a file manually using the Android file picker",
+                ) { booxNotePickerLauncher.launch(arrayOf("*/*")) },
+                EditorialSheetHelper.SheetAction(
+                    title = "How to Export from Boox Notes App",
+                    subtitle = "Step-by-step instructions",
+                ) {
+                    EditorialSheetHelper.buildConfirmSheetDialog(
+                        activity = this,
+                        title = "Importing from Boox Notes",
+                        message = "Android isolates Boox Notes' private database, so to import your existing Boox notebooks as editable notes:\n\n" +
+                            "1. In Boox Notes, open Menu → Backup & Restore → Local Backup (creates a .note archive in /note/backup/local/ containing ALL your notes).\n" +
+                            "2. Or open any notebook in Boox Notes → Share/Export → Export as .note (or PDF).\n" +
+                            "3. Return here and tap \"Scan Device Boox Folder\" or \"Pick Boox .note File\".",
+                        confirmText = "Got it",
+                        cancelText = "Close",
+                    ) {}.show()
+                },
+            ),
+            closeText = "Cancel",
+        ).show()
     }
 
     private fun requestScanDeviceBooxFolder() {
@@ -469,31 +733,32 @@ class LibraryActivity : AppCompatActivity() {
             mainHandler.post {
                 setStatusBanner(null)
                 if (found.isEmpty()) {
-                    AlertDialog.Builder(this)
-                        .setTitle("No Boox .note Files Found")
-                        .setMessage(
-                            "No .note files or Boox PDFs were found in /note or /note/backup/local.\n\n" +
-                                "Tip: Open Boox Notes → Options → Backup & Restore → Local Backup, then scan again or pick the file manually.",
-                        )
-                        .setPositiveButton("Pick File Manually") { _, _ ->
-                            booxNotePickerLauncher.launch(arrayOf("*/*"))
-                        }
-                        .setNegativeButton("Close", null)
-                        .show()
+                    EditorialSheetHelper.buildConfirmSheetDialog(
+                        activity = this,
+                        title = "No Boox .note Files Found",
+                        message = "No .note files or Boox PDFs were found in /note or /note/backup/local.\n\n" +
+                            "Tip: Open Boox Notes → Options → Backup & Restore → Local Backup, then scan again or pick the file manually.",
+                        confirmText = "Pick File Manually",
+                        cancelText = "Close",
+                    ) {
+                        booxNotePickerLauncher.launch(arrayOf("*/*"))
+                    }.show()
                 } else {
-                    val labels = found.map { it.displayLabel }.toTypedArray()
-                    AlertDialog.Builder(this)
-                        .setTitle("Found ${found.size} Boox Note File(s)")
-                        .setItems(labels) { _, which ->
-                            val item = found[which]
-                            if (item.isNoteArchive) {
-                                importBooxNoteFile(item.file)
-                            } else {
-                                importPdfFile(item.file)
-                            }
+                    val actions = found.map { item ->
+                        EditorialSheetHelper.SheetAction(
+                            title = item.displayLabel,
+                            badge = if (item.isNoteArchive) ".NOTE" else "PDF",
+                        ) {
+                            if (item.isNoteArchive) importBooxNoteFile(item.file) else importPdfFile(item.file)
                         }
-                        .setNegativeButton("Cancel", null)
-                        .show()
+                    }
+                    EditorialSheetHelper.buildActionSheetDialog(
+                        activity = this,
+                        title = "Found ${found.size} Boox File(s)",
+                        subtitle = "Tap any file to import into your library",
+                        actions = actions,
+                        closeText = "Cancel",
+                    ).show()
                 }
             }
         }
@@ -598,88 +863,92 @@ class LibraryActivity : AppCompatActivity() {
     // ---- Folders & Notebooks CRUD + Paper Editorial Sheets ----
 
     private fun showCreateFolderDialog() {
-        val input = EditText(this).apply {
-            hint = "Folder name"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
-        }
-        AlertDialog.Builder(this)
-            .setTitle("New Folder")
-            .setView(wrapDialogPadding(input))
-            .setPositiveButton("Create") { _, _ ->
-                val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
-                    repository.createFolder(name)
-                    reloadData()
-                }
+        EditorialSheetHelper.buildInputSheetDialog(
+            activity = this,
+            title = "New Folder",
+            subtitle = "Organize notebooks by course, subject, or project",
+            hint = "Folder name",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS,
+            confirmText = "Create",
+        ) { raw ->
+            val name = raw.trim()
+            if (name.isNotEmpty()) {
+                repository.createFolder(name)
+                reloadData()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.show()
     }
 
     private fun showFolderMenu(folder: FolderRecord) {
-        val actions = arrayOf("Open Folder", "Rename", "Delete")
-        AlertDialog.Builder(this)
-            .setTitle(folder.name)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> openFolder(folder)
-                    1 -> showRenameFolderDialog(folder)
-                    2 -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("Delete Folder")
-                            .setMessage("Delete \"${folder.name}\"? Notebooks inside will move to Library.")
-                            .setPositiveButton("Delete") { _, _ ->
-                                repository.deleteFolder(folder.id)
-                                if (activeFolder?.id == folder.id) activeFolder = null
-                                reloadData()
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    }
-                }
-            }
-            .show()
+        val countWord = if (folder.notebookCount == 1) "1 notebook" else "${folder.notebookCount} notebooks"
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = folder.name,
+            subtitle = "Folder  •  $countWord",
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(title = "Open Folder") { openFolder(folder) },
+                EditorialSheetHelper.SheetAction(title = "Rename Folder") { showRenameFolderDialog(folder) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Move to Trash",
+                    subtitle = "Kept in Trash for ${NoteRepository.TRASH_RETENTION_DAYS} days",
+                    destructive = true,
+                ) {
+                    EditorialSheetHelper.buildConfirmSheetDialog(
+                        activity = this,
+                        title = "Move Folder to Trash",
+                        message = "Move \"${folder.name}\" and its $countWord to Trash? You can restore them anytime within ${NoteRepository.TRASH_RETENTION_DAYS} days.",
+                        confirmText = "Move to Trash",
+                    ) {
+                        repository.deleteFolder(folder.id)
+                        if (activeFolder?.id == folder.id) activeFolder = null
+                        reloadData()
+                        Toast.makeText(this, "Moved \"${folder.name}\" to Trash", Toast.LENGTH_SHORT).show()
+                    }.show()
+                },
+            ),
+            closeText = "Close",
+        ).show()
     }
 
     private fun showRenameFolderDialog(folder: FolderRecord) {
-        val input = EditText(this).apply {
-            setText(folder.name)
-            setSelection(folder.name.length)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Rename Folder")
-            .setView(wrapDialogPadding(input))
-            .setPositiveButton("Save") { _, _ ->
-                repository.renameFolder(folder.id, input.text.toString())
+        EditorialSheetHelper.buildInputSheetDialog(
+            activity = this,
+            title = "Rename Folder",
+            initialText = folder.name,
+            hint = "Folder name",
+            confirmText = "Save",
+        ) { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) {
+                repository.renameFolder(folder.id, trimmed)
                 reloadData()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.show()
     }
 
     private fun showCreateNotebookDialog() {
         var chosenTemplate = AppUiPrefs.getDefaultTemplate(this)
-        var chosenScrollMode = com.inkcraft.onyx.model.NotebookScrollMode.PAGED
+        var chosenScrollMode = NotebookScrollMode.PAGED
         val sheetBinding = DialogNewNotebookBinding.inflate(layoutInflater)
-        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 540)
+        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 560)
 
         fun syncFlowSegments() {
             EditorialSheetHelper.styleSegment(
                 sheetBinding.segFlowPaged,
-                chosenScrollMode == com.inkcraft.onyx.model.NotebookScrollMode.PAGED,
+                chosenScrollMode == NotebookScrollMode.PAGED,
             )
             EditorialSheetHelper.styleSegment(
                 sheetBinding.segFlowContinuous,
-                chosenScrollMode == com.inkcraft.onyx.model.NotebookScrollMode.CONTINUOUS,
+                chosenScrollMode == NotebookScrollMode.CONTINUOUS,
             )
         }
         sheetBinding.segFlowPaged.setOnClickListener {
-            chosenScrollMode = com.inkcraft.onyx.model.NotebookScrollMode.PAGED
+            chosenScrollMode = NotebookScrollMode.PAGED
             syncFlowSegments()
             EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
         }
         sheetBinding.segFlowContinuous.setOnClickListener {
-            chosenScrollMode = com.inkcraft.onyx.model.NotebookScrollMode.CONTINUOUS
+            chosenScrollMode = NotebookScrollMode.CONTINUOUS
             syncFlowSegments()
             EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
         }
@@ -706,37 +975,51 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun showNotebookMenu(notebook: NotebookRecord) {
-        val options = arrayOf("Open", "Export to PDF", "Rename", "Move to Folder", "Delete")
-        AlertDialog.Builder(this)
-            .setTitle(notebook.title)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> openNotebook(notebook)
-                    1 -> exportNotebookPdfFromLibrary(notebook)
-                    2 -> showRenameNotebookDialog(notebook)
-                    3 -> showMoveNotebookDialog(notebook)
-                    4 -> {
-                        AlertDialog.Builder(this)
-                            .setTitle("Delete Notebook")
-                            .setMessage("Permanently delete \"${notebook.title}\" and all its pages?")
-                            .setPositiveButton("Delete") { _, _ ->
-                                repository.deleteNotebook(notebook.id)
-                                NotebookThumbnailCache.invalidateNotebook(this, notebook.id)
-                                reloadData()
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    }
-                }
-            }
-            .show()
+        val kind = if (notebook.isPdfNotebook) "PDF" else notebook.defaultTemplate.label
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = notebook.title,
+            subtitle = "$kind  •  ${notebook.pageCount} page(s)  •  ${notebook.scrollMode.label}",
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(title = "Open Notebook") { openNotebook(notebook) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Share PDF via QR Code",
+                    subtitle = "100% private local Wi-Fi download to phone or laptop",
+                    badge = "QR",
+                ) { exportNotebookPdfViaQr(notebook) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Export / Save PDF",
+                    subtitle = "Save to device, default folder, or Quick Share",
+                ) { exportNotebookPdfFromLibrary(notebook) },
+                EditorialSheetHelper.SheetAction(title = "Rename Notebook") { showRenameNotebookDialog(notebook) },
+                EditorialSheetHelper.SheetAction(title = "Move to Folder") { showMoveNotebookDialog(notebook) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Move to Trash",
+                    subtitle = "Recoverable for ${NoteRepository.TRASH_RETENTION_DAYS} days",
+                    destructive = true,
+                ) {
+                    EditorialSheetHelper.buildConfirmSheetDialog(
+                        activity = this,
+                        title = "Move Notebook to Trash",
+                        message = "Move \"${notebook.title}\" to Trash? You can restore it anytime within ${NoteRepository.TRASH_RETENTION_DAYS} days.",
+                        confirmText = "Move to Trash",
+                    ) {
+                        repository.deleteNotebook(notebook.id)
+                        NotebookThumbnailCache.invalidateNotebook(this, notebook.id)
+                        reloadData()
+                        Toast.makeText(this, "Moved \"${notebook.title}\" to Trash", Toast.LENGTH_SHORT).show()
+                    }.show()
+                },
+            ),
+            closeText = "Close",
+        ).show()
     }
 
-    // ---- Paper Editorial Storage & Export Locations Sheet ----
+    // ---- Paper Editorial Storage, Display, Full Backup (.zip) & Updates Sheet ----
 
     private fun showStorageSettingsDialog() {
         val sheetBinding = DialogStorageSettingsBinding.inflate(layoutInflater)
-        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 540)
+        val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 580)
 
         fun syncSheetState() {
             val hasCustomNb = StorageSettings.getNotebookFolderUri(this) != null
@@ -749,6 +1032,7 @@ class LibraryActivity : AppCompatActivity() {
             sheetBinding.storageSyncActionsRow.visibility = if (hasCustomNb) View.VISIBLE else View.GONE
             sheetBinding.btnResetStorage.visibility = if (hasCustomNb || hasCustomPdf) View.VISIBLE else View.GONE
             sheetBinding.sectionLibraryPrefs.visibility = View.VISIBLE
+            sheetBinding.sectionLibraryBackup.visibility = View.VISIBLE
             val scale = AppUiPrefs.getUiScale(this)
             EditorialSheetHelper.styleSegment(sheetBinding.segUiStandard, scale == AppUiPrefs.UiScale.COMPACT)
             EditorialSheetHelper.styleSegment(sheetBinding.segUiLarge, scale == AppUiPrefs.UiScale.LARGE)
@@ -825,9 +1109,76 @@ class LibraryActivity : AppCompatActivity() {
             dialog.dismiss()
             manualCheckGitHubUpdates()
         }
+        sheetBinding.btnExportZipBackup.setOnClickListener {
+            dialog.dismiss()
+            val stamp = backupDateFormat.format(Date())
+            exportZipBackupLauncher.launch("InkCraft-Backup-$stamp.zip")
+        }
+        sheetBinding.btnRestoreZipBackup.setOnClickListener {
+            dialog.dismiss()
+            restoreZipBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+        }
 
         syncSheetState()
         dialog.show()
+    }
+
+    // ---- Full Library ZIP Backup & Restore ----
+
+    private fun exportFullZipBackup(destUri: Uri) {
+        setStatusBanner("Creating full library .zip backup...")
+        ioExecutor.execute {
+            try {
+                val stats = LibraryBackupManager.exportFullBackupToUri(this, repository, destUri)
+                mainHandler.post {
+                    setStatusBanner(null)
+                    Toast.makeText(
+                        this,
+                        "Backup saved (${stats.notebookCount} notes, ${stats.folderCount} folders, ${stats.mediaFileCount} media files)",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                mainHandler.post {
+                    setStatusBanner(null)
+                    Toast.makeText(this, "Backup failed: ${t.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun confirmAndRestoreZipBackup(sourceUri: Uri) {
+        val fileName = queryDisplayName(sourceUri) ?: "selected backup"
+        EditorialSheetHelper.buildConfirmSheetDialog(
+            activity = this,
+            title = "Restore Full Backup",
+            message = "Restore library from \"$fileName\"?\n\nThis replaces your current library with all notebooks, folders, images, and PDFs stored inside the backup archive.",
+            confirmText = "Restore Backup",
+        ) {
+            setStatusBanner("Validating & restoring \"$fileName\"...")
+            ioExecutor.execute {
+                try {
+                    val stats = LibraryBackupManager.restoreFullBackupFromUri(this, repository, sourceUri)
+                    mainHandler.post {
+                        setStatusBanner(null)
+                        activeFolder = null
+                        reloadData()
+                        Toast.makeText(
+                            this,
+                            "Restored ${stats.notebookCount} notebook(s) & ${stats.folderCount} folder(s)!",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    mainHandler.post {
+                        setStatusBanner(null)
+                        Toast.makeText(this, "Restore failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }.show()
     }
 
     // ---- GitHub Releases In-App Self-Updater ----
@@ -887,14 +1238,15 @@ class LibraryActivity : AppCompatActivity() {
             ""
         }
         val notes = release.releaseNotes.ifBlank { "New signed APK release ready to install." }
-        AlertDialog.Builder(this)
-            .setTitle("Update Available: v${release.versionName}$sizeMb")
-            .setMessage("Installed: v${BuildConfig.VERSION_NAME}\nLatest: v${release.versionName}\n\n$notes")
-            .setPositiveButton("Download & Install") { _, _ ->
-                downloadAndInstallUpdate(release)
-            }
-            .setNegativeButton("Later", null)
-            .show()
+        EditorialSheetHelper.buildConfirmSheetDialog(
+            activity = this,
+            title = "Update Available: v${release.versionName}$sizeMb",
+            message = "Installed: v${BuildConfig.VERSION_NAME}\nLatest: v${release.versionName}\n\n$notes",
+            confirmText = "Download & Install",
+            cancelText = "Later",
+        ) {
+            downloadAndInstallUpdate(release)
+        }.show()
     }
 
     private fun downloadAndInstallUpdate(release: AppUpdateManager.ReleaseInfo) {
@@ -934,22 +1286,19 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun showEditGitHubRepoDialog(onUpdated: () -> Unit) {
         val current = AppUpdateManager.getConfiguredRepo(this)
-        val input = EditText(this).apply {
-            hint = "owner/repo (e.g. theunseen357/inkcraft)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(current)
-            setSelection(current.length)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("GitHub Update Repository")
-            .setView(wrapDialogPadding(input))
-            .setPositiveButton("Save") { _, _ ->
-                val saved = AppUpdateManager.setConfiguredRepo(this, input.text.toString())
-                Toast.makeText(this, "Update repo set to $saved", Toast.LENGTH_SHORT).show()
-                onUpdated()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        EditorialSheetHelper.buildInputSheetDialog(
+            activity = this,
+            title = "GitHub Update Repository",
+            subtitle = "Format: owner/repo",
+            initialText = current,
+            hint = "theunseen357/inkcraft",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            confirmText = "Save",
+        ) { raw ->
+            val saved = AppUpdateManager.setConfiguredRepo(this, raw)
+            Toast.makeText(this, "Update repo set to $saved", Toast.LENGTH_SHORT).show()
+            onUpdated()
+        }.show()
     }
 
     private fun onNotebookFolderSelected() {
@@ -960,27 +1309,38 @@ class LibraryActivity : AppCompatActivity() {
             mainHandler.post {
                 setStatusBanner(null)
                 if (existingCount > 0) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Existing Backups Found")
-                        .setMessage("Found $existingCount InkCraft notebook file(s) in $label.\n\nWould you like to restore them and sync all notebooks to this folder?")
-                        .setPositiveButton("Restore & Sync") { _, _ ->
-                            setStatusBanner("Restoring & syncing notebooks...")
-                            ioExecutor.execute {
-                                val restored = repository.restoreNotebooksFromCustomFolder()
-                                val synced = repository.syncAllNotebooksToCustomFolder()
-                                mainHandler.post {
-                                    setStatusBanner(null)
-                                    reloadData()
-                                    Toast.makeText(
-                                        this,
-                                        "Restored $restored & synced $synced notebook(s) in $label",
-                                        Toast.LENGTH_LONG,
-                                    ).show()
+                    EditorialSheetHelper.buildActionSheetDialog(
+                        activity = this,
+                        title = "Existing Backups Found",
+                        subtitle = "Found $existingCount InkCraft notebook file(s) in $label",
+                        actions = listOf(
+                            EditorialSheetHelper.SheetAction(
+                                title = "Restore & Sync All",
+                                subtitle = "Import notebooks from folder and sync current library",
+                                badge = "RECOMMENDED",
+                            ) {
+                                setStatusBanner("Restoring & syncing notebooks...")
+                                ioExecutor.execute {
+                                    val restored = repository.restoreNotebooksFromCustomFolder()
+                                    val synced = repository.syncAllNotebooksToCustomFolder()
+                                    mainHandler.post {
+                                        setStatusBanner(null)
+                                        reloadData()
+                                        Toast.makeText(
+                                            this,
+                                            "Restored $restored & synced $synced notebook(s) in $label",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
                                 }
-                            }
-                        }
-                        .setNegativeButton("Sync Current Only") { _, _ -> syncAllNotebooksNow() }
-                        .show()
+                            },
+                            EditorialSheetHelper.SheetAction(
+                                title = "Sync Current Library Only",
+                                subtitle = "Push existing notebooks to folder without importing",
+                            ) { syncAllNotebooksNow() },
+                        ),
+                        closeText = "Cancel",
+                    ).show()
                 } else {
                     syncAllNotebooksNow()
                 }
@@ -1019,35 +1379,74 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun exportNotebookPdfFromLibrary(notebook: NotebookRecord) {
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
-        val options = mutableListOf<String>()
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Share PDF via QR Code",
+            subtitle = "Private local Wi-Fi server — scan from phone or laptop",
+            badge = "QR",
+        ) { exportNotebookPdfViaQr(notebook) }
         if (defaultTree != null) {
-            options += "Save PDF to Default Folder (${StorageSettings.getPdfExportFolderLabel(this)})"
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Save PDF to Default Folder",
+                subtitle = StorageSettings.getPdfExportFolderLabel(this),
+            ) { exportNotebookPdfToDefaultFolder(notebook, defaultTree) }
         }
-        options += "Save PDF to Device..."
-        options += "Export & Share PDF"
-        options += if (defaultTree != null) "Change Default PDF Export Folder..." else "Set Default PDF Export Folder..."
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Save PDF to Device...",
+            subtitle = "Choose any folder or filename",
+        ) {
+            pendingExportNotebook = notebook
+            savePdfDocumentLauncher.launch("${notebook.title}.pdf")
+        }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Export & Share PDF",
+            subtitle = "Quick Share, email, messaging, or Drive",
+        ) { exportNotebookPdfAndShare(notebook) }
+        actions += EditorialSheetHelper.SheetAction(
+            title = if (defaultTree != null) "Change Default PDF Folder" else "Set Default PDF Folder",
+        ) { pickPdfExportFolderLauncher.launch(defaultTree) }
 
-        AlertDialog.Builder(this)
-            .setTitle("Export \"${notebook.title}\"")
-            .setItems(options.toTypedArray()) { _, which ->
-                when (val chosen = options[which]) {
-                    "Save PDF to Device..." -> {
-                        pendingExportNotebook = notebook
-                        savePdfDocumentLauncher.launch("${notebook.title}.pdf")
-                    }
-                    "Export & Share PDF" -> exportNotebookPdfAndShare(notebook)
-                    "Change Default PDF Export Folder...", "Set Default PDF Export Folder..." -> {
-                        pickPdfExportFolderLauncher.launch(defaultTree)
-                    }
-                    else -> {
-                        if (chosen.startsWith("Save PDF to Default Folder") && defaultTree != null) {
-                            exportNotebookPdfToDefaultFolder(notebook, defaultTree)
-                        }
-                    }
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Export \"${notebook.title}\"",
+            subtitle = "${notebook.pageCount} page(s)",
+            actions = actions,
+            closeText = "Cancel",
+        ).show()
+    }
+
+    private fun exportNotebookPdfViaQr(notebook: NotebookRecord) {
+        setStatusBanner("Preparing \"${notebook.title}.pdf\" for QR sharing...")
+        ioExecutor.execute {
+            try {
+                val file = NoteExporter.exportNotebookPdf(
+                    context = this,
+                    repository = repository,
+                    notebookId = notebook.id,
+                    notebookTitle = notebook.title,
+                    fallbackWidthPx = 1754,
+                    fallbackHeightPx = 2480,
+                )
+                mainHandler.post {
+                    setStatusBanner(null)
+                    if (isFinishing || isDestroyed || file == null) return@post
+                    activeQrSession?.close()
+                    val session = QrShareSheetHelper.buildQrPdfShareSession(
+                        activity = this,
+                        pdfFile = file,
+                        notebookTitle = notebook.title,
+                    ) { sharePdfFileSystemChooser(file) }
+                    activeQrSession = session
+                    session.dialog.show()
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                mainHandler.post {
+                    setStatusBanner(null)
+                    Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
     }
 
     private fun exportNotebookPdfToDefaultFolder(notebook: NotebookRecord, treeUri: Uri) {
@@ -1060,7 +1459,7 @@ class LibraryActivity : AppCompatActivity() {
                     repository = repository,
                     notebookId = notebook.id,
                     notebookTitle = notebook.title,
-                    fallbackWidthPx = 1860,
+                    fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                     treeUri = treeUri,
                 )
@@ -1087,7 +1486,7 @@ class LibraryActivity : AppCompatActivity() {
                     repository = repository,
                     notebookId = notebook.id,
                     notebookTitle = notebook.title,
-                    fallbackWidthPx = 1860,
+                    fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                     destinationUri = destUri,
                 )
@@ -1114,21 +1513,12 @@ class LibraryActivity : AppCompatActivity() {
                     repository = repository,
                     notebookId = notebook.id,
                     notebookTitle = notebook.title,
-                    fallbackWidthPx = 1860,
+                    fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                 )
                 mainHandler.post {
                     setStatusBanner(null)
-                    if (file != null) {
-                        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "application/pdf"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            putExtra(Intent.EXTRA_SUBJECT, file.name)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        startActivity(Intent.createChooser(intent, "Share ${file.name}"))
-                    }
+                    if (file != null) sharePdfFileSystemChooser(file)
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
@@ -1140,36 +1530,62 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun showRenameNotebookDialog(notebook: NotebookRecord) {
-        val input = EditText(this).apply {
-            setText(notebook.title)
-            setSelection(notebook.title.length)
+    private fun sharePdfFileSystemChooser(file: File) {
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Rename Notebook")
-            .setView(wrapDialogPadding(input))
-            .setPositiveButton("Save") { _, _ ->
-                repository.renameNotebook(notebook.id, input.text.toString())
+        startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+    }
+
+    private fun showRenameNotebookDialog(notebook: NotebookRecord) {
+        EditorialSheetHelper.buildInputSheetDialog(
+            activity = this,
+            title = "Rename Notebook",
+            initialText = notebook.title,
+            hint = "Notebook title",
+            confirmText = "Save",
+        ) { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) {
+                repository.renameNotebook(notebook.id, trimmed)
                 reloadData()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }.show()
     }
 
     private fun showMoveNotebookDialog(notebook: NotebookRecord) {
-        val names = mutableListOf("Library (Root)")
-        val ids = mutableListOf<String?>(null)
-        for (f in allFolders) {
-            names += f.name
-            ids += f.id
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Library (Root)",
+            selected = notebook.folderId == null,
+            badge = if (notebook.folderId == null) "CURRENT" else null,
+        ) {
+            repository.moveNotebookToFolder(notebook.id, null)
+            reloadData()
         }
-        AlertDialog.Builder(this)
-            .setTitle("Move to Folder")
-            .setItems(names.toTypedArray()) { _, idx ->
-                repository.moveNotebookToFolder(notebook.id, ids[idx])
+        for (f in allFolders) {
+            val isCurrent = notebook.folderId == f.id
+            actions += EditorialSheetHelper.SheetAction(
+                title = f.name,
+                subtitle = "${f.notebookCount} note(s)",
+                selected = isCurrent,
+                badge = if (isCurrent) "CURRENT" else null,
+            ) {
+                repository.moveNotebookToFolder(notebook.id, f.id)
                 reloadData()
             }
-            .show()
+        }
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Move to Folder",
+            subtitle = notebook.title,
+            actions = actions,
+            closeText = "Cancel",
+        ).show()
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -1180,35 +1596,44 @@ class LibraryActivity : AppCompatActivity() {
         }.getOrNull()
     }
 
-    private fun wrapDialogPadding(view: View): View {
-        val container = LinearLayout(this)
-        val pad = (20 * resources.displayMetrics.density).toInt()
-        container.setPadding(pad, pad / 2, pad, 0)
-        container.addView(
-            view,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-        return container
-    }
-
     private inner class LibraryGridAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
         override fun getItemViewType(position: Int): Int {
-            return when (entries[position]) {
-                is GridEntry.FolderEntry -> TYPE_FOLDER
-                is GridEntry.NotebookEntry -> TYPE_NOTEBOOK
+            val isFolder = entries[position] is GridEntry.FolderEntry
+            return when (currentViewMode) {
+                LibraryViewMode.LARGE_GRID -> if (isFolder) TYPE_FOLDER_LARGE else TYPE_NOTEBOOK_LARGE
+                LibraryViewMode.COMPACT_GRID -> if (isFolder) TYPE_FOLDER_COMPACT else TYPE_NOTEBOOK_COMPACT
+                LibraryViewMode.LIST -> if (isFolder) TYPE_FOLDER_ROW else TYPE_NOTEBOOK_ROW
             }
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val inflater = LayoutInflater.from(parent.context)
-            return if (viewType == TYPE_FOLDER) {
-                FolderVH(ItemFolderCardBinding.inflate(inflater, parent, false))
-            } else {
-                NotebookVH(ItemNotebookCardBinding.inflate(inflater, parent, false))
+            return when (viewType) {
+                TYPE_FOLDER_LARGE -> {
+                    val b = ItemFolderCardBinding.inflate(inflater, parent, false)
+                    FolderVH(b.root, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
+                }
+                TYPE_FOLDER_COMPACT -> {
+                    val b = ItemFolderCardCompactBinding.inflate(inflater, parent, false)
+                    FolderVH(b.root, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
+                }
+                TYPE_FOLDER_ROW -> {
+                    val b = ItemFolderRowBinding.inflate(inflater, parent, false)
+                    FolderVH(b.root, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
+                }
+                TYPE_NOTEBOOK_COMPACT -> {
+                    val b = ItemNotebookCardCompactBinding.inflate(inflater, parent, false)
+                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
+                }
+                TYPE_NOTEBOOK_ROW -> {
+                    val b = ItemNotebookRowBinding.inflate(inflater, parent, false)
+                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
+                }
+                else -> {
+                    val b = ItemNotebookCardBinding.inflate(inflater, parent, false)
+                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
+                }
             }
         }
 
@@ -1220,54 +1645,74 @@ class LibraryActivity : AppCompatActivity() {
                     val h = holder as FolderVH
                     val f = entry.folder
                     val countWord = if (f.notebookCount == 1) "1 note" else "${f.notebookCount} notes"
-                    h.binding.folderCountPill.text = countWord
-                    h.binding.folderTitle.text = f.name
-                    h.binding.folderSubtitle.text = "Folder  •  $countWord"
-                    h.binding.root.setOnClickListener { openFolder(f) }
-                    h.binding.folderMenuBtn.setOnClickListener { showFolderMenu(f) }
+                    h.countPill.text = countWord
+                    h.title.text = f.name
+                    h.subtitle.text = if (currentViewMode == LibraryViewMode.LIST) "Folder" else "Folder  •  $countWord"
+                    h.itemView.setOnClickListener { openFolder(f) }
+                    h.menuBtn.setOnClickListener { showFolderMenu(f) }
                 }
                 is GridEntry.NotebookEntry -> {
                     val h = holder as NotebookVH
                     val nb = entry.notebook
 
-                    h.binding.notebookTitle.text = nb.title
-                    h.binding.notebookPdfBadge.visibility = if (nb.isPdfNotebook) View.VISIBLE else View.GONE
-                    h.binding.notebookPageBadge.text = "${nb.pageCount}p"
+                    h.title.text = nb.title
+                    h.pdfBadge.visibility = if (nb.isPdfNotebook) View.VISIBLE else View.GONE
+                    h.pageBadge.text = if (nb.isContinuousScroll) "${nb.pageCount}p ∞" else "${nb.pageCount}p"
                     val kind = if (nb.isPdfNotebook) "PDF" else nb.defaultTemplate.label
-                    h.binding.notebookMeta.text = "$kind  •  ${dateFormat.format(Date(nb.updatedAt))}"
+                    h.meta.text = "$kind  •  ${dateFormat.format(Date(nb.updatedAt))}"
 
-                    h.binding.notebookCoverFrame.clipToOutline = true
+                    h.coverFrame.clipToOutline = true
                     val cacheKey = NotebookThumbnailCache.buildNotebookKey(nb)
-                    h.binding.notebookThumb.tag = cacheKey
+                    h.thumb.tag = cacheKey
                     val cached = NotebookThumbnailCache.getCached(cacheKey)
                     if (cached != null) {
-                        h.binding.notebookThumb.setImageBitmap(cached)
+                        h.thumb.setImageBitmap(cached)
                     } else {
-                        h.binding.notebookThumb.setImageDrawable(null)
-                        h.binding.notebookThumb.setBackgroundColor(Color.WHITE)
+                        h.thumb.setImageDrawable(null)
+                        h.thumb.setBackgroundColor(Color.WHITE)
                         NotebookThumbnailCache.loadNotebookCoverAsync(
                             context = this@LibraryActivity,
                             repository = repository,
                             notebook = nb,
                         ) { loadedKey, bmp ->
-                            if (h.binding.notebookThumb.tag == loadedKey && bmp != null && !bmp.isRecycled) {
-                                h.binding.notebookThumb.setImageBitmap(bmp)
+                            if (h.thumb.tag == loadedKey && bmp != null && !bmp.isRecycled) {
+                                h.thumb.setImageBitmap(bmp)
                             }
                         }
                     }
 
-                    h.binding.root.setOnClickListener { openNotebook(nb) }
-                    h.binding.notebookMenuBtn.setOnClickListener { showNotebookMenu(nb) }
+                    h.itemView.setOnClickListener { openNotebook(nb) }
+                    h.menuBtn.setOnClickListener { showNotebookMenu(nb) }
                 }
             }
         }
 
-        inner class FolderVH(val binding: ItemFolderCardBinding) : RecyclerView.ViewHolder(binding.root)
-        inner class NotebookVH(val binding: ItemNotebookCardBinding) : RecyclerView.ViewHolder(binding.root)
+        inner class FolderVH(
+            root: View,
+            val countPill: TextView,
+            val title: TextView,
+            val subtitle: TextView,
+            val menuBtn: ImageButton,
+        ) : RecyclerView.ViewHolder(root)
+
+        inner class NotebookVH(
+            root: View,
+            val coverFrame: FrameLayout,
+            val thumb: ImageView,
+            val pdfBadge: TextView,
+            val pageBadge: TextView,
+            val title: TextView,
+            val meta: TextView,
+            val menuBtn: ImageButton,
+        ) : RecyclerView.ViewHolder(root)
     }
 
     companion object {
-        private const val TYPE_FOLDER = 0
-        private const val TYPE_NOTEBOOK = 1
+        private const val TYPE_FOLDER_LARGE = 0
+        private const val TYPE_NOTEBOOK_LARGE = 1
+        private const val TYPE_FOLDER_COMPACT = 2
+        private const val TYPE_NOTEBOOK_COMPACT = 3
+        private const val TYPE_FOLDER_ROW = 4
+        private const val TYPE_NOTEBOOK_ROW = 5
     }
 }

@@ -25,7 +25,7 @@ import java.util.concurrent.Executors
  */
 class NoteRepository private constructor(private val appContext: Context) {
 
-    private val dbHelper = NoteDatabase(appContext)
+    private var dbHelper = NoteDatabase(appContext)
     private val syncExecutor = Executors.newSingleThreadExecutor()
 
     val pdfStorageDir: File
@@ -33,6 +33,86 @@ class NoteRepository private constructor(private val appContext: Context) {
 
     val imageStorageDir: File
         get() = File(appContext.filesDir, "images").apply { mkdirs() }
+
+    @Synchronized
+    fun getDatabaseFile(): File = appContext.getDatabasePath(NoteDatabase.DB_NAME)
+
+    @Synchronized
+    fun checkpointForBackup() {
+        runCatching {
+            dbHelper.writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+        }
+    }
+
+    @Synchronized
+    fun replaceAllDataFromStaging(
+        stagedDbFile: File,
+        stagedImagesDir: File,
+        stagedPdfsDir: File,
+    ) {
+        val dbFile = getDatabaseFile()
+        runCatching { dbHelper.close() }
+        runCatching { File("${dbFile.absolutePath}-wal").delete() }
+        runCatching { File("${dbFile.absolutePath}-shm").delete() }
+        dbFile.parentFile?.mkdirs()
+        stagedDbFile.copyTo(dbFile, overwrite = true)
+
+        // Replace embedded images & PDFs cleanly
+        imageStorageDir.listFiles()?.forEach { runCatching { it.delete() } }
+        stagedImagesDir.listFiles()?.forEach { f ->
+            if (f.isFile) f.copyTo(File(imageStorageDir, f.name), overwrite = true)
+        }
+        pdfStorageDir.listFiles()?.forEach { f ->
+            PdfPageRenderer.evictPdf(f.absolutePath)
+            runCatching { f.delete() }
+        }
+        stagedPdfsDir.listFiles()?.forEach { f ->
+            if (f.isFile) f.copyTo(File(pdfStorageDir, f.name), overwrite = true)
+        }
+
+        // Reopen database & rebase any restored file paths to this device's filesDir
+        dbHelper = NoteDatabase(appContext)
+        rebaseRestoredMediaPaths()
+    }
+
+    private fun rebaseRestoredMediaPaths() {
+        val db = dbHelper.writableDatabase
+        val pdfUpdates = mutableListOf<Pair<String, String>>()
+        db.rawQuery("SELECT id, pdf_path FROM notebooks WHERE pdf_path IS NOT NULL", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val oldPath = c.getString(1) ?: continue
+                val rebased = File(pdfStorageDir, File(oldPath).name).absolutePath
+                if (rebased != oldPath && File(rebased).exists()) {
+                    pdfUpdates += id to rebased
+                }
+            }
+        }
+        val imgUpdates = mutableListOf<Pair<String, String>>()
+        db.rawQuery("SELECT id, file_path FROM page_images", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val oldPath = c.getString(1) ?: continue
+                val rebased = File(imageStorageDir, File(oldPath).name).absolutePath
+                if (rebased != oldPath && File(rebased).exists()) {
+                    imgUpdates += id to rebased
+                }
+            }
+        }
+        if (pdfUpdates.isEmpty() && imgUpdates.isEmpty()) return
+        db.beginTransaction()
+        try {
+            for ((id, path) in pdfUpdates) {
+                db.update("notebooks", ContentValues().apply { put("pdf_path", path) }, "id = ?", arrayOf(id))
+            }
+            for ((id, path) in imgUpdates) {
+                db.update("page_images", ContentValues().apply { put("file_path", path) }, "id = ?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
 
     @Synchronized
     fun ensureStarterNotebook(): NotebookRecord {
@@ -51,8 +131,9 @@ class NoteRepository private constructor(private val appContext: Context) {
         dbHelper.readableDatabase.rawQuery(
             """
             SELECT f.id, f.name, f.created_at,
-                   (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id) AS nb_count
+                   (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id AND n.deleted_at = 0) AS nb_count
             FROM folders f
+            WHERE f.deleted_at = 0
             ORDER BY f.name COLLATE NOCASE ASC
             """.trimIndent(),
             null,
@@ -63,6 +144,34 @@ class NoteRepository private constructor(private val appContext: Context) {
                     name = c.getString(1),
                     createdAt = c.getLong(2),
                     notebookCount = c.getInt(3),
+                    deletedAt = 0L,
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun listTrashedFolders(): List<FolderRecord> {
+        val out = mutableListOf<FolderRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT f.id, f.name, f.created_at,
+                   (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id) AS nb_count,
+                   f.deleted_at
+            FROM folders f
+            WHERE f.deleted_at > 0
+            ORDER BY f.deleted_at DESC
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += FolderRecord(
+                    id = c.getString(0),
+                    name = c.getString(1),
+                    createdAt = c.getLong(2),
+                    notebookCount = c.getInt(3),
+                    deletedAt = c.getLong(4),
                 )
             }
         }
@@ -100,8 +209,64 @@ class NoteRepository private constructor(private val appContext: Context) {
         )
     }
 
+    /** Moves a folder (and its active notebooks) to Trash for 30 days. */
     @Synchronized
     fun deleteFolder(folderId: String) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                "folders",
+                ContentValues().apply { put("deleted_at", now) },
+                "id = ?",
+                arrayOf(folderId),
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("deleted_at", now) },
+                "folder_id = ? AND deleted_at = 0",
+                arrayOf(folderId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun restoreFolder(folderId: String) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                "folders",
+                ContentValues().apply { put("deleted_at", 0L) },
+                "id = ?",
+                arrayOf(folderId),
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("deleted_at", 0L) },
+                "folder_id = ? AND deleted_at > 0",
+                arrayOf(folderId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun permanentlyDeleteFolder(folderId: String) {
+        val childIds = mutableListOf<String>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id FROM notebooks WHERE folder_id = ?",
+            arrayOf(folderId),
+        ).use { c ->
+            while (c.moveToNext()) childIds += c.getString(0)
+        }
+        childIds.forEach { permanentlyDeleteNotebook(it) }
         dbHelper.writableDatabase.delete("folders", "id = ?", arrayOf(folderId))
     }
 
@@ -114,6 +279,7 @@ class NoteRepository private constructor(private val appContext: Context) {
                    n.pdf_path,
                    n.scroll_mode
             FROM notebooks n
+            WHERE n.deleted_at = 0
             ORDER BY n.updated_at DESC
             """.trimIndent()
         } else {
@@ -123,7 +289,7 @@ class NoteRepository private constructor(private val appContext: Context) {
                    n.pdf_path,
                    n.scroll_mode
             FROM notebooks n
-            WHERE n.folder_id = ?
+            WHERE n.folder_id = ? AND n.deleted_at = 0
             ORDER BY n.updated_at DESC
             """.trimIndent()
         }
@@ -141,10 +307,57 @@ class NoteRepository private constructor(private val appContext: Context) {
                     pageCount = c.getInt(6).coerceAtLeast(1),
                     pdfPath = if (c.isNull(7)) null else c.getString(7),
                     scrollMode = NotebookScrollMode.fromId(if (c.isNull(8)) null else c.getString(8)),
+                    deletedAt = 0L,
                 )
             }
         }
         return out
+    }
+
+    @Synchronized
+    fun listTrashedNotebooks(): List<NotebookRecord> {
+        val out = mutableListOf<NotebookRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
+                   (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
+                   n.pdf_path,
+                   n.scroll_mode,
+                   n.deleted_at
+            FROM notebooks n
+            WHERE n.deleted_at > 0
+            ORDER BY n.deleted_at DESC
+            """.trimIndent(),
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += NotebookRecord(
+                    id = c.getString(0),
+                    folderId = if (c.isNull(1)) null else c.getString(1),
+                    title = c.getString(2),
+                    defaultTemplate = PageTemplate.fromId(c.getString(3)),
+                    createdAt = c.getLong(4),
+                    updatedAt = c.getLong(5),
+                    pageCount = c.getInt(6).coerceAtLeast(1),
+                    pdfPath = if (c.isNull(7)) null else c.getString(7),
+                    scrollMode = NotebookScrollMode.fromId(if (c.isNull(8)) null else c.getString(8)),
+                    deletedAt = c.getLong(9),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun countTrashedItems(): Int {
+        var total = 0
+        dbHelper.readableDatabase.rawQuery("SELECT COUNT(*) FROM notebooks WHERE deleted_at > 0", null).use { c ->
+            if (c.moveToFirst()) total += c.getInt(0)
+        }
+        dbHelper.readableDatabase.rawQuery("SELECT COUNT(*) FROM folders WHERE deleted_at > 0", null).use { c ->
+            if (c.moveToFirst()) total += c.getInt(0)
+        }
+        return total
     }
 
     @Synchronized
@@ -376,8 +589,44 @@ class NoteRepository private constructor(private val appContext: Context) {
         syncNotebookToCustomFolderAsync(notebookId)
     }
 
+    /** Moves a notebook to Trash (soft-delete, retained for 30 days). */
     @Synchronized
     fun deleteNotebook(notebookId: String) {
+        dbHelper.writableDatabase.update(
+            "notebooks",
+            ContentValues().apply { put("deleted_at", System.currentTimeMillis()) },
+            "id = ?",
+            arrayOf(notebookId),
+        )
+    }
+
+    @Synchronized
+    fun restoreNotebook(notebookId: String) {
+        val nb = getNotebook(notebookId)
+        // If parent folder is still trashed, restore notebook cleanly to Library root
+        val parentFolderTrashed = nb?.folderId?.let { fId ->
+            var trashed = false
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT deleted_at FROM folders WHERE id = ?",
+                arrayOf(fId),
+            ).use { c ->
+                if (c.moveToFirst()) trashed = c.getLong(0) > 0L
+            }
+            trashed
+        } ?: false
+        dbHelper.writableDatabase.update(
+            "notebooks",
+            ContentValues().apply {
+                put("deleted_at", 0L)
+                if (parentFolderTrashed) putNull("folder_id")
+            },
+            "id = ?",
+            arrayOf(notebookId),
+        )
+    }
+
+    @Synchronized
+    fun permanentlyDeleteNotebook(notebookId: String) {
         val nb = getNotebook(notebookId)
         val pages = listPages(notebookId)
         val imagePaths = pages.flatMap { listPageImages(it.id).map { img -> img.filePath } }
@@ -388,6 +637,34 @@ class NoteRepository private constructor(private val appContext: Context) {
         }
         imagePaths.forEach { path -> runCatching { File(path).delete() } }
         deleteNotebookFromCustomFolderAsync(notebookId)
+    }
+
+    @Synchronized
+    fun emptyTrash(): Int {
+        val trashedNbs = listTrashedNotebooks()
+        val trashedFolders = listTrashedFolders()
+        trashedNbs.forEach { permanentlyDeleteNotebook(it.id) }
+        trashedFolders.forEach { dbHelper.writableDatabase.delete("folders", "id = ?", arrayOf(it.id)) }
+        return trashedNbs.size + trashedFolders.size
+    }
+
+    @Synchronized
+    fun purgeExpiredTrash(nowMs: Long = System.currentTimeMillis()): Int {
+        val cutoff = nowMs - TRASH_RETENTION_MS
+        val expiredNbs = mutableListOf<String>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id FROM notebooks WHERE deleted_at > 0 AND deleted_at <= ?",
+            arrayOf(cutoff.toString()),
+        ).use { c ->
+            while (c.moveToNext()) expiredNbs += c.getString(0)
+        }
+        expiredNbs.forEach { permanentlyDeleteNotebook(it) }
+        val deletedFolders = dbHelper.writableDatabase.delete(
+            "folders",
+            "deleted_at > 0 AND deleted_at <= ?",
+            arrayOf(cutoff.toString()),
+        )
+        return expiredNbs.size + deletedFolders
     }
 
     @Synchronized
@@ -1210,6 +1487,9 @@ class NoteRepository private constructor(private val appContext: Context) {
     }
 
     companion object {
+        const val TRASH_RETENTION_DAYS = 30
+        const val TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24L * 60L * 60L * 1000L
+
         @Volatile
         private var instance: NoteRepository? = null
 

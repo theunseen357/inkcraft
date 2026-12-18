@@ -1,7 +1,10 @@
 package com.inkcraft.onyx.pen.request;
 
+import android.graphics.RectF;
+
 import androidx.annotation.NonNull;
 
+import com.inkcraft.onyx.model.ShapeLayerOrder;
 import com.inkcraft.onyx.pen.PenManager;
 import com.inkcraft.onyx.pen.data.InteractiveMode;
 import com.inkcraft.onyx.pen.shape.Shape;
@@ -36,7 +39,23 @@ public class AddShapeRequest extends BaseRequest {
         List<Shape> before = new ArrayList<>(penManager.getDrawShape());
         penManager.activeRenderMode(InteractiveMode.SCRIBBLE);
         penManager.getDrawShape().addAll(shapes);
-        penManager.renderShapesWithViewport(shapes);
+        RectF markerDirty = null;
+        for (Shape s : shapes) {
+            if (ShapeLayerOrder.isHighlighter(s) && s.getBoundingRect() != null) {
+                if (markerDirty == null) {
+                    markerDirty = new RectF(s.getBoundingRect());
+                } else {
+                    markerDirty.union(s.getBoundingRect());
+                }
+            }
+        }
+        if (markerDirty != null) {
+            // Re-composite just the highlighted strip so regular ink ALWAYS stays sharp ON TOP of highlighter!
+            markerDirty.inset(-28f, -28f);
+            penManager.redrawDirtyRegionToBitmap(markerDirty);
+        } else {
+            penManager.renderShapesWithViewport(shapes);
+        }
         penManager.recordHistoryBeforeMutation(before);
     }
 }

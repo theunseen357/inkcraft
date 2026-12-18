@@ -2,6 +2,8 @@ package com.inkcraft.onyx.data
 
 import android.content.Context
 import android.content.res.Configuration
+import com.inkcraft.onyx.model.LibrarySortOrder
+import com.inkcraft.onyx.model.LibraryViewMode
 import com.inkcraft.onyx.model.PageTemplate
 import kotlin.math.roundToInt
 
@@ -10,13 +12,16 @@ import kotlin.math.roundToInt
  *  - Configurable UI Scale (Compact 1.0x, Large 1.15x [default], Extra Large 1.28x)
  *    applied via Activity Configuration densityDpi without altering physical Application DPI
  *    used by PenManager/Shape mm-to-px calculations.
- *  - Default Paper Template for new notebooks (Blank, Ruled, Wide Ruled, Grid, Small Grid, Dot Grid, Cornell).
+ *  - Default Paper Template for new notebooks.
+ *  - Library Sort Order & View Mode (Large Grid / Compact Grid / List).
  */
 object AppUiPrefs {
 
     private const val PREFS_NAME = "inkcraft_ui_prefs"
     private const val KEY_UI_SCALE = "ui_scale_mode"
     private const val KEY_DEFAULT_TEMPLATE = "default_notebook_template"
+    private const val KEY_LIBRARY_SORT = "library_sort_order"
+    private const val KEY_LIBRARY_VIEW_MODE = "library_view_mode"
 
     enum class UiScale(val id: String, val label: String, val factor: Float) {
         COMPACT("compact", "Standard", 1.0f),
@@ -54,6 +59,32 @@ object AppUiPrefs {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_DEFAULT_TEMPLATE, template.id)
+            .apply()
+    }
+
+    fun getLibrarySortOrder(context: Context): LibrarySortOrder {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LIBRARY_SORT, LibrarySortOrder.MODIFIED_DESC.id)
+        return LibrarySortOrder.fromId(raw)
+    }
+
+    fun setLibrarySortOrder(context: Context, order: LibrarySortOrder) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LIBRARY_SORT, order.id)
+            .apply()
+    }
+
+    fun getLibraryViewMode(context: Context): LibraryViewMode {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LIBRARY_VIEW_MODE, LibraryViewMode.LARGE_GRID.id)
+        return LibraryViewMode.fromId(raw)
+    }
+
+    fun setLibraryViewMode(context: Context, mode: LibraryViewMode) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LIBRARY_VIEW_MODE, mode.id)
             .apply()
     }
 

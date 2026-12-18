@@ -212,7 +212,7 @@ object NoteExporter {
         ctx.viewPoint = Point(0, 0)
         ctx.isColorExport = colorExport
 
-        for (shape in shapes) {
+        for (shape in com.inkcraft.onyx.model.ShapeLayerOrder.orderedForRender(shapes)) {
             shape.isTransparent = false
             shape.render(ctx)
         }

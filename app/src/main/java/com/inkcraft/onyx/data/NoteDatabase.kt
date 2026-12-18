@@ -22,7 +22,8 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
             CREATE TABLE folders (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                deleted_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -36,7 +37,8 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
                 pdf_path TEXT,
                 scroll_mode TEXT NOT NULL DEFAULT 'paged',
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                deleted_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -69,6 +71,10 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 3) {
             runCatching { db.execSQL("ALTER TABLE notebooks ADD COLUMN scroll_mode TEXT NOT NULL DEFAULT 'paged'") }
             createPageTapesTable(db)
+        }
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE folders ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE notebooks ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0") }
         }
     }
 
@@ -109,7 +115,7 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     companion object {
-        private const val DB_NAME = "inkcraft_onyx.db"
-        private const val DB_VERSION = 3
+        const val DB_NAME = "inkcraft_onyx.db"
+        private const val DB_VERSION = 4
     }
 }
