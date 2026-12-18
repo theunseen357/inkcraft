@@ -40,10 +40,23 @@ public class DrawEraseInputHandler extends RawInputCallback {
 
         /**
          * Called LIVE while the stylus tip is still held motionless on screen for autoShapeHoldMs.
-         * Return true if a geometric shape was recognized & snapped immediately on screen.
+         * Return true if a geometric shape was recognized & interactive live adjustment started.
          */
         default boolean onTryLiveAutoShape(TouchPointList liveSnapshot) {
             return false;
+        }
+
+        /**
+         * Called while the user continues dragging the stylus tip AFTER live auto-shape snapped,
+         * allowing smooth real-time resizing / length & angle adjustment before lifting the pen.
+         */
+        default void onLiveAutoShapeMove(TouchPoint screenPoint) {
+        }
+
+        /**
+         * Called when the stylus lifts after live interactive shape adjustment, committing the final shape.
+         */
+        default void onFinishLiveAutoShape() {
         }
 
         /**
@@ -161,7 +174,11 @@ public class DrawEraseInputHandler extends RawInputCallback {
             onEraseMove(touchPoint);
             return;
         }
-        if (liveShapeSnappedThisStroke || touchPoint == null) {
+        if (touchPoint == null) {
+            return;
+        }
+        if (liveShapeSnappedThisStroke) {
+            shapeCommitCallback.onLiveAutoShapeMove(touchPoint);
             return;
         }
         synchronized (liveStrokeLock) {
@@ -206,20 +223,14 @@ public class DrawEraseInputHandler extends RawInputCallback {
             return;
         }
         if (liveShapeSnappedThisStroke) {
-            // Shape was already snapped & rendered live while holding — just re-arm hardware raw drawing!
+            // Finalize interactive hold-and-resize shape cleanly on pen-up!
             liveShapeSnappedThisStroke = false;
             drawingStrokeCommitted = true;
             pendingPenUpRefreshRect = null;
             synchronized (liveStrokeLock) {
                 liveStrokePoints.clear();
             }
-            penManager.createObservable()
-                    .map(pm -> {
-                        pm.setRawDrawingRenderEnabled(true);
-                        return pm;
-                    })
-                    .subscribe(pm -> {
-                    }, Throwable::printStackTrace);
+            shapeCommitCallback.onFinishLiveAutoShape();
             return;
         }
         boolean heldForShape = checkHeldForAutoShape(touchPointList);

@@ -34,6 +34,7 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
                 title TEXT NOT NULL,
                 default_template TEXT NOT NULL,
                 pdf_path TEXT,
+                scroll_mode TEXT NOT NULL DEFAULT 'paged',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -56,6 +57,7 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
         )
         db.execSQL("CREATE INDEX idx_pages_notebook ON pages(notebook_id, page_index)")
         createPageImagesTable(db)
+        createPageTapesTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -63,6 +65,10 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
             runCatching { db.execSQL("ALTER TABLE notebooks ADD COLUMN pdf_path TEXT") }
             runCatching { db.execSQL("ALTER TABLE pages ADD COLUMN pdf_page_index INTEGER NOT NULL DEFAULT -1") }
             createPageImagesTable(db)
+        }
+        if (oldVersion < 3) {
+            runCatching { db.execSQL("ALTER TABLE notebooks ADD COLUMN scroll_mode TEXT NOT NULL DEFAULT 'paged'") }
+            createPageTapesTable(db)
         }
     }
 
@@ -84,8 +90,26 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_page_images_page ON page_images(page_id, z_order)")
     }
 
+    private fun createPageTapesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS page_tapes (
+                id TEXT PRIMARY KEY,
+                page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                revealed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_page_tapes_page ON page_tapes(page_id, created_at)")
+    }
+
     companion object {
         private const val DB_NAME = "inkcraft_onyx.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

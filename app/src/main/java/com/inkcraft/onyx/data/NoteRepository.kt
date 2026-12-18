@@ -7,9 +7,11 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import com.inkcraft.onyx.model.FolderRecord
 import com.inkcraft.onyx.model.NotebookRecord
+import com.inkcraft.onyx.model.NotebookScrollMode
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
 import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.StudyTape
 import com.inkcraft.onyx.pen.shape.Shape
 import java.io.File
 import java.io.FileOutputStream
@@ -109,7 +111,8 @@ class NoteRepository private constructor(private val appContext: Context) {
             """
             SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
                    (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
-                   n.pdf_path
+                   n.pdf_path,
+                   n.scroll_mode
             FROM notebooks n
             ORDER BY n.updated_at DESC
             """.trimIndent()
@@ -117,7 +120,8 @@ class NoteRepository private constructor(private val appContext: Context) {
             """
             SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
                    (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
-                   n.pdf_path
+                   n.pdf_path,
+                   n.scroll_mode
             FROM notebooks n
             WHERE n.folder_id = ?
             ORDER BY n.updated_at DESC
@@ -136,6 +140,7 @@ class NoteRepository private constructor(private val appContext: Context) {
                     updatedAt = c.getLong(5),
                     pageCount = c.getInt(6).coerceAtLeast(1),
                     pdfPath = if (c.isNull(7)) null else c.getString(7),
+                    scrollMode = NotebookScrollMode.fromId(if (c.isNull(8)) null else c.getString(8)),
                 )
             }
         }
@@ -152,7 +157,8 @@ class NoteRepository private constructor(private val appContext: Context) {
         val sql = """
             SELECT n.id, n.folder_id, n.title, n.default_template, n.created_at, n.updated_at,
                    (SELECT COUNT(*) FROM pages p WHERE p.notebook_id = n.id) AS page_count,
-                   n.pdf_path
+                   n.pdf_path,
+                   n.scroll_mode
             FROM notebooks n
             WHERE n.id = ?
         """.trimIndent()
@@ -167,6 +173,7 @@ class NoteRepository private constructor(private val appContext: Context) {
                 updatedAt = c.getLong(5),
                 pageCount = c.getInt(6).coerceAtLeast(1),
                 pdfPath = if (c.isNull(7)) null else c.getString(7),
+                scrollMode = NotebookScrollMode.fromId(if (c.isNull(8)) null else c.getString(8)),
             )
         }
     }
@@ -176,6 +183,7 @@ class NoteRepository private constructor(private val appContext: Context) {
         title: String,
         folderId: String?,
         template: PageTemplate,
+        scrollMode: NotebookScrollMode = NotebookScrollMode.PAGED,
     ): NotebookRecord {
         val trimmed = title.trim().ifEmpty { "Untitled Notebook" }
         val now = System.currentTimeMillis()
@@ -190,6 +198,7 @@ class NoteRepository private constructor(private val appContext: Context) {
                 put("title", trimmed)
                 put("default_template", template.id)
                 putNull("pdf_path")
+                put("scroll_mode", scrollMode.id)
                 put("created_at", now)
                 put("updated_at", now)
             })
@@ -209,7 +218,20 @@ class NoteRepository private constructor(private val appContext: Context) {
             db.endTransaction()
         }
         syncNotebookToCustomFolderAsync(nbId)
-        return NotebookRecord(nbId, folderId, trimmed, template, now, now, 1, null)
+        return NotebookRecord(nbId, folderId, trimmed, template, now, now, 1, null, scrollMode)
+    }
+
+    @Synchronized
+    fun updateNotebookScrollMode(notebookId: String, scrollMode: NotebookScrollMode) {
+        dbHelper.writableDatabase.update(
+            "notebooks",
+            ContentValues().apply {
+                put("scroll_mode", scrollMode.id)
+                put("updated_at", System.currentTimeMillis())
+            },
+            "id = ?",
+            arrayOf(notebookId),
+        )
     }
 
     /**
@@ -827,6 +849,131 @@ class NoteRepository private constructor(private val appContext: Context) {
         }
         runCatching { File(image.filePath).delete() }
         syncNotebookToCustomFolderAsync(notebookId)
+    }
+
+    // ---- Study Tape Active-Recall Masking Strips ----
+
+    @Synchronized
+    fun listPageTapes(pageId: String): List<StudyTape> {
+        val out = mutableListOf<StudyTape>()
+        dbHelper.readableDatabase.rawQuery(
+            """
+            SELECT id, page_id, x, y, width, height, revealed, created_at
+            FROM page_tapes
+            WHERE page_id = ?
+            ORDER BY created_at ASC
+            """.trimIndent(),
+            arrayOf(pageId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += StudyTape(
+                    id = c.getString(0),
+                    pageId = c.getString(1),
+                    x = c.getFloat(2),
+                    y = c.getFloat(3),
+                    width = c.getFloat(4),
+                    height = c.getFloat(5),
+                    revealed = c.getInt(6) != 0,
+                    createdAt = c.getLong(7),
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun upsertPageTape(notebookId: String, tape: StudyTape) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict(
+                "page_tapes",
+                null,
+                ContentValues().apply {
+                    put("id", tape.id)
+                    put("page_id", tape.pageId)
+                    put("x", tape.x)
+                    put("y", tape.y)
+                    put("width", tape.width)
+                    put("height", tape.height)
+                    put("revealed", if (tape.revealed) 1 else 0)
+                    put("created_at", tape.createdAt)
+                },
+                android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun deletePageTape(notebookId: String, tapeId: String) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("page_tapes", "id = ?", arrayOf(tapeId))
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun deleteAllPageTapes(notebookId: String, pageId: String) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("page_tapes", "page_id = ?", arrayOf(pageId))
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun setAllPageTapesRevealed(notebookId: String, pageId: String, revealed: Boolean) {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.update(
+                "page_tapes",
+                ContentValues().apply { put("revealed", if (revealed) 1 else 0) },
+                "page_id = ?",
+                arrayOf(pageId),
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply { put("updated_at", now) },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     // ---- Custom Default Notebook Folder Sync & Restore (SAF) ----

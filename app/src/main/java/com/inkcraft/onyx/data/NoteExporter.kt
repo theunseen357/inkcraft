@@ -141,6 +141,7 @@ object NoteExporter {
             val pdfPage = pdf.startPage(pageInfo)
             val shapes = repository.loadPageShapes(page.id)
             val images = repository.listPageImages(page.id)
+            val tapes = repository.listPageTapes(page.id)
             val bitmap = renderPageBitmap(
                 w,
                 h,
@@ -149,6 +150,7 @@ object NoteExporter {
                 page.pdfPageIndex,
                 images,
                 shapes,
+                tapes = tapes,
             )
             try {
                 val scale = pdfW.toFloat() / w.toFloat()
@@ -173,8 +175,10 @@ object NoteExporter {
         images: List<PageImage>,
         shapes: List<Shape>,
         colorExport: Boolean = true,
+        tapes: List<com.inkcraft.onyx.model.StudyTape> = emptyList(),
     ): Bitmap {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bitmap.density = Bitmap.DENSITY_NONE
         val canvas = Canvas(bitmap)
 
         val drewPdf = if (!pdfPath.isNullOrBlank() && pdfPageIndex >= 0) {
@@ -211,6 +215,9 @@ object NoteExporter {
         for (shape in shapes) {
             shape.isTransparent = false
             shape.render(ctx)
+        }
+        if (tapes.isNotEmpty()) {
+            com.inkcraft.onyx.model.StudyTapeRenderer.drawStudyTapes(canvas, tapes, true)
         }
         return bitmap
     }

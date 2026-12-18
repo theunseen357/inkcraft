@@ -17,9 +17,12 @@ import androidx.annotation.Nullable;
 import androidx.annotation.WorkerThread;
 
 import com.inkcraft.onyx.data.PdfPageRenderer;
+import com.inkcraft.onyx.model.ContinuousPageMapper;
 import com.inkcraft.onyx.model.PageHistory;
 import com.inkcraft.onyx.model.PageImage;
 import com.inkcraft.onyx.model.PageTemplate;
+import com.inkcraft.onyx.model.StudyTape;
+import com.inkcraft.onyx.model.StudyTapeRenderer;
 import com.inkcraft.onyx.model.TemplateRenderer;
 import com.inkcraft.onyx.model.ViewportState;
 import com.inkcraft.onyx.pen.data.InteractiveMode;
@@ -82,9 +85,43 @@ public class PenManager {
     private volatile String currentPdfPath = null;
     private volatile int currentPdfPageIndex = -1;
     private final List<PageImage> pageImages = new ArrayList<>();
+    private final List<StudyTape> pageTapes = new ArrayList<>();
     private final Map<String, Bitmap> imageBitmapCache = new HashMap<>();
     private volatile ViewportState viewportState = ViewportState.Companion.getIDENTITY();
     private volatile PageStateListener pageStateListener;
+
+    // Continuous A4 Infinite Vertical Scroll mode (bottom/main notebook)
+    public static final class ContinuousPageMeta {
+        @NonNull
+        public final String pageId;
+        public final int pageIndex;
+        @NonNull
+        public PageTemplate template;
+        @Nullable
+        public final String pdfPath;
+        public final int pdfPageIndex;
+
+        public ContinuousPageMeta(
+                @NonNull String pageId,
+                int pageIndex,
+                @NonNull PageTemplate template,
+                @Nullable String pdfPath,
+                int pdfPageIndex) {
+            this.pageId = pageId;
+            this.pageIndex = pageIndex;
+            this.template = template;
+            this.pdfPath = pdfPath;
+            this.pdfPageIndex = pdfPageIndex;
+        }
+    }
+
+    private volatile boolean continuousModeEnabled = false;
+    private volatile int continuousA4HeightPx = 0;
+    private final List<ContinuousPageMeta> continuousPages = new ArrayList<>();
+    private final Paint pageBreakLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pageBreakPillBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pageBreakPillBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pageBreakTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     // Unified Single-SurfaceView Dual-Pane 50/50 Split Screen state (0ms hardware ink in BOTH halves!)
     private static final int SPLIT_DIVIDER_HALF_PX = 2;
@@ -97,6 +134,7 @@ public class PenManager {
     private volatile String splitPdfPath = null;
     private volatile int splitPdfPageIndex = -1;
     private final List<PageImage> splitPageImages = new ArrayList<>();
+    private final List<StudyTape> splitPageTapes = new ArrayList<>();
     private volatile ViewportState splitViewportState = ViewportState.Companion.getIDENTITY();
     private volatile PageStateListener splitPageStateListener;
     private final Paint splitDividerPaint = new Paint();
@@ -129,6 +167,19 @@ public class PenManager {
         lassoDragHandleStroke.setStrokeWidth(2.5f);
         splitDividerPaint.setColor(Color.BLACK);
         splitDividerPaint.setStyle(Paint.Style.FILL);
+        pageBreakLinePaint.setColor(0xFF444444);
+        pageBreakLinePaint.setStyle(Paint.Style.STROKE);
+        pageBreakLinePaint.setStrokeWidth(2.4f);
+        pageBreakLinePaint.setPathEffect(new android.graphics.DashPathEffect(new float[]{14f, 10f}, 0f));
+        pageBreakPillBgPaint.setColor(Color.WHITE);
+        pageBreakPillBgPaint.setStyle(Paint.Style.FILL);
+        pageBreakPillBorderPaint.setColor(0xFF555555);
+        pageBreakPillBorderPaint.setStyle(Paint.Style.STROKE);
+        pageBreakPillBorderPaint.setStrokeWidth(1.8f);
+        pageBreakTextPaint.setColor(Color.BLACK);
+        pageBreakTextPaint.setTextSize(26f);
+        pageBreakTextPaint.setFakeBoldText(true);
+        pageBreakTextPaint.setTextAlign(Paint.Align.CENTER);
     }
 
     public void setPageStateListener(PageStateListener listener) {
@@ -222,6 +273,38 @@ public class PenManager {
         return Math.max(fallbackHeight, logicalPageHeightPx);
     }
 
+    public boolean isContinuousModeEnabled() {
+        return continuousModeEnabled;
+    }
+
+    public int getContinuousA4PageHeight() {
+        if (continuousA4HeightPx > 0) {
+            return continuousA4HeightPx;
+        }
+        int h = getCanvasHeight();
+        return h > 0 ? h : 2480;
+    }
+
+    public int getContinuousPageCount() {
+        synchronized (continuousPages) {
+            return continuousPages.size();
+        }
+    }
+
+    /**
+     * Total scrollable content height in page-space pixels for the requested pane.
+     * In Continuous A4 Scroll mode, spans ALL A4 pages stacked vertically.
+     */
+    public int getTotalContentHeight(boolean topPane) {
+        if (!topPane && continuousModeEnabled) {
+            int count = getContinuousPageCount();
+            if (count > 0) {
+                return count * getContinuousA4PageHeight();
+            }
+        }
+        return getLogicalPageHeight(getCanvasHeight());
+    }
+
     public ViewportState getViewportState() {
         return viewportState;
     }
@@ -309,6 +392,29 @@ public class PenManager {
         synchronized (splitPageImages) {
             return new ArrayList<>(splitPageImages);
         }
+    }
+
+    public List<StudyTape> getPageTapesSnapshot(boolean topPane) {
+        List<StudyTape> src = (splitModeEnabled && topPane) ? splitPageTapes : pageTapes;
+        synchronized (src) {
+            return new ArrayList<>(src);
+        }
+    }
+
+    @WorkerThread
+    public void updatePageTapesAndRender(boolean topPane, @Nullable List<StudyTape> tapes) {
+        boolean targetTop = splitModeEnabled && topPane;
+        List<StudyTape> dst = targetTop ? splitPageTapes : pageTapes;
+        synchronized (dst) {
+            dst.clear();
+            if (tapes != null) {
+                dst.addAll(tapes);
+            }
+        }
+        setRawDrawingRenderEnabled(false);
+        getRenderContext().eraseArgs = null;
+        redrawAllShapesToBitmap();
+        renderToScreen();
     }
 
     public List<PageImage> getPaneImagesSnapshot(boolean topPane) {
@@ -530,13 +636,20 @@ public class PenManager {
         }
         SurfaceView sv = getSurfaceView();
         Rect limitRect = new Rect(0, 0, sv.getWidth(), sv.getHeight());
+        int[] svLoc = new int[2];
+        int[] vLoc = new int[2];
+        sv.getLocationInWindow(svLoc);
         List<Rect> excludeRectList = new ArrayList<>();
         if (overlayViews != null) {
             for (View v : overlayViews) {
-                if (v != null && v.getVisibility() == View.VISIBLE) {
-                    Rect r = ViewUtils.relativelyParentRect(v);
-                    if (r != null && !r.isEmpty()) {
-                        excludeRectList.add(r);
+                if (v != null && v.getVisibility() == View.VISIBLE && v.getWidth() > 0 && v.getHeight() > 0) {
+                    v.getLocationInWindow(vLoc);
+                    int l = Math.max(0, vLoc[0] - svLoc[0]);
+                    int t = Math.max(0, vLoc[1] - svLoc[1]);
+                    int r = Math.min(sv.getWidth(), l + v.getWidth());
+                    int b = Math.min(sv.getHeight(), t + v.getHeight());
+                    if (r > l && b > t) {
+                        excludeRectList.add(new Rect(l, t, r, b));
                     }
                 }
             }
@@ -561,6 +674,7 @@ public class PenManager {
         }
         setRawDrawingRenderEnabled(false);
         Bitmap baseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        baseBmp.setDensity(Bitmap.DENSITY_NONE);
         try {
             Canvas baseCanvas = new Canvas(baseBmp);
             boolean activeTop = isActiveInputOnTopPane();
@@ -572,22 +686,26 @@ public class PenManager {
                 if (!otherShapes.isEmpty()) {
                     renderShapesIntoPaneCanvas(baseBmp, baseCanvas, otherTop, otherShapes);
                 }
+                drawPaneStudyTapes(baseCanvas, otherTop, w, h);
                 // Draw the ACTIVE pane WITHOUT the selected items
                 drawPaneBackgroundAndImages(baseCanvas, activeTop, w, h, null, unselectedImages);
                 if (!unselectedShapes.isEmpty()) {
                     renderShapesIntoPaneCanvas(baseBmp, baseCanvas, activeTop, unselectedShapes);
                 }
+                drawPaneStudyTapes(baseCanvas, activeTop, w, h);
                 drawSplitDividerLine(baseCanvas, w);
             } else {
                 drawPaneBackgroundAndImages(baseCanvas, false, w, h, null, unselectedImages);
                 if (!unselectedShapes.isEmpty()) {
                     renderShapesIntoPaneCanvas(baseBmp, baseCanvas, false, unselectedShapes);
                 }
+                drawPaneStudyTapes(baseCanvas, false, w, h);
             }
             Canvas svCanvas = CanvasUtils.lockHardwareCanvas(sv.getHolder(), null);
             if (svCanvas != null) {
                 try {
-                    svCanvas.drawBitmap(baseBmp, 0f, 0f, null);
+                    Rect full = new Rect(0, 0, baseBmp.getWidth(), baseBmp.getHeight());
+                    svCanvas.drawBitmap(baseBmp, full, full, null);
                 } finally {
                     EpdController.enablePost(sv, 1);
                     CanvasUtils.unlockCanvasAndPost(sv, svCanvas);
@@ -623,6 +741,7 @@ public class PenManager {
 
         // 1. Pre-render clean background WITH selected strokes/images lifted off it
         Bitmap baseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        baseBmp.setDensity(Bitmap.DENSITY_NONE);
         Canvas baseCanvas = new Canvas(baseBmp);
         drawBackgroundAndSpecificImages(baseCanvas, w, h, unselectedImages);
         if (!unselectedShapes.isEmpty()) {
@@ -947,21 +1066,27 @@ public class PenManager {
         public final Rect paneRect;
         public final int fullPageWidth;
         public final int fullPageHeight;
+        public final float snapshotOriginY;
 
-        public PanSnapshot(@NonNull Bitmap bitmap, @NonNull Rect paneRect, int fullPageWidth, int fullPageHeight) {
+        public PanSnapshot(
+                @NonNull Bitmap bitmap,
+                @NonNull Rect paneRect,
+                int fullPageWidth,
+                int fullPageHeight,
+                float snapshotOriginY) {
             this.bitmap = bitmap;
             this.paneRect = paneRect;
             this.fullPageWidth = fullPageWidth;
             this.fullPageHeight = fullPageHeight;
+            this.snapshotOriginY = snapshotOriginY;
         }
     }
 
     /**
-     * Builds a compact full-page snapshot (~1080x1440) of the target pane (Top or Bottom in Split
-     * Mode, or full page in normal mode) ONCE when a 2-finger Zoom/Pan gesture starts.
-     * - At 1.0x fullscreen, simply downsamples the existing rendered bitmap (~2ms).
-     * - When already zoomed or in Split Mode, renders the full logical page so panning reveals
-     *   all surrounding notes, grid lines, images, and PDF content seamlessly without white voids.
+     * Builds a compact snapshot of the target pane ONCE when a 2-finger Zoom/Pan gesture starts:
+     *  - Paged mode: full logical page (~1080x1440) -> zero white voids when panning at up to 4x!
+     *  - Continuous A4 Scroll mode: 3-page sliding window centered on current A4 page -> fluid
+     *    cross-page vertical scrolling with zero white voids and bounded memory even for 100+ pages!
      */
     @WorkerThread
     @Nullable
@@ -976,6 +1101,73 @@ public class PenManager {
         if (paneRect.width() <= 0 || paneRect.height() <= 0) {
             return null;
         }
+
+        // Continuous A4 Infinite Scroll sliding 3-page window snapshot
+        if (!targetTop && continuousModeEnabled) {
+            List<ContinuousPageMeta> metas;
+            synchronized (continuousPages) {
+                metas = new ArrayList<>(continuousPages);
+            }
+            if (!metas.isEmpty()) {
+                int a4H = getContinuousA4PageHeight();
+                float visCenterY = viewportState.screenToPageY(paneRect.height() * 0.5f);
+                int centerPage = ContinuousPageMapper.pageIndexForVirtualY(visCenterY, a4H, metas.size());
+                int[] win = ContinuousPageMapper.computeSlidingSnapshotWindow(centerPage, metas.size(), 1);
+                int winStart = win[0];
+                int winEnd = win[1];
+                int winPages = Math.max(1, winEnd - winStart + 1);
+                int windowHeightPx = winPages * a4H;
+                float originY = winStart * (float) a4H;
+                float endY = originY + windowHeightPx;
+
+                float maxDim = Math.max(fullW, windowHeightPx);
+                float snapScale = maxDim > 1920f ? (1920f / maxDim) : 1f;
+                int bmpW = Math.max(16, Math.round(fullW * snapScale));
+                int bmpH = Math.max(16, Math.round(windowHeightPx * snapScale));
+
+                Bitmap snap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+                snap.setDensity(Bitmap.DENSITY_NONE);
+                Canvas c = new Canvas(snap);
+                c.drawColor(Color.WHITE);
+                int save = c.save();
+                c.scale(bmpW / (float) fullW, bmpH / (float) windowHeightPx);
+                c.translate(0f, -originY);
+
+                for (int p = winStart; p <= winEnd; p++) {
+                    drawSingleContinuousA4Background(c, metas.get(p), p, metas.size(), fullW, a4H);
+                }
+                List<PageImage> imgs = getPageImagesSnapshot();
+                if (!imgs.isEmpty()) {
+                    Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+                    for (PageImage img : imgs) {
+                        if (img.getY() + img.getHeight() < originY || img.getY() > endY) continue;
+                        Bitmap imgBmp = getOrLoadImageBitmap(img.getFilePath());
+                        if (imgBmp != null && !imgBmp.isRecycled()) {
+                            RectF dst = new RectF(img.getX(), img.getY(), img.getX() + img.getWidth(), img.getY() + img.getHeight());
+                            c.drawBitmap(imgBmp, null, dst, imgPaint);
+                        }
+                    }
+                }
+                if (!drawShape.isEmpty()) {
+                    RendererHelper helper = new RendererHelper();
+                    RendererHelper.RenderContext ctx = helper.getRenderContext();
+                    ctx.bitmap = snap;
+                    ctx.canvas = c;
+                    ctx.viewPoint = new Point(0, 0);
+                    for (Shape s : drawShape) {
+                        if (s == null) continue;
+                        RectF br = s.getBoundingRect();
+                        if (br != null && (br.bottom < originY || br.top > endY)) continue;
+                        s.setTransparent(false);
+                        s.render(ctx);
+                    }
+                }
+                StudyTapeRenderer.drawStudyTapes(c, getPageTapesSnapshot(false), false);
+                c.restoreToCount(save);
+                return new PanSnapshot(snap, paneRect, fullW, windowHeightPx, originY);
+            }
+        }
+
         int pageH = getLogicalPageHeight(fullH);
         float maxDim = Math.max(fullW, pageH);
         float snapScale = maxDim > 1440f ? (1440f / maxDim) : 1f;
@@ -983,6 +1175,7 @@ public class PenManager {
         int bmpH = Math.max(16, Math.round(pageH * snapScale));
 
         Bitmap snap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+        snap.setDensity(Bitmap.DENSITY_NONE);
         Canvas c = new Canvas(snap);
 
         Bitmap existing = getRenderContext().bitmap;
@@ -994,7 +1187,7 @@ public class PenManager {
                 && existing.getHeight() == pageH) {
             Paint filterPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
             c.drawBitmap(existing, new Rect(0, 0, fullW, pageH), new Rect(0, 0, bmpW, bmpH), filterPaint);
-            return new PanSnapshot(snap, paneRect, fullW, pageH);
+            return new PanSnapshot(snap, paneRect, fullW, pageH, 0f);
         }
 
         c.drawColor(Color.WHITE);
@@ -1038,8 +1231,9 @@ public class PenManager {
                 }
             }
         }
+        StudyTapeRenderer.drawStudyTapes(c, getPageTapesSnapshot(targetTop), false);
         c.restoreToCount(save);
-        return new PanSnapshot(snap, paneRect, fullW, pageH);
+        return new PanSnapshot(snap, paneRect, fullW, pageH, 0f);
     }
 
     /**
@@ -1116,7 +1310,7 @@ public class PenManager {
         Rect paneRect = getPaneRect(topPane);
         int viewW = paneRect.width() > 0 ? paneRect.width() : fullW;
         int viewH = paneRect.height() > 0 ? paneRect.height() : fullH;
-        ViewportState clamped = nextViewport.clamped(viewW, viewH, getLogicalPageHeight(fullH));
+        ViewportState clamped = nextViewport.clamped(viewW, viewH, getTotalContentHeight(topPane));
         if (splitModeEnabled && topPane) {
             this.splitViewportState = clamped;
         } else {
@@ -1246,6 +1440,9 @@ public class PenManager {
                 splitPageImages.addAll(images);
             }
         }
+        synchronized (splitPageTapes) {
+            splitPageTapes.clear();
+        }
         splitPageHistory.clear();
         splitDrawShape.clear();
         if (shapes != null) {
@@ -1289,10 +1486,13 @@ public class PenManager {
         synchronized (splitPageImages) {
             splitPageImages.clear();
         }
+        synchronized (splitPageTapes) {
+            splitPageTapes.clear();
+        }
         int w = getCanvasWidth();
         int h = getCanvasHeight();
         if (w > 0 && h > 0) {
-            this.viewportState = viewportState.clamped(w, h, h);
+            this.viewportState = viewportState.clamped(w, h, getTotalContentHeight(false));
         }
         getRenderContext().eraseArgs = null;
         if (getRenderContext().bitmap != null) {
@@ -1341,6 +1541,22 @@ public class PenManager {
             @Nullable String pdfPath,
             int pdfPageIndex,
             @Nullable List<PageImage> images) {
+        loadPageContent(shapes, template, pdfPath, pdfPageIndex, images, null);
+    }
+
+    @WorkerThread
+    public void loadPageContent(
+            List<Shape> shapes,
+            PageTemplate template,
+            @Nullable String pdfPath,
+            int pdfPageIndex,
+            @Nullable List<PageImage> images,
+            @Nullable List<StudyTape> tapes) {
+        this.continuousModeEnabled = false;
+        this.continuousA4HeightPx = 0;
+        synchronized (continuousPages) {
+            continuousPages.clear();
+        }
         this.pageTemplate = template != null ? template : PageTemplate.BLANK;
         this.currentPdfPath = pdfPath;
         this.currentPdfPageIndex = pdfPageIndex;
@@ -1350,6 +1566,12 @@ public class PenManager {
             pageImages.clear();
             if (images != null) {
                 pageImages.addAll(images);
+            }
+        }
+        synchronized (pageTapes) {
+            pageTapes.clear();
+            if (tapes != null) {
+                pageTapes.addAll(tapes);
             }
         }
         pageHistory.clear();
@@ -1369,6 +1591,93 @@ public class PenManager {
             renderToScreen();
         }
         notifyPageState(false);
+    }
+
+    /**
+     * Loads a Continuous A4 Infinite Vertical Scroll notebook into unified virtual coordinates so
+     * 0ms writing, LAMY erasing, Auto-Shape, Lasso, Study Tape, and Undo/Redo all work seamlessly
+     * across A4 page boundaries while persisting back into individual A4 SQLite pages!
+     */
+    @WorkerThread
+    public void loadContinuousNotebookContent(
+            @NonNull List<ContinuousPageMeta> metas,
+            int a4HeightPx,
+            @Nullable List<Shape> virtualShapes,
+            @Nullable List<PageImage> virtualImages,
+            @Nullable List<StudyTape> virtualTapes,
+            @Nullable ViewportState initialViewport) {
+        this.continuousModeEnabled = true;
+        this.continuousA4HeightPx = Math.max(400, a4HeightPx);
+        synchronized (continuousPages) {
+            continuousPages.clear();
+            continuousPages.addAll(metas);
+        }
+        this.pageTemplate = metas.isEmpty() ? PageTemplate.BLANK : metas.get(0).template;
+        this.currentPdfPath = metas.isEmpty() ? null : metas.get(0).pdfPath;
+        this.currentPdfPageIndex = metas.isEmpty() ? -1 : metas.get(0).pdfPageIndex;
+        int w = getCanvasWidth();
+        int h = getCanvasHeight();
+        Rect paneRect = splitModeEnabled ? getPaneRect(false) : new Rect(0, 0, w, h);
+        ViewportState vp = initialViewport != null ? initialViewport : ViewportState.Companion.getIDENTITY();
+        if (paneRect.width() > 0 && paneRect.height() > 0) {
+            this.viewportState = vp.clamped(paneRect.width(), paneRect.height(), getTotalContentHeight(false));
+        } else {
+            this.viewportState = vp;
+        }
+        clearImageBitmapCache();
+        synchronized (pageImages) {
+            pageImages.clear();
+            if (virtualImages != null) {
+                pageImages.addAll(virtualImages);
+            }
+        }
+        synchronized (pageTapes) {
+            pageTapes.clear();
+            if (virtualTapes != null) {
+                pageTapes.addAll(virtualTapes);
+            }
+        }
+        pageHistory.clear();
+        drawShape.clear();
+        if (virtualShapes != null) {
+            for (Shape s : virtualShapes) {
+                if (s != null) {
+                    s.setTransparent(false);
+                    drawShape.add(s);
+                }
+            }
+        }
+        getRenderContext().eraseArgs = null;
+        if (getRenderContext().bitmap != null) {
+            setRawDrawingRenderEnabled(false);
+            redrawAllShapesToBitmap();
+            renderToScreen();
+        }
+        notifyPageState(false);
+    }
+
+    @WorkerThread
+    public void appendContinuousPageMeta(@NonNull ContinuousPageMeta meta) {
+        synchronized (continuousPages) {
+            continuousPages.add(meta);
+        }
+        if (getRenderContext().bitmap != null) {
+            setRawDrawingRenderEnabled(false);
+            redrawAllShapesToBitmap();
+            renderToScreen();
+        }
+    }
+
+    @WorkerThread
+    public void updateContinuousPageTemplate(int pageIndex, @NonNull PageTemplate template) {
+        synchronized (continuousPages) {
+            if (pageIndex >= 0 && pageIndex < continuousPages.size()) {
+                continuousPages.get(pageIndex).template = template;
+            }
+        }
+        setRawDrawingRenderEnabled(false);
+        redrawAllShapesToBitmap();
+        renderToScreen();
     }
 
     private void clearImageBitmapCache() {
@@ -1435,6 +1744,36 @@ public class PenManager {
             canvas.scale(vp.getScale(), vp.getScale());
         }
 
+        if (!topPane && continuousModeEnabled) {
+            List<ContinuousPageMeta> metas;
+            synchronized (continuousPages) {
+                metas = new ArrayList<>(continuousPages);
+            }
+            if (!metas.isEmpty()) {
+                int a4H = getContinuousA4PageHeight();
+                float visTop = vp.screenToPageY(0f);
+                float visBottom = vp.screenToPageY(paneRect.height());
+                int startIdx = Math.max(0, ContinuousPageMapper.pageIndexForVirtualY(visTop, a4H, metas.size()));
+                int endIdx = Math.min(metas.size() - 1, ContinuousPageMapper.pageIndexForVirtualY(visBottom, a4H, metas.size()));
+                for (int p = startIdx; p <= endIdx; p++) {
+                    drawSingleContinuousA4Background(canvas, metas.get(p), p, metas.size(), fullW, a4H);
+                }
+                if (imgs != null && !imgs.isEmpty()) {
+                    Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+                    for (PageImage img : imgs) {
+                        if (img.getY() + img.getHeight() < visTop || img.getY() > visBottom) continue;
+                        Bitmap bmp = getOrLoadImageBitmap(img.getFilePath());
+                        if (bmp != null && !bmp.isRecycled()) {
+                            RectF dst = new RectF(img.getX(), img.getY(), img.getX() + img.getWidth(), img.getY() + img.getHeight());
+                            canvas.drawBitmap(bmp, null, dst, imgPaint);
+                        }
+                    }
+                }
+                canvas.restoreToCount(clipSave);
+                return;
+            }
+        }
+
         int pageH = getLogicalPageHeight(fullH);
         boolean drewPdf = false;
         String pdfPath = (splitModeEnabled && topPane) ? splitPdfPath : currentPdfPath;
@@ -1458,6 +1797,62 @@ public class PenManager {
             }
         }
         canvas.restoreToCount(clipSave);
+    }
+
+    private void drawSingleContinuousA4Background(
+            @NonNull Canvas canvas,
+            @NonNull ContinuousPageMeta meta,
+            int pageIdx,
+            int totalPages,
+            int fullW,
+            int a4H) {
+        float originY = pageIdx * (float) a4H;
+        int save = canvas.save();
+        canvas.translate(0f, originY);
+        canvas.clipRect(0f, 0f, fullW, a4H);
+        boolean drewPdf = false;
+        if (meta.pdfPath != null && !meta.pdfPath.isEmpty() && meta.pdfPageIndex >= 0) {
+            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, meta.pdfPath, meta.pdfPageIndex, fullW, a4H);
+        }
+        if (!drewPdf) {
+            TemplateRenderer.drawTemplate(canvas, fullW, a4H, meta.template, null);
+        }
+        canvas.restoreToCount(save);
+        // Draw crisp A4 page boundary divider + subtle monochrome "Page N" pill right on the seam
+        if (pageIdx < totalPages - 1) {
+            float seamY = (pageIdx + 1) * (float) a4H;
+            canvas.drawLine(0f, seamY, fullW, seamY, pageBreakLinePaint);
+            String label = "Page " + (pageIdx + 2);
+            float pillW = Math.max(130f, pageBreakTextPaint.measureText(label) + 40f);
+            float pillH = 40f;
+            float right = fullW - 28f;
+            RectF pill = new RectF(right - pillW, seamY - pillH * 0.5f, right, seamY + pillH * 0.5f);
+            canvas.drawRoundRect(pill, 16f, 16f, pageBreakPillBgPaint);
+            canvas.drawRoundRect(pill, 16f, 16f, pageBreakPillBorderPaint);
+            Paint.FontMetrics fm = pageBreakTextPaint.getFontMetrics();
+            float textY = pill.centerY() - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText(label, pill.centerX(), textY, pageBreakTextPaint);
+        }
+    }
+
+    private void drawPaneStudyTapes(@NonNull Canvas canvas, boolean topPane, int fullW, int fullH) {
+        List<StudyTape> tapes = getPageTapesSnapshot(topPane);
+        if (tapes.isEmpty()) {
+            return;
+        }
+        Rect paneRect = splitModeEnabled ? getPaneRect(topPane) : new Rect(0, 0, fullW, fullH);
+        ViewportState vp = getViewportState(topPane);
+        int save = canvas.save();
+        canvas.clipRect(paneRect);
+        if (paneRect.top != 0) {
+            canvas.translate(0f, paneRect.top);
+        }
+        if (vp.isZoomed()) {
+            canvas.translate(vp.getOffsetX(), vp.getOffsetY());
+            canvas.scale(vp.getScale(), vp.getScale());
+        }
+        StudyTapeRenderer.drawStudyTapes(canvas, tapes, false);
+        canvas.restoreToCount(save);
     }
 
     private void renderShapesIntoPaneCanvas(
@@ -1484,11 +1879,17 @@ public class PenManager {
         ctx.bitmap = targetBmp;
         ctx.canvas = canvas;
         ctx.viewPoint = new Point(0, 0);
+        boolean cullContinuous = !topPane && continuousModeEnabled;
+        float visTop = cullContinuous ? vp.screenToPageY(0f) - 80f : -Float.MAX_VALUE;
+        float visBottom = cullContinuous ? vp.screenToPageY(paneRect.height()) + 80f : Float.MAX_VALUE;
         for (Shape s : shapes) {
-            if (s != null) {
-                s.setTransparent(false);
-                s.render(ctx);
+            if (s == null) continue;
+            if (cullContinuous) {
+                RectF br = s.getBoundingRect();
+                if (br != null && (br.bottom < visTop || br.top > visBottom)) continue;
             }
+            s.setTransparent(false);
+            s.render(ctx);
         }
         canvas.restoreToCount(save);
     }
@@ -1524,7 +1925,22 @@ public class PenManager {
             c.translate(vp.getOffsetX(), vp.getOffsetY());
             c.scale(vp.getScale(), vp.getScale());
         }
-        renderToBitmap(shapes);
+        if (!topPane && continuousModeEnabled && shapes.size() > 12) {
+            float visTop = vp.screenToPageY(0f) - 80f;
+            float visBottom = vp.screenToPageY(paneRect.height()) + 80f;
+            List<Shape> visible = new ArrayList<>(shapes.size());
+            for (Shape s : shapes) {
+                if (s == null) continue;
+                RectF br = s.getBoundingRect();
+                if (br != null && (br.bottom < visTop || br.top > visBottom)) continue;
+                visible.add(s);
+            }
+            if (!visible.isEmpty()) {
+                renderToBitmap(visible);
+            }
+        } else {
+            renderToBitmap(shapes);
+        }
         c.restoreToCount(save);
     }
 
@@ -1870,7 +2286,9 @@ public class PenManager {
             return null;
         }
         Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        bitmap.setDensity(Bitmap.DENSITY_NONE);
         Canvas c = new Canvas(bitmap);
+        c.setDensity(Bitmap.DENSITY_NONE);
         drawPageBackgroundAndImages(c, bitmap.getWidth(), bitmap.getHeight(), null);
         return bitmap;
     }
@@ -2133,16 +2551,19 @@ public class PenManager {
             if (!splitDrawShape.isEmpty()) {
                 renderShapesInPaneWithViewport(true, new ArrayList<>(splitDrawShape));
             }
+            drawPaneStudyTapes(c, true, bitmap.getWidth(), bitmap.getHeight());
             drawPaneBackgroundAndImages(c, false, bitmap.getWidth(), bitmap.getHeight(), null, getPageImagesSnapshot());
             if (!drawShape.isEmpty()) {
                 renderShapesInPaneWithViewport(false, new ArrayList<>(drawShape));
             }
+            drawPaneStudyTapes(c, false, bitmap.getWidth(), bitmap.getHeight());
             drawSplitDividerLine(c, bitmap.getWidth());
         } else {
             drawPaneBackgroundAndImages(c, false, bitmap.getWidth(), bitmap.getHeight(), null, getPageImagesSnapshot());
             if (!drawShape.isEmpty()) {
                 renderShapesInPaneWithViewport(false, new ArrayList<>(drawShape));
             }
+            drawPaneStudyTapes(c, false, bitmap.getWidth(), bitmap.getHeight());
         }
     }
 
@@ -2340,6 +2761,17 @@ public class PenManager {
     @WorkerThread
     public RendererHelper.RenderContext getRenderContext() {
         return getRendererHelper().getRenderContext();
+    }
+
+    /**
+     * Wipes the rough freehand Onyx hardware ink off the glass while keeping the raw pen input
+     * reader ACTIVE, so the user can smoothly drag-resize / rotate the snapped shape on the
+     * lightweight GPU overlay until lifting the pen.
+     */
+    @WorkerThread
+    public void clearRawOverlayForLiveShape() {
+        setRawDrawingRenderEnabled(false);
+        renderToScreen();
     }
 
     @WorkerThread

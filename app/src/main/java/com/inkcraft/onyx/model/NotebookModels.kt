@@ -1,5 +1,17 @@
 package com.inkcraft.onyx.model
 
+enum class NotebookScrollMode(val id: String, val label: String) {
+    PAGED("paged", "Paged A4"),
+    CONTINUOUS("continuous", "Infinite Scroll A4"),
+    ;
+
+    companion object {
+        fun fromId(raw: String?): NotebookScrollMode {
+            return values().firstOrNull { it.id == raw } ?: PAGED
+        }
+    }
+}
+
 data class FolderRecord(
     val id: String,
     val name: String,
@@ -16,9 +28,13 @@ data class NotebookRecord(
     val updatedAt: Long,
     val pageCount: Int = 1,
     val pdfPath: String? = null,
+    val scrollMode: NotebookScrollMode = NotebookScrollMode.PAGED,
 ) {
     val isPdfNotebook: Boolean
         get() = !pdfPath.isNullOrBlank()
+
+    val isContinuousScroll: Boolean
+        get() = scrollMode == NotebookScrollMode.CONTINUOUS
 }
 
 data class PageRecord(
@@ -45,3 +61,21 @@ data class PageImage(
     val height: Float,
     val zOrder: Int = 0,
 )
+
+data class StudyTape(
+    val id: String,
+    val pageId: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val revealed: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+) {
+    fun containsPagePoint(px: Float, py: Float, hitPad: Float = 14f): Boolean {
+        return px >= (x - hitPad) &&
+            px <= (x + width + hitPad) &&
+            py >= (y - hitPad) &&
+            py <= (y + height + hitPad)
+    }
+}

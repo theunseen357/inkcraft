@@ -47,8 +47,10 @@ import com.inkcraft.onyx.databinding.DialogStorageSettingsBinding
 import com.inkcraft.onyx.databinding.ItemSidebarEntryBinding
 import com.inkcraft.onyx.databinding.ItemTopBarPenSlotBinding
 import com.inkcraft.onyx.model.AutoShapeRecognizer
+import com.inkcraft.onyx.model.ContinuousPageMapper
 import com.inkcraft.onyx.model.FolderRecord
 import com.inkcraft.onyx.model.NotebookRecord
+import com.inkcraft.onyx.model.NotebookScrollMode
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
 import com.inkcraft.onyx.model.PageTemplate
@@ -56,6 +58,8 @@ import com.inkcraft.onyx.model.PenSlot
 import com.inkcraft.onyx.model.ScribbleToEraseDetector
 import com.inkcraft.onyx.model.SideButtonAction
 import com.inkcraft.onyx.model.SideButtonDoubleClickDetector
+import com.inkcraft.onyx.model.StudyTape
+import com.inkcraft.onyx.model.StudyTapeRenderer
 import com.inkcraft.onyx.model.ToolbarConfig
 import com.inkcraft.onyx.model.ViewportState
 import com.inkcraft.onyx.pen.PenBundle
@@ -138,6 +142,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         get() = activeDialogCount > 0
     private var launchingExternalActivity = false
     private var lassoMode = false
+    private var studyTapeMode = false
+    private var studyTapeDeleteMode = false
     private var viewportGestureActive = false
     private var hasFocus = true
     private var palmLockEnabled = false
@@ -157,6 +163,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var panPreviewBitmap: Bitmap? = null
     private var panPreviewGeneration: Int = 0
     private var panPreviewMounted: Boolean = false
+    private var panSnapshotOriginY: Float = 0f
     private var lastAppliedPanScale: Float = 1f
     private var lastAppliedPanOx: Float = 0f
     private var lastAppliedPanOy: Float = 0f
@@ -169,16 +176,20 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var pages: MutableList<PageRecord> = mutableListOf()
     private var currentPageIdx: Int = 0
     private var currentPageImages: MutableList<PageImage> = mutableListOf()
+    private var currentPageTapes: MutableList<StudyTape> = mutableListOf()
     private var currentPageDirty: Boolean = false
     private var notebookModifiedThisSession: Boolean = false
     private var initialPageLoaded: Boolean = false
     private var snipAskDestination: Boolean = false
+    private val isContinuousNotebook: Boolean
+        get() = notebook?.isContinuousScroll == true
 
     // 50/50 Top-Bottom Split Screen (Unified Dual-Pane 0ms Hardware Canvas)
     private var splitNotebook: NotebookRecord? = null
     private var splitPages: MutableList<PageRecord> = mutableListOf()
     private var splitPageIdx: Int = 0
     private var splitPageImages: MutableList<PageImage> = mutableListOf()
+    private var splitPageTapes: MutableList<StudyTape> = mutableListOf()
     private var splitPageDirty: Boolean = false
     private var splitRenderGeneration: Int = 0
     private var gestureTargetsTopPane: Boolean = false
@@ -187,6 +198,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private val surfaceScreenLocation = IntArray(2)
     private var fullScreenCanvasHeightPx: Int = 0
     private var lastZoomPillLabel: String? = null
+    private var liveShapeAdjustTopPane: Boolean = false
+    private var liveShapeRoughBounds: RectF? = null
 
     private enum class PenProximityState { AWAY, NEAR, DOWN }
 
@@ -336,6 +349,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         super.onCreate(savedInstanceState)
         binding = ActivityNoteEditorBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.topBar.bringToFront()
+        binding.topBar.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+            if (bottom != oldBottom) {
+                syncFloatingOverlayPositions()
+                val excludes = collectOverlayExcludeViews()
+                runOnPenThread { pm -> pm.setExcludeRectViews(excludes) }
+            }
+        }
         FullscreenHelper.applyFullscreen(this)
 
         loadUserPrefs()
@@ -476,6 +497,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         viewportGestureActive = false
         panPreviewGeneration++
         hideAndRecyclePanPreview()
+        binding.interactiveShapeOverlay.cancelAndHide()
         runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         flushSplitSaveBlockingIfDirty()
@@ -522,6 +544,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         viewportGestureActive = false
         panPreviewGeneration++
         hideAndRecyclePanPreview()
+        binding.interactiveShapeOverlay.cancelAndHide()
         runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         flushSplitSaveBlockingIfDirty()
@@ -713,6 +736,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         when {
             sidebarOpen -> closeNotebooksSidebar(resumeDrawing = true)
             lassoMode -> exitLassoMode()
+            studyTapeMode -> exitStudyTapeMode()
             zenFullscreen -> setZenFullscreen(false)
             else -> super.onBackPressed()
         }
@@ -734,8 +758,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }
 
             override fun getContentHeight(anchorY: Float): Float {
-                val h = surfaceView.height
-                return penManager.getLogicalPageHeight(h).toFloat()
+                val topPane = penManager.isScreenYInTopPane(anchorY)
+                return penManager.getTotalContentHeight(topPane).toFloat()
             }
 
             override fun onTwoFingerDoubleTap(anchorY: Float) {
@@ -747,6 +771,12 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             override fun onThreeFingerDoubleTap(anchorY: Float) {
                 if (!lassoMode && !dialogOverlayShowing) {
                     performRedo(penManager.isScreenYInTopPane(anchorY))
+                }
+            }
+
+            override fun onSingleFingerTap(x: Float, y: Float) {
+                if (!lassoMode && !dialogOverlayShowing) {
+                    handleSingleFingerTapForStudyTape(x, y)
                 }
             }
 
@@ -777,6 +807,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                             if (snap == null) return@post
                             hideAndRecyclePanPreview()
                             panPreviewBitmap = snap.bitmap
+                            panSnapshotOriginY = snap.snapshotOriginY
 
                             val clipLp = (binding.viewportPanClip.layoutParams as? FrameLayout.LayoutParams)
                                 ?: FrameLayout.LayoutParams(snap.paneRect.width(), snap.paneRect.height())
@@ -835,9 +866,17 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                             // Drop floating GPU preview AFTER razor-sharp 300 PPI SurfaceView is ready,
                             // then run flashless Regal (or user-selected GC) de-ghosting across both HWC layers!
                             hideAndRecyclePanPreview()
-                            syncZoomPill(penManager.getViewportState(topPane))
+                            val committedVp = penManager.getViewportState(topPane)
+                            syncZoomPill(committedVp)
+                            if (!topPane && isContinuousNotebook) {
+                                updateContinuousScrollProgressAfterViewport(committedVp)
+                            }
                             runPostMotionDeghostCleanup {
-                                resumeAfterToolSwitch()
+                                if (studyTapeMode) {
+                                    armStudyTapeDash()
+                                } else {
+                                    resumeAfterToolSwitch()
+                                }
                             }
                         }
                     }, {
@@ -852,7 +891,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
             override fun onSwipeNextPage(anchorY: Float) {
                 if (lassoMode || dialogOverlayShowing) return
-                if (penManager.isScreenYInTopPane(anchorY)) {
+                val onTop = penManager.isScreenYInTopPane(anchorY)
+                if (!onTop && isContinuousNotebook) return
+                if (onTop) {
                     navigateSplitPage(+1, autoAddIfLast = true)
                 } else if (currentPageIdx < pages.lastIndex) {
                     switchToPage(currentPageIdx + 1)
@@ -863,7 +904,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
             override fun onSwipePrevPage(anchorY: Float) {
                 if (lassoMode || dialogOverlayShowing) return
-                if (penManager.isScreenYInTopPane(anchorY)) {
+                val onTop = penManager.isScreenYInTopPane(anchorY)
+                if (!onTop && isContinuousNotebook) return
+                if (onTop) {
                     navigateSplitPage(-1, autoAddIfLast = false)
                 } else if (currentPageIdx > 0) {
                     switchToPage(currentPageIdx - 1)
@@ -879,7 +922,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         preview.scaleX = vp.scale
         preview.scaleY = vp.scale
         preview.translationX = vp.offsetX
-        preview.translationY = vp.offsetY
+        preview.translationY = vp.offsetY + panSnapshotOriginY * vp.scale
         lastAppliedPanScale = vp.scale
         lastAppliedPanOx = vp.offsetX
         lastAppliedPanOy = vp.offsetY
@@ -887,6 +930,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun hideAndRecyclePanPreview() {
         panPreviewMounted = false
+        panSnapshotOriginY = 0f
         binding.viewportPanClip.visibility = View.GONE
         binding.viewportPanPreview.setImageBitmap(null)
         binding.viewportPanPreview.scaleX = 1f
@@ -987,6 +1031,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
         binding.btnCustomizeToolbar.setOnClickListener { showCustomizeTopBarDialog() }
         binding.toolEraser.setOnClickListener { view ->
+            if (studyTapeMode) exitStudyTapeMode()
             val wasInLasso = lassoMode
             if (wasInLasso) {
                 lastPenSwitchUptimeMs = SystemClock.uptimeMillis()
@@ -1005,12 +1050,29 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }
         }
         binding.toolLasso.setOnClickListener {
+            if (studyTapeMode) exitStudyTapeMode()
             if (lassoMode) {
                 exitLassoMode()
             } else {
                 enterLassoMode(null)
             }
         }
+        binding.toolStudyTape.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            if (studyTapeMode) {
+                exitStudyTapeMode()
+            } else {
+                enterStudyTapeMode()
+            }
+        }
+        binding.btnTapeHideAll.setOnClickListener { setAllStudyTapesRevealed(false) }
+        binding.btnTapeRevealAll.setOnClickListener { setAllStudyTapesRevealed(true) }
+        binding.btnTapeDeleteMode.setOnClickListener {
+            studyTapeDeleteMode = !studyTapeDeleteMode
+            syncStudyTapeBarUi()
+        }
+        binding.btnTapeClearPage.setOnClickListener { clearAllStudyTapesOnCurrentPage() }
+        binding.btnTapeDone.setOnClickListener { exitStudyTapeMode() }
 
         binding.btnInsertImage.setOnClickListener { showInsertImageMenu() }
         binding.btnPdfSnip.setOnClickListener { handlePdfSnipButton() }
@@ -1144,12 +1206,25 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 currentPageImages = updatedImages.toMutableList()
             }
             if (targetNb != null) {
+                val isCont = !onTop && isContinuousNotebook
+                val a4H = penManager.continuousA4PageHeight
+                val pagesSnap = pages.toList()
                 ioExecutor.execute {
                     for (del in deletedImages) {
                         repository.deletePageImage(targetNb.id, del)
                     }
                     for (img in updatedImages) {
-                        repository.upsertPageImage(targetNb.id, img)
+                        val toPersist = if (isCont && pagesSnap.isNotEmpty()) {
+                            val pIdx = ContinuousPageMapper.pageIndexForVirtualY(img.y + img.height * 0.5f, a4H, pagesSnap.size)
+                            val targetPageId = pagesSnap[pIdx].id
+                            img.copy(
+                                pageId = targetPageId,
+                                y = ContinuousPageMapper.virtualToLocalY(img.y, pIdx, a4H),
+                            )
+                        } else {
+                            img
+                        }
+                        repository.upsertPageImage(targetNb.id, toPersist)
                     }
                 }
             }
@@ -1214,6 +1289,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun selectPenSlot(slot: PenSlot, anchor: View) {
+        if (studyTapeMode) exitStudyTapeMode()
         val wasInLasso = lassoMode
         val wasErasing = penBundle.isErasing
         val alreadyOnThisPen = !wasInLasso && !wasErasing && activePenSlotId == slot.id
@@ -1447,10 +1523,52 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         )
     }
 
+    private fun getTopDockBottomPx(): Int {
+        if (zenFullscreen || binding.topBar.visibility != View.VISIBLE) return 0
+        return binding.topBar.height.takeIf { it > 0 }
+            ?: (56 * resources.displayMetrics.density).toInt()
+    }
+
+    private fun syncFloatingOverlayPositions() {
+        val dp = resources.displayMetrics.density
+        val dockBottom = getTopDockBottomPx()
+        val splitVisible = binding.splitTopPane.visibility == View.VISIBLE
+        (binding.splitTopPane.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.topMargin != dockBottom) {
+                lp.topMargin = dockBottom
+                binding.splitTopPane.layoutParams = lp
+            }
+        }
+        val splitStripH = if (splitVisible) {
+            binding.splitTopPane.height.takeIf { it > 0 } ?: (38 * dp).toInt()
+        } else {
+            0
+        }
+        val actionBarTop = dockBottom + splitStripH + (8 * dp).toInt()
+        (binding.lassoActionBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.topMargin != actionBarTop) {
+                lp.topMargin = actionBarTop
+                binding.lassoActionBar.layoutParams = lp
+            }
+        }
+        (binding.studyTapeBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.topMargin != actionBarTop) {
+                lp.topMargin = actionBarTop
+                binding.studyTapeBar.layoutParams = lp
+            }
+        }
+    }
+
     private fun collectOverlayExcludeViews(): List<View> {
         val list = mutableListOf<View>()
+        if (!zenFullscreen && binding.topBar.visibility == View.VISIBLE) {
+            list += binding.topBar
+        }
         if (binding.splitTopPane.visibility == View.VISIBLE) {
             list += binding.splitTopPane
+        }
+        if (binding.studyTapeBar.visibility == View.VISIBLE) {
+            list += binding.studyTapeBar
         }
         if (zenFullscreen && binding.btnExitZen.visibility == View.VISIBLE) {
             list += binding.btnExitZen
@@ -1485,8 +1603,19 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val barsVis = if (enabled) View.GONE else View.VISIBLE
         binding.topBar.visibility = barsVis
         binding.btnExitZen.visibility = if (enabled) View.VISIBLE else View.GONE
+        syncFloatingOverlayPositions()
         FullscreenHelper.applyFullscreen(this)
-        binding.surfaceView.post { surfaceChangedFilter.onNext(true) }
+        binding.surfaceViewRoot.post {
+            val excludes = collectOverlayExcludeViews()
+            runOnPenThread { pm ->
+                pm.setExcludeRectViews(excludes)
+                pm.renderToScreen()
+            }
+            if (splitNotebook != null) {
+                loadSplitTopPageIntoCanvas()
+            }
+            runCatching { EpdController.invalidate(binding.editorFrameRoot, UpdateMode.DU) }
+        }
     }
 
     private fun selectEraserTool() {
@@ -1548,15 +1677,12 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     // ---- Unified Hardware-Speed Lasso Mode (Strokes + Images: Move, Resize, Crop, Recolor, Duplicate, Copy/Paste, Delete) ----
 
     private fun enterLassoMode(preselectImageId: String?) {
+        if (studyTapeMode) exitStudyTapeMode()
         lassoMode = true
         val targetTop = penManager.isSplitModeEnabled && lastEditedTopPane && preselectImageId == null
         penManager.isActiveInputOnTopPane = targetTop
-        // Shift floating Lasso bar cleanly below splitTopPane when Split Screen is active
-        (binding.lassoActionBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            val dp = resources.displayMetrics.density
-            lp.topMargin = if (binding.splitTopPane.visibility == View.VISIBLE) (44 * dp).toInt() else (8 * dp).toInt()
-            binding.lassoActionBar.layoutParams = lp
-        }
+        // Position floating Lasso bar cleanly below topBar + splitTopPane
+        syncFloatingOverlayPositions()
         syncToolButtons()
         penManager.createObservable()
             .map { pm -> pm.snapshotActiveShapesForLasso() }
@@ -1606,10 +1732,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val halo = (8 * resources.displayMetrics.density).toInt()
         val rootW = binding.surfaceViewRoot.width.takeIf { it > 0 } ?: surfaceView.width
         val rootH = binding.surfaceViewRoot.height.takeIf { it > 0 } ?: surfaceView.height
+        val dockBottom = getTopDockBottomPx()
+        if (dockBottom > 0 && rootW > 0) {
+            list += Rect(0, 0, rootW, dockBottom)
+        }
         if (binding.splitTopPane.visibility == View.VISIBLE) {
             val splitBar = binding.splitTopPane
             val h = splitBar.height.takeIf { it > 0 } ?: (38 * resources.displayMetrics.density).toInt()
-            list += Rect(0, 0, rootW.coerceAtLeast(splitBar.right), h)
+            list += Rect(0, dockBottom, rootW.coerceAtLeast(splitBar.right), dockBottom + h)
         }
         if (binding.lassoActionBar.visibility == View.VISIBLE) {
             val bar = binding.lassoActionBar
@@ -1621,13 +1751,30 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 list += Rect(left, top, right, bottom)
             } else if (rootW > 0) {
                 val h = (64 * resources.displayMetrics.density).toInt()
-                list += Rect(0, 0, rootW, h)
+                list += Rect(0, dockBottom, rootW, dockBottom + h)
+            }
+        }
+        if (binding.studyTapeBar.visibility == View.VISIBLE) {
+            val bar = binding.studyTapeBar
+            if (bar.width > 0 && bar.height > 0) {
+                val left = (bar.left - halo).coerceAtLeast(0)
+                val top = (bar.top - halo).coerceAtLeast(0)
+                val right = (bar.right + halo).coerceAtMost(rootW.coerceAtLeast(bar.right))
+                val bottom = (bar.bottom + halo).coerceAtMost(rootH.coerceAtLeast(bar.bottom))
+                list += Rect(left, top, right, bottom)
+            } else if (rootW > 0) {
+                val h = (64 * resources.displayMetrics.density).toInt()
+                list += Rect(0, dockBottom, rootW, dockBottom + h)
             }
         }
         return list
     }
 
     private fun onHardwareLassoLoopCompleted(touchPointList: TouchPointList) {
+        if (studyTapeMode) {
+            handleStudyTapeStroke(touchPointList)
+            return
+        }
         if (!lassoMode) return
         val firstY = touchPointList.points?.firstOrNull()?.y ?: Float.MAX_VALUE
         val loopOnTop = penManager.isScreenYInTopPane(firstY)
@@ -1773,6 +1920,246 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
     }
 
+    // ---- Study Tape Active-Recall Masking Strips ----
+
+    private fun enterStudyTapeMode() {
+        studyTapeMode = true
+        studyTapeDeleteMode = false
+        binding.studyTapeBar.visibility = View.VISIBLE
+        syncFloatingOverlayPositions()
+        syncToolButtons()
+        syncStudyTapeBarUi()
+        binding.surfaceViewRoot.post {
+            if (studyTapeMode) {
+                armStudyTapeDash()
+            }
+        }
+    }
+
+    private fun exitStudyTapeMode() {
+        if (!studyTapeMode) return
+        studyTapeMode = false
+        studyTapeDeleteMode = false
+        drawEraseHandler?.setLassoDashMode(false)
+        binding.studyTapeBar.visibility = View.GONE
+        syncToolButtons()
+        val excludeViews = collectOverlayExcludeViews()
+        penManager.createObservable()
+            .map { pm ->
+                pm.clearHardwareRawOverlay()
+                pm.setExcludeRectViews(excludeViews)
+                pm.applyCurrentPenState()
+                pm.renderToScreen()
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    refreshTopBarOnEink()
+                    if (!lassoMode) resumeAfterToolSwitch()
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun armStudyTapeDash() {
+        if (!studyTapeMode) return
+        drawEraseHandler?.setLassoDashMode(true)
+        val excludes = computeLassoExcludeRects()
+        runOnPenThread { pm ->
+            pm.applyLassoDashParams(excludes)
+        }
+        syncStudyTapeBarUi()
+    }
+
+    private fun syncStudyTapeBarUi() {
+        if (binding.studyTapeBar.visibility != View.VISIBLE) return
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        binding.btnTapeDeleteMode.setBackgroundResource(
+            if (studyTapeDeleteMode) R.drawable.bg_island_active else R.drawable.bg_editorial_pill_btn,
+        )
+        binding.btnTapeDeleteMode.setTextColor(if (studyTapeDeleteMode) white else black)
+        binding.studyTapeBar.invalidate()
+        runCatching { EpdController.invalidate(binding.studyTapeBar, UpdateMode.DU) }
+    }
+
+    private fun handleStudyTapeStroke(touchPointList: TouchPointList) {
+        val firstY = touchPointList.points?.firstOrNull()?.y ?: Float.MAX_VALUE
+        val onTop = penManager.isScreenYInTopPane(firstY)
+        val pagePoints = penManager.screenToPanePagePoints(touchPointList, onTop)
+        val bounds = ShapeUtils.getBoundingRect(pagePoints)
+        val targetNb = if (onTop) splitNotebook else notebook
+        if (bounds == null || targetNb == null) {
+            runOnPenThread { pm ->
+                pm.clearHardwareRawOverlay()
+                pm.renderToScreen()
+            }
+            armStudyTapeDash()
+            return
+        }
+
+        // Resolve target PageRecord (supporting both Paged A4 and Continuous A4 Infinite Scroll!)
+        val a4H = penManager.continuousA4PageHeight
+        val isCont = !onTop && isContinuousNotebook
+        val pageIdx = if (onTop) {
+            splitPageIdx
+        } else if (isCont) {
+            ContinuousPageMapper.pageIndexForVirtualY(bounds.centerY(), a4H, pages.size)
+        } else {
+            currentPageIdx
+        }
+        val targetPage = (if (onTop) splitPages else pages).getOrNull(pageIdx)
+        if (targetPage == null) {
+            armStudyTapeDash()
+            return
+        }
+
+        // If user is in "Tap to Delete" mode and taps/swipes an existing tape -> delete it!
+        val activeList = if (onTop) splitPageTapes else currentPageTapes
+        if (studyTapeDeleteMode && bounds.width() < 48f && bounds.height() < 48f) {
+            val hit = activeList.reversed().firstOrNull { it.containsPagePoint(bounds.centerX(), bounds.centerY(), 20f) }
+            if (hit != null) {
+                activeList.removeAll { it.id == hit.id }
+                ioExecutor.execute { repository.deletePageTape(targetNb.id, hit.id) }
+                val snap = activeList.toList()
+                penManager.createObservable()
+                    .map { pm ->
+                        pm.clearHardwareRawOverlay()
+                        pm.updatePageTapesAndRender(onTop, snap)
+                        pm
+                    }
+                    .subscribe({
+                        mainHandler.post { armStudyTapeDash() }
+                    }, { it.printStackTrace() })
+                return
+            }
+        }
+
+        val virtualTape = StudyTapeRenderer.createFromSwipeBounds(
+            targetPage.id,
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+        )
+        val localTape = if (isCont) {
+            virtualTape.copy(y = ContinuousPageMapper.virtualToLocalY(virtualTape.y, pageIdx, a4H).coerceAtLeast(0f))
+        } else {
+            virtualTape
+        }
+        activeList += virtualTape
+        ioExecutor.execute { repository.upsertPageTape(targetNb.id, localTape) }
+        val snap = activeList.toList()
+        penManager.createObservable()
+            .map { pm ->
+                pm.clearHardwareRawOverlay()
+                pm.updatePageTapesAndRender(onTop, snap)
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    runCatching { EpdController.invalidate(surfaceView, UpdateMode.DU) }
+                    armStudyTapeDash()
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun handleSingleFingerTapForStudyTape(screenX: Float, screenY: Float) {
+        val onTop = penManager.isScreenYInTopPane(screenY)
+        val activeList = if (onTop) splitPageTapes else currentPageTapes
+        if (activeList.isEmpty()) return
+        val targetNb = (if (onTop) splitNotebook else notebook) ?: return
+        val pagePt = penManager.screenToPanePagePoint(
+            com.onyx.android.sdk.data.note.TouchPoint(screenX, screenY, 0.5f, 1f, System.currentTimeMillis()),
+            onTop,
+        ) ?: return
+        val hitIdx = activeList.indexOfLast { it.containsPagePoint(pagePt.x, pagePt.y, 18f) }
+        if (hitIdx < 0) return
+
+        val hit = activeList[hitIdx]
+        val isCont = !onTop && isContinuousNotebook
+        val a4H = penManager.continuousA4PageHeight
+        if (studyTapeMode && studyTapeDeleteMode) {
+            activeList.removeAt(hitIdx)
+            ioExecutor.execute { repository.deletePageTape(targetNb.id, hit.id) }
+        } else {
+            val toggled = hit.copy(revealed = !hit.revealed)
+            activeList[hitIdx] = toggled
+            val localToSave = if (isCont) {
+                val pIdx = pages.indexOfFirst { it.id == toggled.pageId }.coerceAtLeast(0)
+                toggled.copy(y = ContinuousPageMapper.virtualToLocalY(toggled.y, pIdx, a4H).coerceAtLeast(0f))
+            } else {
+                toggled
+            }
+            ioExecutor.execute { repository.upsertPageTape(targetNb.id, localToSave) }
+        }
+        val snap = activeList.toList()
+        penManager.createObservable()
+            .map { pm ->
+                pm.updatePageTapesAndRender(onTop, snap)
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    runCatching { EpdController.invalidate(surfaceView, UpdateMode.DU) }
+                    if (studyTapeMode) {
+                        armStudyTapeDash()
+                    } else {
+                        resumeAfterToolSwitch()
+                    }
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun setAllStudyTapesRevealed(revealed: Boolean) {
+        val onTop = penManager.isSplitModeEnabled && lastEditedTopPane
+        val targetNb = (if (onTop) splitNotebook else notebook) ?: return
+        val activeList = if (onTop) splitPageTapes else currentPageTapes
+        if (activeList.isEmpty()) return
+        val updated = activeList.map { it.copy(revealed = revealed) }
+        activeList.clear()
+        activeList.addAll(updated)
+        val affectedPageIds = updated.map { it.pageId }.distinct()
+        ioExecutor.execute {
+            for (pid in affectedPageIds) {
+                repository.setAllPageTapesRevealed(targetNb.id, pid, revealed)
+            }
+        }
+        val snap = activeList.toList()
+        penManager.createObservable()
+            .map { pm ->
+                pm.updatePageTapesAndRender(onTop, snap)
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    runCatching { EpdController.invalidate(surfaceView, UpdateMode.DU) }
+                    if (studyTapeMode) armStudyTapeDash()
+                }
+            }, { it.printStackTrace() })
+    }
+
+    private fun clearAllStudyTapesOnCurrentPage() {
+        val onTop = penManager.isSplitModeEnabled && lastEditedTopPane
+        val targetNb = (if (onTop) splitNotebook else notebook) ?: return
+        val targetPage = (if (onTop) splitPages.getOrNull(splitPageIdx) else pages.getOrNull(currentPageIdx)) ?: return
+        val activeList = if (onTop) splitPageTapes else currentPageTapes
+        if (activeList.isEmpty()) return
+        activeList.removeAll { it.pageId == targetPage.id }
+        ioExecutor.execute { repository.deleteAllPageTapes(targetNb.id, targetPage.id) }
+        val snap = activeList.toList()
+        penManager.createObservable()
+            .map { pm ->
+                pm.updatePageTapesAndRender(onTop, snap)
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    runCatching { EpdController.invalidate(surfaceView, UpdateMode.DU) }
+                    if (studyTapeMode) armStudyTapeDash()
+                }
+            }, { it.printStackTrace() })
+    }
+
     private fun launchCropForSelectedImage() {
         val img = binding.lassoOverlay.getSelectionSummary().singleSelectedImage ?: return
         val file = File(img.filePath)
@@ -1888,7 +2275,17 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         currentPageImages += image
         notebookModifiedThisSession = true
         val snapshot = currentPageImages.toList()
-        ioExecutor.execute { repository.upsertPageImage(nb.id, image) }
+        val imageToSave = if (isContinuousNotebook && pages.isNotEmpty()) {
+            val a4H = penManager.continuousA4PageHeight
+            val pIdx = ContinuousPageMapper.pageIndexForVirtualY(image.y + image.height * 0.5f, a4H, pages.size)
+            image.copy(
+                pageId = pages[pIdx].id,
+                y = ContinuousPageMapper.virtualToLocalY(image.y, pIdx, a4H),
+            )
+        } else {
+            image
+        }
+        ioExecutor.execute { repository.upsertPageImage(nb.id, imageToSave) }
         penManager.createObservable()
             .map { pm ->
                 pm.updatePageImagesAndRender(snapshot)
@@ -2150,24 +2547,33 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun loadPageIntoCanvas(page: PageRecord, onLoadedMainThread: (() -> Unit)?) {
+        if (isContinuousNotebook) {
+            val targetIdx = pages.indexOfFirst { it.id == page.id }.coerceAtLeast(0)
+            loadContinuousNotebookIntoCanvas(targetIdx, onLoadedMainThread)
+            return
+        }
         val pdfPath = notebook?.pdfPath
         penManager.setLogicalPageHeightPx(computeLogicalPageHeightPx())
         ioExecutor.execute {
             val shapes = repository.loadPageShapes(page.id)
             val images = repository.listPageImages(page.id)
+            val tapes = repository.listPageTapes(page.id)
             penManager.createObservable()
                 .map { pm ->
-                    pm.loadPageContent(shapes, page.template, pdfPath, page.pdfPageIndex, images)
+                    pm.loadPageContent(shapes, page.template, pdfPath, page.pdfPageIndex, images, tapes)
                     pm.applyCurrentPenState()
                     pm
                 }
                 .subscribe({
                     mainHandler.post {
                         currentPageImages = images.toMutableList()
+                        currentPageTapes = tapes.toMutableList()
                         currentPageDirty = false
                         syncPageHeaderUi()
                         syncZoomPill(ViewportState.IDENTITY)
-                        if (!lassoMode) {
+                        if (studyTapeMode) {
+                            armStudyTapeDash()
+                        } else if (!lassoMode) {
                             resumeAfterToolSwitch()
                         }
                         onLoadedMainThread?.invoke()
@@ -2176,9 +2582,146 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
     }
 
+    private fun shiftShapeY(shape: com.inkcraft.onyx.pen.shape.Shape, deltaY: Float): com.inkcraft.onyx.pen.shape.Shape {
+        if (kotlin.math.abs(deltaY) < 0.01f) return shape
+        val src = shape.touchPointList ?: return shape
+        val out = TouchPointList()
+        for (p in src.points) {
+            if (p == null) continue
+            val copy = com.onyx.android.sdk.data.note.TouchPoint(p)
+            copy.y = p.y + deltaY
+            out.add(copy)
+        }
+        return ShapeUtils.cloneShape(shape, out)
+    }
+
+    private fun loadContinuousNotebookIntoCanvas(scrollToPageIdx: Int, onLoadedMainThread: (() -> Unit)?) {
+        val nb = notebook ?: return
+        val pagesSnapshot = pages.toList()
+        if (pagesSnapshot.isEmpty()) return
+        val a4H = surfaceView.height.takeIf { it > 0 }
+            ?: fullScreenCanvasHeightPx.takeIf { it > 0 }
+            ?: 2480
+        val pdfPath = nb.pdfPath
+        ioExecutor.execute {
+            val metas = ArrayList<PenManager.ContinuousPageMeta>(pagesSnapshot.size)
+            val allVirtualShapes = ArrayList<com.inkcraft.onyx.pen.shape.Shape>()
+            val allVirtualImages = ArrayList<PageImage>()
+            val allVirtualTapes = ArrayList<StudyTape>()
+
+            pagesSnapshot.forEachIndexed { idx, p ->
+                val offsetY = idx * a4H.toFloat()
+                metas += PenManager.ContinuousPageMeta(p.id, idx, p.template, pdfPath, p.pdfPageIndex)
+                for (s in repository.loadPageShapes(p.id)) {
+                    allVirtualShapes += shiftShapeY(s, offsetY)
+                }
+                for (img in repository.listPageImages(p.id)) {
+                    allVirtualImages += img.copy(y = img.y + offsetY)
+                }
+                for (t in repository.listPageTapes(p.id)) {
+                    allVirtualTapes += t.copy(y = t.y + offsetY)
+                }
+            }
+
+            val clampedIdx = scrollToPageIdx.coerceIn(0, pagesSnapshot.lastIndex)
+            val initialVp = ViewportState(1f, 0f, -(clampedIdx * a4H).toFloat())
+            penManager.createObservable()
+                .map { pm ->
+                    pm.loadContinuousNotebookContent(
+                        metas,
+                        a4H,
+                        allVirtualShapes,
+                        allVirtualImages,
+                        allVirtualTapes,
+                        initialVp,
+                    )
+                    pm.applyCurrentPenState()
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        currentPageIdx = clampedIdx
+                        currentPageImages = allVirtualImages.toMutableList()
+                        currentPageTapes = allVirtualTapes.toMutableList()
+                        currentPageDirty = false
+                        syncPageHeaderUi()
+                        syncZoomPill(penManager.viewportState)
+                        if (studyTapeMode) {
+                            armStudyTapeDash()
+                        } else if (!lassoMode) {
+                            resumeAfterToolSwitch()
+                        }
+                        onLoadedMainThread?.invoke()
+                    }
+                }, { it.printStackTrace() })
+        }
+    }
+
+    private fun updateContinuousScrollProgressAfterViewport(vp: ViewportState) {
+        val nb = notebook ?: return
+        if (!nb.isContinuousScroll || pages.isEmpty()) return
+        val a4H = penManager.continuousA4PageHeight
+        val paneRect = penManager.getPaneRect(false)
+        val paneH = paneRect.height().takeIf { it > 0 } ?: surfaceView.height.coerceAtLeast(800)
+        val centerPage = ContinuousPageMapper.pageIndexForVirtualY(
+            vp.screenToPageY(paneH * 0.5f),
+            a4H,
+            pages.size,
+        )
+        if (centerPage != currentPageIdx) {
+            currentPageIdx = centerPage
+            OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, pages.size)
+            syncPageHeaderUi()
+        }
+        if (!nb.isPdfNotebook &&
+            ContinuousPageMapper.shouldAutoAppendNextPage(vp.screenToPageY(paneH.toFloat()), a4H, pages.size)
+        ) {
+            autoAppendContinuousA4Page()
+        }
+    }
+
+    private fun autoAppendContinuousA4Page() {
+        val nb = notebook ?: return
+        if (!nb.isContinuousScroll || nb.isPdfNotebook) return
+        val template = pages.lastOrNull()?.template ?: nb.defaultTemplate
+        ioExecutor.execute {
+            val created = repository.addPage(nb.id, template)
+            mainHandler.post {
+                if (notebook?.id != nb.id || !isContinuousNotebook) return@post
+                val newIdx = pages.size
+                pages += created
+                val meta = PenManager.ContinuousPageMeta(created.id, newIdx, created.template, nb.pdfPath, created.pdfPageIndex)
+                syncPageHeaderUi()
+                runOnPenThread { pm ->
+                    pm.appendContinuousPageMeta(meta)
+                }
+            }
+        }
+    }
+
     private fun switchToPage(targetIdx: Int) {
         if (targetIdx !in pages.indices || targetIdx == currentPageIdx) return
         if (lassoMode) exitLassoMode()
+        if (isContinuousNotebook) {
+            val a4H = penManager.continuousA4PageHeight
+            currentPageIdx = targetIdx
+            syncPageHeaderUi()
+            val targetVp = ViewportState(1f, 0f, -(targetIdx * a4H).toFloat())
+            penManager.createObservable()
+                .map { pm ->
+                    pm.commitViewportAndRender(false, targetVp)
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        syncZoomPill(penManager.viewportState)
+                        runPostMotionDeghostCleanup {
+                            if (studyTapeMode) armStudyTapeDash() else resumeAfterToolSwitch()
+                        }
+                    }
+                }, { it.printStackTrace() })
+            return
+        }
         saveCurrentPageAsync {
             currentPageIdx = targetIdx
             val target = pages[currentPageIdx]
@@ -2205,7 +2748,25 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         Toast.makeText(this, "Added page ${pages.size}", Toast.LENGTH_SHORT).show()
                     }
                     syncPageHeaderUi()
-                    loadPageIntoCanvas(created, null)
+                    if (isContinuousNotebook) {
+                        val meta = PenManager.ContinuousPageMeta(created.id, currentPageIdx, created.template, nb.pdfPath, created.pdfPageIndex)
+                        val a4H = penManager.continuousA4PageHeight
+                        val targetVp = ViewportState(1f, 0f, -(currentPageIdx * a4H).toFloat())
+                        penManager.createObservable()
+                            .map { pm ->
+                                pm.appendContinuousPageMeta(meta)
+                                pm.commitViewportAndRender(false, targetVp)
+                                pm
+                            }
+                            .subscribe({
+                                mainHandler.post {
+                                    syncZoomPill(penManager.viewportState)
+                                    resumeAfterToolSwitch()
+                                }
+                            }, { it.printStackTrace() })
+                    } else {
+                        loadPageIntoCanvas(created, null)
+                    }
                 }
             }
         }
@@ -2292,6 +2853,22 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         mainHandler.postDelayed(autoSaveRunnable, AUTO_SAVE_DELAY_MS)
     }
 
+    private fun partitionVirtualShapesByPage(
+        virtualShapes: List<com.inkcraft.onyx.pen.shape.Shape>,
+        pageCount: Int,
+        a4H: Int,
+    ): List<MutableList<com.inkcraft.onyx.pen.shape.Shape>> {
+        val buckets = List(pageCount) { mutableListOf<com.inkcraft.onyx.pen.shape.Shape>() }
+        for (s in virtualShapes) {
+            val br = s.boundingRect
+            val centerY = br?.centerY() ?: s.touchPointList?.points?.firstOrNull()?.y ?: 0f
+            val pIdx = ContinuousPageMapper.pageIndexForVirtualY(centerY, a4H, pageCount)
+            val local = shiftShapeY(s, -(pIdx * a4H).toFloat())
+            buckets[pIdx] += local
+        }
+        return buckets
+    }
+
     private fun saveCurrentPageAsync(onSavedMainThread: (() -> Unit)?) {
         val nb = notebook
         val pageIdx = currentPageIdx
@@ -2300,8 +2877,38 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             onSavedMainThread?.invoke()
             return
         }
-        val pageId = page.id
         val nbId = nb.id
+        if (nb.isContinuousScroll) {
+            val pagesSnapshot = pages.toList()
+            val a4H = penManager.continuousA4PageHeight
+            penManager.createObservable()
+                .map { pm ->
+                    Triple(pm.snapshotShapesForSave(), pm.canvasWidth, a4H)
+                }
+                .subscribe({ (allVirtualShapes, w, pageH) ->
+                    currentPageDirty = false
+                    val now = System.currentTimeMillis()
+                    val saveW = maxOf(w, pagesSnapshot.firstOrNull()?.widthPx ?: 0)
+                    val buckets = partitionVirtualShapesByPage(allVirtualShapes, pagesSnapshot.size, pageH)
+                    ioExecutor.execute {
+                        pagesSnapshot.forEachIndexed { idx, p ->
+                            repository.savePageShapes(nbId, p.id, buckets[idx], saveW, pageH)
+                        }
+                        NotebookThumbnailCache.invalidateNotebook(this, nbId)
+                        mainHandler.post {
+                            pages.indices.forEach { i ->
+                                pages[i] = pages[i].copy(updatedAt = now, widthPx = saveW, heightPx = pageH)
+                            }
+                            onSavedMainThread?.invoke()
+                        }
+                    }
+                }, {
+                    it.printStackTrace()
+                    onSavedMainThread?.let { cb -> mainHandler.post(cb) }
+                })
+            return
+        }
+        val pageId = page.id
         penManager.createObservable()
             .map { pm ->
                 Triple(pm.snapshotShapesForSave(), pm.canvasWidth, pm.canvasHeight)
@@ -2332,6 +2939,23 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun flushSaveBlockingIfDirty() {
         if (!currentPageDirty) return
         val nb = notebook ?: return
+        if (nb.isContinuousScroll) {
+            try {
+                val pagesSnapshot = pages.toList()
+                if (pagesSnapshot.isEmpty()) return
+                val a4H = penManager.continuousA4PageHeight
+                val saveW = maxOf(penManager.canvasWidth, pagesSnapshot.first().widthPx)
+                val buckets = partitionVirtualShapesByPage(penManager.snapshotShapesForSave(), pagesSnapshot.size, a4H)
+                currentPageDirty = false
+                pagesSnapshot.forEachIndexed { idx, p ->
+                    repository.savePageShapes(nb.id, p.id, buckets[idx], saveW, a4H)
+                }
+                NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+            } catch (t: Throwable) {
+                t.printStackTrace()
+            }
+            return
+        }
         val page = pages.getOrNull(currentPageIdx) ?: return
         try {
             val shapes = penManager.snapshotShapesForSave()
@@ -2533,6 +3157,30 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         sheetBinding.segBtnRefresh.setOnClickListener { applySideButtonAction(SideButtonAction.FULL_REFRESH) }
         syncSideButtonSegments()
 
+        // Page Flow Picker (Paged A4 vs Continuous Infinite Vertical Scroll A4)
+        fun syncEditorFlowSegments() {
+            val cont = notebook?.isContinuousScroll == true
+            EditorialSheetHelper.styleSegment(sheetBinding.segEditorFlowPaged, !cont)
+            EditorialSheetHelper.styleSegment(sheetBinding.segEditorFlowContinuous, cont)
+        }
+
+        fun applyEditorScrollMode(nextMode: NotebookScrollMode) {
+            val currentNb = notebook ?: return
+            if (currentNb.scrollMode == nextMode) return
+            saveCurrentPageAsync {
+                repository.updateNotebookScrollMode(currentNb.id, nextMode)
+                notebook = currentNb.copy(scrollMode = nextMode)
+                syncEditorFlowSegments()
+                EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+                val targetPage = pages.getOrNull(currentPageIdx) ?: return@saveCurrentPageAsync
+                loadPageIntoCanvas(targetPage, null)
+            }
+        }
+
+        sheetBinding.segEditorFlowPaged.setOnClickListener { applyEditorScrollMode(NotebookScrollMode.PAGED) }
+        sheetBinding.segEditorFlowContinuous.setOnClickListener { applyEditorScrollMode(NotebookScrollMode.CONTINUOUS) }
+        syncEditorFlowSegments()
+
         // Visual Page Template Picker (hidden on PDF background pages)
         if (activePage != null && !activePage.isPdfPage && nb != null) {
             sheetBinding.sectionPageTemplate.visibility = View.VISIBLE
@@ -2553,7 +3201,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 }
                 penManager.createObservable()
                     .map { pm ->
-                        pm.applyTemplateAndRender(chosen)
+                        if (isContinuousNotebook) {
+                            pm.updateContinuousPageTemplate(idx, chosen)
+                        } else {
+                            pm.applyTemplateAndRender(chosen)
+                        }
                         pm
                     }
                     .subscribe({}, { it.printStackTrace() })
@@ -2948,8 +3600,25 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun showCreateNotebookFromSidebarDialog() {
         var chosenTemplate = AppUiPrefs.getDefaultTemplate(this)
+        var chosenScrollMode = NotebookScrollMode.PAGED
         val sheetBinding = DialogNewNotebookBinding.inflate(layoutInflater)
         val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 520)
+
+        fun syncSidebarFlowSegments() {
+            EditorialSheetHelper.styleSegment(sheetBinding.segFlowPaged, chosenScrollMode == NotebookScrollMode.PAGED)
+            EditorialSheetHelper.styleSegment(sheetBinding.segFlowContinuous, chosenScrollMode == NotebookScrollMode.CONTINUOUS)
+        }
+        sheetBinding.segFlowPaged.setOnClickListener {
+            chosenScrollMode = NotebookScrollMode.PAGED
+            syncSidebarFlowSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+        sheetBinding.segFlowContinuous.setOnClickListener {
+            chosenScrollMode = NotebookScrollMode.CONTINUOUS
+            syncSidebarFlowSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+        syncSidebarFlowSegments()
 
         EditorialSheetHelper.populateTemplatePicker(
             inflater = layoutInflater,
@@ -2963,7 +3632,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         sheetBinding.btnCancelNewNb.setOnClickListener { dialog.dismiss() }
         sheetBinding.btnCreateNewNb.setOnClickListener {
             val title = sheetBinding.editNotebookTitle.text.toString().trim().ifEmpty { "Untitled Notebook" }
-            val created = repository.createNotebook(title, sidebarActiveFolder?.id, chosenTemplate)
+            val created = repository.createNotebook(title, sidebarActiveFolder?.id, chosenTemplate, chosenScrollMode)
             dialog.dismiss()
             switchOpenNotebookInPlace(created.id)
         }
@@ -3093,9 +3762,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         OpenNotebooksManager.openOrUpdate(topNb, splitPageIdx, total)
         runCatching { EpdController.invalidate(binding.splitTopPane, UpdateMode.DU) }
 
+        syncFloatingOverlayPositions()
         val gen = ++splitRenderGeneration
-        val topBarH = binding.splitTopPane.height.takeIf { it > 0 }
+        val splitStripH = binding.splitTopPane.height.takeIf { it > 0 }
             ?: (37 * resources.displayMetrics.density).toInt()
+        val topBarH = getTopDockBottomPx() + splitStripH
         val excludeViews = collectOverlayExcludeViews()
         val pdfPath = topNb.pdfPath
 
@@ -3103,6 +3774,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             try {
                 val shapes = repository.loadPageShapes(page.id)
                 val images = repository.listPageImages(page.id)
+                val tapes = repository.listPageTapes(page.id)
                 penManager.createObservable()
                     .map { pm ->
                         if (gen == splitRenderGeneration && splitNotebook != null) {
@@ -3115,6 +3787,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                                 topBarH,
                                 excludeViews,
                             )
+                            pm.updatePageTapesAndRender(true, tapes)
                         }
                         pm
                     }
@@ -3124,6 +3797,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                                 return@post
                             }
                             splitPageImages = images.toMutableList()
+                            splitPageTapes = tapes.toMutableList()
                             splitPageDirty = false
                             if (!lassoMode && activeDialogCount == 0) {
                                 resumeAfterToolSwitch()
@@ -3477,7 +4151,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun syncPageHeaderUi() {
         val total = pages.size.coerceAtLeast(1)
         val current = (currentPageIdx + 1).coerceIn(1, total)
-        binding.txtPageIndicator.text = "$current / $total"
+        binding.txtPageIndicator.text = if (isContinuousNotebook) "$current / $total ∞" else "$current / $total"
         notebook?.let { nb ->
             OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, total)
         }
@@ -3551,8 +4225,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             viewBinding.slotColorBar.setBackgroundColor(barColor)
         }
 
-        styleTopTool(binding.toolEraser, binding.iconEraser, !lassoMode && erasing)
+        styleTopTool(binding.toolEraser, binding.iconEraser, !lassoMode && !studyTapeMode && erasing)
         styleTopTool(binding.toolLasso, binding.iconLasso, lassoMode)
+        styleTopTool(binding.toolStudyTape, binding.iconStudyTape, studyTapeMode)
         refreshTopBarOnEink()
     }
 
@@ -3600,17 +4275,30 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 this,
                 object : DrawEraseInputHandler.ShapeCommitCallback {
                     override fun onCommitShape(touchPointList: TouchPointList, heldForAutoShape: Boolean) {
-                        if (floatButtonActivated || demoFloatMenuActivated || dialogOverlayShowing || lassoMode || viewportGestureActive) {
+                        if (floatButtonActivated || demoFloatMenuActivated || dialogOverlayShowing || lassoMode || studyTapeMode || viewportGestureActive) {
                             return
                         }
                         addShape(touchPointList, heldForAutoShape)
                     }
 
                     override fun onTryLiveAutoShape(liveSnapshot: TouchPointList): Boolean {
-                        if (floatButtonActivated || demoFloatMenuActivated || dialogOverlayShowing || lassoMode || viewportGestureActive) {
+                        if (floatButtonActivated || demoFloatMenuActivated || dialogOverlayShowing || lassoMode || studyTapeMode || viewportGestureActive) {
                             return false
                         }
                         return trySnapShapeLiveWhileHolding(liveSnapshot)
+                    }
+
+                    override fun onLiveAutoShapeMove(screenPoint: com.onyx.android.sdk.data.note.TouchPoint) {
+                        val pagePt = penManager.screenToPanePagePoint(screenPoint, liveShapeAdjustTopPane) ?: return
+                        mainHandler.post {
+                            if (binding.interactiveShapeOverlay.isActive) {
+                                binding.interactiveShapeOverlay.updateLiveTip(pagePt.x, pagePt.y)
+                            }
+                        }
+                    }
+
+                    override fun onFinishLiveAutoShape() {
+                        finishLiveAutoShapeAdjustment()
                     }
 
                     override fun onLassoLoopCompleted(touchPointList: TouchPointList) {
@@ -3638,16 +4326,68 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun trySnapShapeLiveWhileHolding(liveSnapshot: TouchPointList): Boolean {
         if (!penBundle.isEnableAutoShape) return false
-        val pagePoints = penManager.screenToPagePoints(liveSnapshot)
-        val recognized = AutoShapeRecognizer.recognizeTouchPoints(pagePoints) ?: return false
-        val roughBounds = ShapeUtils.getBoundingRect(pagePoints)
-        val snappedShape = ShapeUtils.createShape(penBundle, penBundle.currentShapeType, recognized.second)
-        // Immediately snap rough drawing -> crisp geometric shape ON SCREEN while pen is still held down!
+        val topPane = penManager.isActiveInputOnTopPane
+        val pagePoints = penManager.screenToPanePagePoints(liveSnapshot, topPane)
+        val spec = AutoShapeRecognizer.recognizeInteractive(pagePoints) ?: return false
+        liveShapeAdjustTopPane = topPane
+        liveShapeRoughBounds = ShapeUtils.getBoundingRect(pagePoints)
+        val vp = penManager.getViewportState(topPane)
+        val paneTopY = penManager.getPaneTopY(topPane).toFloat()
+        val isMarker = penBundle.currentShapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE
+        val displayColor = com.inkcraft.onyx.pen.data.StrokeColor.toEinkDisplayColor(
+            penBundle.currentStrokeColor,
+            isMarker,
+        )
+        val physicalDpi = applicationContext.resources.displayMetrics.densityDpi.toFloat()
+        val strokePx = (penBundle.currentStrokeWidth * physicalDpi / 25.4f) * vp.scale
         runOnPenThread { pm ->
-            pm.commitSnappedShapeAndRefresh(snappedShape, roughBounds, false)
+            pm.clearRawOverlayForLiveShape()
         }
-        mainHandler.post { showAutoShapeSnappedBadge(recognized.first) }
+        mainHandler.post {
+            runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_QUALITY) }
+            binding.interactiveShapeOverlay.beginLiveShape(
+                initialState = spec,
+                currentViewport = vp,
+                paneTopY = paneTopY,
+                strokeColor = displayColor,
+                strokeWidthPx = strokePx,
+            )
+            showAutoShapeSnappedBadge(spec.kind)
+        }
         return true
+    }
+
+    private fun finishLiveAutoShapeAdjustment() {
+        mainHandler.post {
+            val finalSpec = binding.interactiveShapeOverlay.finishAndHide()
+            if (finalSpec == null) {
+                runCatching { EpdController.clearTransientUpdate(true) }
+                runOnPenThread { pm -> pm.setRawDrawingRenderEnabled(true) }
+                return@post
+            }
+            val finalPoints = AutoShapeRecognizer.buildTouchPoints(finalSpec)
+            val finalShape = ShapeUtils.createShape(penBundle, penBundle.currentShapeType, finalPoints)
+            val combinedBounds = RectF(ShapeUtils.getBoundingRect(finalPoints) ?: RectF())
+            liveShapeRoughBounds?.let { combinedBounds.union(it) }
+            liveShapeRoughBounds = null
+            penManager.createObservable()
+                .map { pm ->
+                    pm.isActiveInputOnTopPane = liveShapeAdjustTopPane
+                    pm.commitSnappedShapeAndRefresh(finalShape, combinedBounds, true)
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        runPostMotionDeghostCleanup()
+                    }
+                }, {
+                    it.printStackTrace()
+                    mainHandler.post {
+                        runCatching { EpdController.clearTransientUpdate(true) }
+                        runOnPenThread { pm -> pm.setRawDrawingRenderEnabled(true) }
+                    }
+                })
+        }
     }
 
     private fun addShape(touchPointList: TouchPointList, heldForAutoShape: Boolean) {

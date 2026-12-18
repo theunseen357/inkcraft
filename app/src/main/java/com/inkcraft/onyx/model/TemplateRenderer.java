@@ -94,15 +94,53 @@ public final class TemplateRenderer {
         }
     }
 
+    /**
+     * Exact integer-cell grid geometry centered symmetrically inside [width] x [height],
+     * preventing floating-point drift and cut-off partial squares on right/bottom edges.
+     */
+    public static final class GridLayout {
+        public final int cols;
+        public final int rows;
+        public final float step;
+        public final float left;
+        public final float top;
+        public final float right;
+        public final float bottom;
+
+        public GridLayout(int cols, int rows, float step, float left, float top, float right, float bottom) {
+            this.cols = cols;
+            this.rows = rows;
+            this.step = step;
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+        }
+    }
+
+    @NonNull
+    public static GridLayout computeGridLayout(int width, int height, float step) {
+        float safeStep = Math.max(8f, step);
+        float minMargin = safeStep * 0.45f;
+        int cols = Math.max(1, (int) Math.floor((width - minMargin * 2f) / safeStep));
+        int rows = Math.max(1, (int) Math.floor((height - minMargin * 2f) / safeStep));
+        float gridW = cols * safeStep;
+        float gridH = rows * safeStep;
+        float left = (width - gridW) * 0.5f;
+        float top = (height - gridH) * 0.5f;
+        return new GridLayout(cols, rows, safeStep, left, top, left + gridW, top + gridH);
+    }
+
     private static void drawGrid(Canvas canvas, int width, int height, float step) {
         Paint linePaint = createLinePaint(LINE_COLOR, 1.25f);
-        float marginX = step * 0.5f;
-        float marginY = step * 0.5f;
-        for (float x = marginX; x <= width - marginX; x += step) {
-            canvas.drawLine(x, marginY, x, height - marginY, linePaint);
+        GridLayout g = computeGridLayout(width, height, step);
+        for (int c = 0; c <= g.cols; c++) {
+            float x = g.left + c * g.step;
+            canvas.drawLine(x, g.top, x, g.bottom, linePaint);
         }
-        for (float y = marginY; y <= height - marginY; y += step) {
-            canvas.drawLine(marginX, y, width - marginX, y, linePaint);
+        for (int r = 0; r <= g.rows; r++) {
+            float y = g.top + r * g.step;
+            canvas.drawLine(g.left, y, g.right, y, linePaint);
         }
     }
 

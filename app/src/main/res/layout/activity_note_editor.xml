@@ -6,19 +6,22 @@
     android:layout_height="match_parent"
     android:background="@color/white">
 
-    <LinearLayout
+    <FrameLayout
         android:id="@+id/editor_root"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="@color/white"
-        android:orientation="vertical">
+        android:background="@color/white">
 
-    <!-- Design 8: Floating Islands Top Dock (3 monochrome pill islands floating cleanly above open paper) -->
+    <!-- Design 8: Floating Islands Top Dock (floats over full-screen paper so UI Scale & Zen NEVER shift or crop the page/grid!) -->
     <LinearLayout
         android:id="@+id/top_bar"
         android:layout_width="match_parent"
         android:layout_height="56dp"
-        android:background="@color/white"
+        android:layout_gravity="top"
+        android:background="@android:color/transparent"
+        android:clickable="true"
+        android:elevation="6dp"
+        android:focusable="true"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingHorizontal="10dp"
@@ -202,6 +205,24 @@
                                 android:layout_height="19dp"
                                 android:layout_gravity="center"
                                 android:src="@drawable/ic_lasso"
+                                app:tint="@color/black" />
+                        </FrameLayout>
+
+                        <!-- Study Tape (Active-Recall Masking Strips) -->
+                        <FrameLayout
+                            android:id="@+id/tool_study_tape"
+                            android:layout_width="34dp"
+                            android:layout_height="32dp"
+                            android:layout_marginEnd="3dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Study Tape">
+
+                            <ImageView
+                                android:id="@+id/icon_study_tape"
+                                android:layout_width="19dp"
+                                android:layout_height="19dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_study_tape"
                                 app:tint="@color/black" />
                         </FrameLayout>
 
@@ -401,12 +422,11 @@
 
     </LinearLayout>
 
-    <!-- Full-Width Unobstructed Onyx SurfaceView Container (owns BOTH Top & Bottom halves in 50/50 Split Mode at 0ms latency!) -->
+    <!-- Full-Screen Unobstructed Onyx SurfaceView Container (ALWAYS 100% physical screen — NEVER resized by UI Scale or Zen!) -->
     <FrameLayout
         android:id="@+id/surfaceView_root"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_height="match_parent">
 
         <SurfaceView
             android:id="@+id/surfaceView"
@@ -436,6 +456,15 @@
                 android:focusable="false"
                 android:scaleType="fitXY" />
         </FrameLayout>
+
+        <!-- Hardware-composited live preview for Hold-to-Snap interactive shape resizing & H/V dashed guides -->
+        <com.inkcraft.onyx.ui.InteractiveShapeOverlayView
+            android:id="@+id/interactive_shape_overlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clickable="false"
+            android:focusable="false"
+            android:visibility="gone" />
 
         <!-- Compact 50/50 Split Screen Top Notebook Control Strip (floats at top of surfaceView_root; excluded in TouchHelper so SurfaceView NEVER resizes!) -->
         <LinearLayout
@@ -741,6 +770,95 @@
             </LinearLayout>
         </HorizontalScrollView>
 
+        <!-- Floating Study Tape Action Island (Active-Recall Masking Strips) -->
+        <HorizontalScrollView
+            android:id="@+id/study_tape_bar"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginHorizontal="14dp"
+            android:layout_marginTop="64dp"
+            android:background="@drawable/bg_island_card"
+            android:overScrollMode="never"
+            android:paddingHorizontal="2dp"
+            android:paddingBottom="2dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp">
+
+                <TextView
+                    android:id="@+id/btn_tape_hide_all"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@drawable/bg_editorial_pill_btn"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Hide All"
+                    android:textColor="@color/black"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btn_tape_reveal_all"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@drawable/bg_editorial_pill_btn"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Reveal All"
+                    android:textColor="@color/black"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btn_tape_delete_mode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@drawable/bg_editorial_pill_btn"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Tap to Delete"
+                    android:textColor="@color/black"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btn_tape_clear_page"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_editorial_pill_btn"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Clear"
+                    android:textColor="@color/black"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btn_tape_done"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:background="@drawable/bg_island_active"
+                    android:gravity="center"
+                    android:paddingHorizontal="12dp"
+                    android:text="Done"
+                    android:textColor="@color/white"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </HorizontalScrollView>
+
         <!-- Floating Island Zen Exit Button (shown ONLY in Zen Fullscreen; excluded in TouchHelper) -->
         <ImageButton
             android:id="@+id/btn_exit_zen"
@@ -760,7 +878,7 @@
 
     </FrameLayout>
 
-    </LinearLayout>
+    </FrameLayout>
 
     <!-- Paper Editorial Left Sidebar Drawer (Parallel Open Notebooks + Library & Folders; zero SurfaceView resize!) -->
     <LinearLayout

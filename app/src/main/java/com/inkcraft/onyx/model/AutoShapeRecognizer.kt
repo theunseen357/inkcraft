@@ -26,12 +26,171 @@ object AutoShapeRecognizer {
         ELLIPSE,
     }
 
+    enum class SnapOrientation {
+        NONE,
+        HORIZONTAL,
+        VERTICAL,
+    }
+
     data class Pt(val x: Float, val y: Float)
 
     data class RecognitionResult(
         val kind: RecognizedKind,
         val points: List<Pt>,
     )
+
+    /**
+     * Mutable-by-copy geometric representation used during live hold-and-drag shape adjustment
+     * before lifting the stylus tip.
+     */
+    data class InteractiveShapeState(
+        val kind: RecognizedKind,
+        val anchorX: Float,
+        val anchorY: Float,
+        val endX: Float,
+        val endY: Float,
+        val rx: Float,
+        val ry: Float,
+        val baseRx: Float,
+        val baseRy: Float,
+        val initialTipDist: Float,
+        val snapOrientation: SnapOrientation,
+        val medianPressure: Float,
+        val baseSize: Float,
+        val baseTimestamp: Long,
+    )
+
+    fun recognizeInteractive(source: TouchPointList): InteractiveShapeState? {
+        val raw = source.points
+        if (raw == null || raw.size < 6) return null
+        val pts = raw.mapNotNull { p -> if (p != null) Pt(p.x, p.y) else null }
+        val recognized = recognize(pts) ?: return null
+        val pressures = raw.mapNotNull { it?.pressure }.filter { it > 0f }.sorted()
+        val medianPressure = if (pressures.isNotEmpty()) pressures[pressures.size / 2] else 0.5f
+        val baseSize = raw.firstOrNull()?.size?.takeIf { it > 0f } ?: 1.0f
+        val baseTs = raw.firstOrNull()?.timestamp ?: System.currentTimeMillis()
+        val lastTip = pts.last()
+
+        return if (recognized.kind == RecognizedKind.LINE) {
+            val first = recognized.points.first()
+            val last = recognized.points.last()
+            val snap = detectLineSnapOrientation(first.x, first.y, last.x, last.y)
+            InteractiveShapeState(
+                kind = RecognizedKind.LINE,
+                anchorX = first.x,
+                anchorY = first.y,
+                endX = last.x,
+                endY = last.y,
+                rx = 0f,
+                ry = 0f,
+                baseRx = 0f,
+                baseRy = 0f,
+                initialTipDist = hypot(last.x - first.x, last.y - first.y).coerceAtLeast(24f),
+                snapOrientation = snap,
+                medianPressure = medianPressure,
+                baseSize = baseSize,
+                baseTimestamp = baseTs,
+            )
+        } else {
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+            for (p in recognized.points) {
+                if (p.x < minX) minX = p.x
+                if (p.y < minY) minY = p.y
+                if (p.x > maxX) maxX = p.x
+                if (p.y > maxY) maxY = p.y
+            }
+            val cx = (minX + maxX) * 0.5f
+            val cy = (minY + maxY) * 0.5f
+            val rx = ((maxX - minX) * 0.5f).coerceAtLeast(16f)
+            val ry = ((maxY - minY) * 0.5f).coerceAtLeast(16f)
+            val initDist = hypot(lastTip.x - cx, lastTip.y - cy).coerceAtLeast(24f)
+            InteractiveShapeState(
+                kind = recognized.kind,
+                anchorX = cx,
+                anchorY = cy,
+                endX = lastTip.x,
+                endY = lastTip.y,
+                rx = rx,
+                ry = ry,
+                baseRx = rx,
+                baseRy = ry,
+                initialTipDist = initDist,
+                snapOrientation = SnapOrientation.NONE,
+                medianPressure = medianPressure,
+                baseSize = baseSize,
+                baseTimestamp = baseTs,
+            )
+        }
+    }
+
+    /**
+     * Updates a live snapped shape as the user keeps holding and drags the stylus tip:
+     *  - LINE: keeps start point anchored, freely adjusts length & angle, snapping cleanly
+     *    within ±4.5° to exact HORIZONTAL or VERTICAL with snapOrientation reported for guides.
+     *  - BOX / SQUARE / CIRCLE / ELLIPSE: keeps center anchored and smoothly scales size
+     *    proportionally as the stylus moves outward or inward from center.
+     */
+    fun updateInteractiveTip(state: InteractiveShapeState, tipX: Float, tipY: Float): InteractiveShapeState {
+        return if (state.kind == RecognizedKind.LINE) {
+            val dx = tipX - state.anchorX
+            val dy = tipY - state.anchorY
+            val len = hypot(dx, dy)
+            val snap = if (len >= 20f) detectLineSnapOrientation(state.anchorX, state.anchorY, tipX, tipY, 4.5) else SnapOrientation.NONE
+            val endX = if (snap == SnapOrientation.VERTICAL) state.anchorX else tipX
+            val endY = if (snap == SnapOrientation.HORIZONTAL) state.anchorY else tipY
+            state.copy(endX = endX, endY = endY, snapOrientation = snap)
+        } else {
+            val curDist = hypot(tipX - state.anchorX, tipY - state.anchorY).coerceAtLeast(16f)
+            val scale = (curDist / state.initialTipDist.coerceAtLeast(16f)).coerceIn(0.20f, 5.0f)
+            state.copy(
+                endX = tipX,
+                endY = tipY,
+                rx = (state.baseRx * scale).coerceAtLeast(16f),
+                ry = (state.baseRy * scale).coerceAtLeast(16f),
+            )
+        }
+    }
+
+    fun buildTouchPoints(state: InteractiveShapeState): TouchPointList {
+        val pts = when (state.kind) {
+            RecognizedKind.LINE -> sampleLine(state.anchorX, state.anchorY, state.endX, state.endY)
+            RecognizedKind.RECTANGLE, RecognizedKind.SQUARE -> sampleRect(
+                state.anchorX - state.rx,
+                state.anchorY - state.ry,
+                state.anchorX + state.rx,
+                state.anchorY + state.ry,
+            )
+            RecognizedKind.CIRCLE, RecognizedKind.ELLIPSE -> sampleEllipse(
+                state.anchorX,
+                state.anchorY,
+                state.rx,
+                state.ry,
+            )
+        }
+        val out = TouchPointList()
+        pts.forEachIndexed { idx, p ->
+            out.add(TouchPoint(p.x, p.y, state.medianPressure, state.baseSize, state.baseTimestamp + idx * 4L))
+        }
+        return out
+    }
+
+    private fun detectLineSnapOrientation(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        toleranceDeg: Double = 6.0,
+    ): SnapOrientation {
+        val absAngle = abs(Math.toDegrees(atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())))
+        return when {
+            absAngle <= toleranceDeg || abs(absAngle - 180.0) <= toleranceDeg -> SnapOrientation.HORIZONTAL
+            abs(absAngle - 90.0) <= toleranceDeg -> SnapOrientation.VERTICAL
+            else -> SnapOrientation.NONE
+        }
+    }
 
     fun recognizeTouchPoints(source: TouchPointList): Pair<RecognizedKind, TouchPointList>? {
         val raw = source.points

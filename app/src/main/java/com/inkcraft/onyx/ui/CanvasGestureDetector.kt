@@ -29,6 +29,7 @@ class CanvasGestureDetector(
         fun onViewportGestureEnd(finalViewport: ViewportState)
         fun onSwipeNextPage(anchorY: Float)
         fun onSwipePrevPage(anchorY: Float)
+        fun onSingleFingerTap(x: Float, y: Float) {}
     }
 
     private enum class Mode {
@@ -199,19 +200,24 @@ class CanvasGestureDetector(
             MotionEvent.ACTION_UP -> {
                 when (mode) {
                     Mode.SINGLE_FINGER_TRACKING -> {
-                        val (viewW, _, _) = callbacks.getPaneBounds(downY)
-                        val vp = callbacks.getViewport(downY)
-                        if (!vp.isScaled && viewW > 0f) {
-                            val dx = event.x - downX
-                            val dy = event.y - downY
-                            val absDx = abs(dx)
-                            val absDy = abs(dy)
-                            // Deliberate nearly edge-to-edge horizontal swipe (>= 45% screen width)
-                            if (absDx >= viewW * SWIPE_WIDTH_FRACTION && absDx > absDy * SWIPE_HORIZONTAL_RATIO) {
-                                if (dx < 0f) {
-                                    callbacks.onSwipeNextPage(downY)
-                                } else {
-                                    callbacks.onSwipePrevPage(downY)
+                        val dx = event.x - downX
+                        val dy = event.y - downY
+                        val absDx = abs(dx)
+                        val absDy = abs(dy)
+                        val tapDist = hypot(dx, dy)
+                        if (tapDist <= SINGLE_TAP_SLOP_PX && (now - multiTapStartTime) <= SINGLE_TAP_MAX_DURATION_MS) {
+                            callbacks.onSingleFingerTap(event.x, event.y)
+                        } else {
+                            val (viewW, _, _) = callbacks.getPaneBounds(downY)
+                            val vp = callbacks.getViewport(downY)
+                            if (!vp.isScaled && viewW > 0f) {
+                                // Deliberate nearly edge-to-edge horizontal swipe (>= 45% screen width)
+                                if (absDx >= viewW * SWIPE_WIDTH_FRACTION && absDx > absDy * SWIPE_HORIZONTAL_RATIO) {
+                                    if (dx < 0f) {
+                                        callbacks.onSwipeNextPage(downY)
+                                    } else {
+                                        callbacks.onSwipePrevPage(downY)
+                                    }
                                 }
                             }
                         }
@@ -296,5 +302,7 @@ class CanvasGestureDetector(
         private const val DOUBLE_TAP_GAP_MS = 560L
         private const val SWIPE_WIDTH_FRACTION = 0.45f
         private const val SWIPE_HORIZONTAL_RATIO = 2.1f
+        private const val SINGLE_TAP_SLOP_PX = 32f
+        private const val SINGLE_TAP_MAX_DURATION_MS = 360L
     }
 }

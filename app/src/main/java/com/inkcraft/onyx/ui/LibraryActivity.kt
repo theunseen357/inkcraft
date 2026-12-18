@@ -659,8 +659,31 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun showCreateNotebookDialog() {
         var chosenTemplate = AppUiPrefs.getDefaultTemplate(this)
+        var chosenScrollMode = com.inkcraft.onyx.model.NotebookScrollMode.PAGED
         val sheetBinding = DialogNewNotebookBinding.inflate(layoutInflater)
         val dialog = EditorialSheetHelper.createSheetDialog(this, sheetBinding.root, maxWidthDp = 540)
+
+        fun syncFlowSegments() {
+            EditorialSheetHelper.styleSegment(
+                sheetBinding.segFlowPaged,
+                chosenScrollMode == com.inkcraft.onyx.model.NotebookScrollMode.PAGED,
+            )
+            EditorialSheetHelper.styleSegment(
+                sheetBinding.segFlowContinuous,
+                chosenScrollMode == com.inkcraft.onyx.model.NotebookScrollMode.CONTINUOUS,
+            )
+        }
+        sheetBinding.segFlowPaged.setOnClickListener {
+            chosenScrollMode = com.inkcraft.onyx.model.NotebookScrollMode.PAGED
+            syncFlowSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+        sheetBinding.segFlowContinuous.setOnClickListener {
+            chosenScrollMode = com.inkcraft.onyx.model.NotebookScrollMode.CONTINUOUS
+            syncFlowSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+        syncFlowSegments()
 
         EditorialSheetHelper.populateTemplatePicker(
             inflater = layoutInflater,
@@ -674,7 +697,7 @@ class LibraryActivity : AppCompatActivity() {
         sheetBinding.btnCancelNewNb.setOnClickListener { dialog.dismiss() }
         sheetBinding.btnCreateNewNb.setOnClickListener {
             val title = sheetBinding.editNotebookTitle.text.toString().trim().ifEmpty { "Untitled Notebook" }
-            val created = repository.createNotebook(title, activeFolder?.id, chosenTemplate)
+            val created = repository.createNotebook(title, activeFolder?.id, chosenTemplate, chosenScrollMode)
             dialog.dismiss()
             reloadData()
             openNotebook(created)

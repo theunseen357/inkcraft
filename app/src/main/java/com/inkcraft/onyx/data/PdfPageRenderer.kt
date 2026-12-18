@@ -59,6 +59,7 @@ object PdfPageRenderer {
             val file = File(pdfPath)
             if (!file.exists()) return null
             val out = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+            out.density = Bitmap.DENSITY_NONE
             out.eraseColor(Color.WHITE)
             try {
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -197,7 +198,8 @@ object PdfPageRenderer {
     ): Boolean {
         val bmp = renderPageFit(pdfPath, pageIndex, targetWidth, targetHeight) ?: return false
         if (bmp.isRecycled) return false
-        canvas.drawBitmap(bmp, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+        val dst = RectF(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat())
+        canvas.drawBitmap(bmp, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
         return true
     }
 
