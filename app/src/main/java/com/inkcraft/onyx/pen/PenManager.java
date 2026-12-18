@@ -936,9 +936,114 @@ public class PenManager {
     }
 
     /**
-     * Fast 30-60fps viewport preview blitted directly to SurfaceView during active pinch/pan
-     * while EpdController ANIMATION_X transient mode is active. In Split Mode, clips strictly
-     * to the targeted half so the other notebook stays crisp and undisturbed!
+     * Immutable full-page snapshot used by the hardware-composited GPU ImageView during 2-finger
+     * Zoom & Pan so moving around while zoomed shows the ENTIRE page cleanly with ZERO white voids
+     * and ZERO SurfaceView lock backlog!
+     */
+    public static final class PanSnapshot {
+        @NonNull
+        public final Bitmap bitmap;
+        @NonNull
+        public final Rect paneRect;
+        public final int fullPageWidth;
+        public final int fullPageHeight;
+
+        public PanSnapshot(@NonNull Bitmap bitmap, @NonNull Rect paneRect, int fullPageWidth, int fullPageHeight) {
+            this.bitmap = bitmap;
+            this.paneRect = paneRect;
+            this.fullPageWidth = fullPageWidth;
+            this.fullPageHeight = fullPageHeight;
+        }
+    }
+
+    /**
+     * Builds a compact full-page snapshot (~1080x1440) of the target pane (Top or Bottom in Split
+     * Mode, or full page in normal mode) ONCE when a 2-finger Zoom/Pan gesture starts.
+     * - At 1.0x fullscreen, simply downsamples the existing rendered bitmap (~2ms).
+     * - When already zoomed or in Split Mode, renders the full logical page so panning reveals
+     *   all surrounding notes, grid lines, images, and PDF content seamlessly without white voids.
+     */
+    @WorkerThread
+    @Nullable
+    public PanSnapshot createFullPagePanSnapshot(boolean topPane) {
+        int fullW = getCanvasWidth();
+        int fullH = getCanvasHeight();
+        if (fullW <= 0 || fullH <= 0) {
+            return null;
+        }
+        boolean targetTop = splitModeEnabled && topPane;
+        Rect paneRect = splitModeEnabled ? getPaneRect(targetTop) : new Rect(0, 0, fullW, fullH);
+        if (paneRect.width() <= 0 || paneRect.height() <= 0) {
+            return null;
+        }
+        int pageH = getLogicalPageHeight(fullH);
+        float maxDim = Math.max(fullW, pageH);
+        float snapScale = maxDim > 1440f ? (1440f / maxDim) : 1f;
+        int bmpW = Math.max(16, Math.round(fullW * snapScale));
+        int bmpH = Math.max(16, Math.round(pageH * snapScale));
+
+        Bitmap snap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(snap);
+
+        Bitmap existing = getRenderContext().bitmap;
+        if (!splitModeEnabled
+                && !viewportState.isZoomed()
+                && existing != null
+                && !existing.isRecycled()
+                && existing.getWidth() == fullW
+                && existing.getHeight() == pageH) {
+            Paint filterPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            c.drawBitmap(existing, new Rect(0, 0, fullW, pageH), new Rect(0, 0, bmpW, bmpH), filterPaint);
+            return new PanSnapshot(snap, paneRect, fullW, pageH);
+        }
+
+        c.drawColor(Color.WHITE);
+        int save = c.save();
+        c.scale(bmpW / (float) fullW, bmpH / (float) pageH);
+
+        String pdfPath = targetTop ? splitPdfPath : currentPdfPath;
+        int pdfIdx = targetTop ? splitPdfPageIndex : currentPdfPageIndex;
+        PageTemplate tpl = targetTop ? splitPageTemplate : pageTemplate;
+        boolean drewPdf = false;
+        if (pdfPath != null && !pdfPath.isEmpty() && pdfIdx >= 0) {
+            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(c, pdfPath, pdfIdx, fullW, pageH);
+        }
+        if (!drewPdf) {
+            TemplateRenderer.drawTemplate(c, fullW, pageH, tpl, null);
+        }
+
+        List<PageImage> imgs = targetTop ? getSplitPageImagesSnapshot() : getPageImagesSnapshot();
+        if (!imgs.isEmpty()) {
+            Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            for (PageImage img : imgs) {
+                Bitmap imgBmp = getOrLoadImageBitmap(img.getFilePath());
+                if (imgBmp != null && !imgBmp.isRecycled()) {
+                    RectF dst = new RectF(img.getX(), img.getY(), img.getX() + img.getWidth(), img.getY() + img.getHeight());
+                    c.drawBitmap(imgBmp, null, dst, imgPaint);
+                }
+            }
+        }
+
+        List<Shape> shapes = targetTop ? splitDrawShape : drawShape;
+        if (!shapes.isEmpty()) {
+            RendererHelper helper = new RendererHelper();
+            RendererHelper.RenderContext ctx = helper.getRenderContext();
+            ctx.bitmap = snap;
+            ctx.canvas = c;
+            ctx.viewPoint = new Point(0, 0);
+            for (Shape s : shapes) {
+                if (s != null) {
+                    s.setTransparent(false);
+                    s.render(ctx);
+                }
+            }
+        }
+        c.restoreToCount(save);
+        return new PanSnapshot(snap, paneRect, fullW, pageH);
+    }
+
+    /**
+     * Legacy fallback viewport preview blitted directly to SurfaceView.
      */
     @WorkerThread
     public void previewViewportOnScreen(@NonNull ViewportState base, @NonNull ViewportState current) {

@@ -55,6 +55,9 @@ public final class TemplateRenderer {
             case GRID:
                 drawGrid(canvas, width, height, Math.max(44f, width / 24f));
                 break;
+            case MEDIUM_GRID:
+                drawGrid(canvas, width, height, Math.max(36f, width / 30f));
+                break;
             case SMALL_GRID:
                 drawGrid(canvas, width, height, Math.max(28f, width / 38f));
                 break;

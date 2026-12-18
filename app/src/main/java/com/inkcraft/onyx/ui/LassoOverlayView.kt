@@ -43,7 +43,8 @@ import kotlin.math.min
  *    at 0ms latency, then passed into [applyHardwareLassoLoop] on pen-up!
  *  - Once items are selected, this overlay handles Move, 4-corner proportional Resize, Duplicate,
  *    real Copy/Paste (via [LassoClipboard]), Recolor, Crop Image, and Delete.
- *  - Uses crisp View-scoped UpdateMode.DU ONLY while dragging/resizing (never blurry ANIMATION_X).
+ *  - Uses smooth high-quality A2 grayscale UpdateMode.ANIMATION_QUALITY while dragging/resizing
+ *    (never harsh 1-bit ANIMATION_X), followed by spotless GU cleanup on lift.
  */
 class LassoOverlayView @JvmOverloads constructor(
     context: Context,
@@ -664,11 +665,11 @@ class LassoOverlayView @JvmOverloads constructor(
             if (pts.size < 2) continue
             val isMarker = shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE
             if (isMarker) {
-                // Keep highlights distinctly visible in 4-level DU4 fast E-Ink refresh mode
+                // Keep highlights distinctly visible in high-quality A2 grayscale refresh mode
                 val baseColor = StrokeColor.toEinkDisplayColor(shape.strokeColor, true)
                 val lum = (0.299f * Color.red(baseColor) + 0.587f * Color.green(baseColor) + 0.114f * Color.blue(baseColor)).toInt()
-                val g = lum.coerceIn(72, 130)
-                previewStrokePaint.color = Color.argb(195, g, g, g)
+                val g = lum.coerceIn(60, 115)
+                previewStrokePaint.color = Color.argb(215, g, g, g)
                 previewStrokePaint.strokeWidth = max(4f, shape.renderStrokeWidth * viewport.scale)
             } else {
                 previewStrokePaint.color = shape.strokeColor
@@ -837,9 +838,9 @@ class LassoOverlayView @JvmOverloads constructor(
                         floatingDragging = true
                         surfaceLiftedForDrag = false
                         val gen = ++dragSessionGen
-                        // Use 4-level fast Direct Update (DU4) instead of harsh 1-bit ANIMATION_X:
-                        // preserves gray/yellow markers AND cleanly erases old frames without smear trails!
-                        runCatching { EpdController.applyTransientUpdate(UpdateMode.DU4) }
+                        // Smooth high-quality A2 grayscale mode (~25-30 FPS, 3x smoother than DU4
+                        // while preserving gray markers and avoiding harsh 1-bit ANIMATION_X smears!)
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_QUALITY) }
                         val unselectedShapes = allShapes.filterIndexed { idx, _ -> idx !in selectedShapeIndices }
                         val unselectedImgs = allImages.filter { it.id !in selectedImageIds }
                         invalidate()
@@ -850,7 +851,7 @@ class LassoOverlayView @JvmOverloads constructor(
                             }
                         }
                     } else {
-                        runCatching { EpdController.applyTransientUpdate(UpdateMode.DU4) }
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_QUALITY) }
                         invalidate()
                     }
                 } else {
@@ -880,7 +881,7 @@ class LassoOverlayView @JvmOverloads constructor(
                             val targetTy = liveTranslateY * viewport.scale
                             val now = SystemClock.uptimeMillis()
                             val deltaMoved = hypot(targetTx - lastGhostAppliedTx, targetTy - lastGhostAppliedTy)
-                            if (now - lastGhostUpdateUptimeMs >= GHOST_MOVE_INTERVAL_MS && deltaMoved >= 3f) {
+                            if (now - lastGhostUpdateUptimeMs >= GHOST_MOVE_INTERVAL_MS && deltaMoved >= 2f) {
                                 lastGhostUpdateUptimeMs = now
                                 lastGhostAppliedTx = targetTx
                                 lastGhostAppliedTy = targetTy
@@ -906,7 +907,7 @@ class LassoOverlayView @JvmOverloads constructor(
                         if (floatingDragging) {
                             val now = SystemClock.uptimeMillis()
                             if (now - lastGhostUpdateUptimeMs >= GHOST_MOVE_INTERVAL_MS &&
-                                abs(uniform - lastGhostAppliedScale) >= 0.015f
+                                abs(uniform - lastGhostAppliedScale) >= 0.01f
                             ) {
                                 lastGhostUpdateUptimeMs = now
                                 lastGhostAppliedScale = uniform
@@ -939,8 +940,7 @@ class LassoOverlayView @JvmOverloads constructor(
                         g.scaleX = liveScaleX
                         g.scaleY = liveScaleY
                     }
-                }
-                if (wasFloating || activeDrag) {
+                } else if (activeDrag) {
                     runCatching { EpdController.clearTransientUpdate(true) }
                 }
 
@@ -955,6 +955,7 @@ class LassoOverlayView @JvmOverloads constructor(
                         restoreCb.invoke { finishFloatingDragCleanup() }
                     } else {
                         finishFloatingDragCleanup()
+                        runCatching { EpdController.clearTransientUpdate(true) }
                     }
                 } else {
                     invalidate()
@@ -1207,6 +1208,6 @@ class LassoOverlayView @JvmOverloads constructor(
         private const val HANDLE_HALF = 11f
         private const val GHOST_PAD_PX = 20f
         private const val MAX_GHOST_BITMAP_DIM = 2048f
-        private const val GHOST_MOVE_INTERVAL_MS = 48L
+        private const val GHOST_MOVE_INTERVAL_MS = 20L
     }
 }

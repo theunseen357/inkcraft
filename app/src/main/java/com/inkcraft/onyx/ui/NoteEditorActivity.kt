@@ -3,6 +3,7 @@ package com.inkcraft.onyx.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -152,8 +153,17 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var lastCanUndo: Boolean? = null
     private var lastCanRedo: Boolean? = null
     private var gestureBaseViewport: ViewportState = ViewportState.IDENTITY
+    private var latestGestureViewport: ViewportState = ViewportState.IDENTITY
+    private var panPreviewBitmap: Bitmap? = null
+    private var panPreviewGeneration: Int = 0
+    private var panPreviewMounted: Boolean = false
+    private var lastAppliedPanScale: Float = 1f
+    private var lastAppliedPanOx: Float = 0f
+    private var lastAppliedPanOy: Float = 0f
     private var lastPreviewPostMs: Long = 0L
     private var lastPenSwitchUptimeMs: Long = 0L
+
+    private class PanSnapshotHolder(val snapshot: PenManager.PanSnapshot?)
 
     private var notebook: NotebookRecord? = null
     private var pages: MutableList<PageRecord> = mutableListOf()
@@ -460,6 +470,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         mainHandler.removeCallbacks(splitAutoSaveRunnable)
         mainHandler.removeCallbacks(hideShapeBadgeRunnable)
         mainHandler.removeCallbacks(penAwayFallbackRunnable)
+        viewportGestureActive = false
+        panPreviewGeneration++
+        hideAndRecyclePanPreview()
         runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         flushSplitSaveBlockingIfDirty()
@@ -503,6 +516,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         mainHandler.removeCallbacks(splitAutoSaveRunnable)
         mainHandler.removeCallbacks(hideShapeBadgeRunnable)
         mainHandler.removeCallbacks(penAwayFallbackRunnable)
+        viewportGestureActive = false
+        panPreviewGeneration++
+        hideAndRecyclePanPreview()
         runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         flushSplitSaveBlockingIfDirty()
@@ -734,33 +750,78 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             override fun onViewportGestureStart(anchorY: Float, baseViewport: ViewportState) {
                 if (lassoMode || dialogOverlayShowing) return
                 viewportGestureActive = true
-                gestureTargetsTopPane = penManager.isScreenYInTopPane(anchorY)
+                val topPane = penManager.isScreenYInTopPane(anchorY)
+                gestureTargetsTopPane = topPane
                 gestureBaseViewport = baseViewport
+                latestGestureViewport = baseViewport
                 lastPreviewPostMs = 0L
-                runOnPenThread { pm ->
-                    pm.setRawDrawingEnabled(false)
-                }
-                runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
+                panPreviewMounted = false
+                val gen = ++panPreviewGeneration
+                // High-quality A2 grayscale animation mode (~25-30 FPS, crisp & clean — NEVER harsh ANIMATION_X!)
+                runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_QUALITY) }
+                penManager.createObservable()
+                    .map { pm ->
+                        pm.setRawDrawingEnabled(false)
+                        PanSnapshotHolder(pm.createFullPagePanSnapshot(topPane))
+                    }
+                    .subscribe({ holder ->
+                        val snap = holder.snapshot
+                        mainHandler.post {
+                            if (!viewportGestureActive || gen != panPreviewGeneration) {
+                                snap?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                                return@post
+                            }
+                            if (snap == null) return@post
+                            hideAndRecyclePanPreview()
+                            panPreviewBitmap = snap.bitmap
+
+                            val clipLp = (binding.viewportPanClip.layoutParams as? FrameLayout.LayoutParams)
+                                ?: FrameLayout.LayoutParams(snap.paneRect.width(), snap.paneRect.height())
+                            clipLp.leftMargin = snap.paneRect.left
+                            clipLp.topMargin = snap.paneRect.top
+                            clipLp.width = snap.paneRect.width()
+                            clipLp.height = snap.paneRect.height()
+                            binding.viewportPanClip.layoutParams = clipLp
+
+                            val imgLp = (binding.viewportPanPreview.layoutParams as? FrameLayout.LayoutParams)
+                                ?: FrameLayout.LayoutParams(snap.fullPageWidth, snap.fullPageHeight)
+                            imgLp.width = snap.fullPageWidth
+                            imgLp.height = snap.fullPageHeight
+                            binding.viewportPanPreview.layoutParams = imgLp
+
+                            binding.viewportPanPreview.setImageBitmap(snap.bitmap)
+                            applyPanPreviewTransform(latestGestureViewport)
+                            binding.viewportPanClip.visibility = View.VISIBLE
+                            panPreviewMounted = true
+                            lastPreviewPostMs = SystemClock.uptimeMillis()
+                        }
+                    }, { it.printStackTrace() })
             }
 
             override fun onViewportGestureUpdate(newViewport: ViewportState) {
                 if (!viewportGestureActive) return
-                val now = System.currentTimeMillis()
-                if (now - lastPreviewPostMs < 24L) return
+                latestGestureViewport = newViewport
+                if (!panPreviewMounted) return
+                val now = SystemClock.uptimeMillis()
+                if (now - lastPreviewPostMs < PAN_PREVIEW_INTERVAL_MS) return
+                val dScale = kotlin.math.abs(newViewport.scale - lastAppliedPanScale)
+                val dMove = kotlin.math.hypot(
+                    (newViewport.offsetX - lastAppliedPanOx).toDouble(),
+                    (newViewport.offsetY - lastAppliedPanOy).toDouble(),
+                )
+                if (dScale < 0.004f && dMove < 2.0) return
                 lastPreviewPostMs = now
-                val base = gestureBaseViewport
-                val topPane = gestureTargetsTopPane
-                runOnPenThread { pm ->
-                    pm.previewViewportOnScreen(topPane, base, newViewport)
-                }
-                syncZoomPill(newViewport)
+                applyPanPreviewTransform(newViewport)
             }
 
             override fun onViewportGestureEnd(finalViewport: ViewportState) {
                 if (!viewportGestureActive) return
                 viewportGestureActive = false
+                panPreviewGeneration++
                 val topPane = gestureTargetsTopPane
-                runCatching { EpdController.clearTransientUpdate(true) }
+                if (panPreviewMounted) {
+                    applyPanPreviewTransform(finalViewport)
+                }
                 penManager.createObservable()
                     .map { pm ->
                         pm.commitViewportAndRender(topPane, finalViewport)
@@ -768,10 +829,24 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     }
                     .subscribe({
                         mainHandler.post {
+                            // Drop floating GPU preview & leave fast mode ONLY AFTER razor-sharp 300 PPI
+                            // SurfaceView frame is posted, then run ONE spotless non-flashing GU cleanup!
+                            hideAndRecyclePanPreview()
+                            runCatching {
+                                EpdController.clearTransientUpdate(false)
+                                EpdController.invalidate(binding.surfaceViewRoot, UpdateMode.GU)
+                            }
                             syncZoomPill(penManager.getViewportState(topPane))
                             resumeAfterToolSwitch()
                         }
-                    }, { it.printStackTrace() })
+                    }, {
+                        it.printStackTrace()
+                        mainHandler.post {
+                            hideAndRecyclePanPreview()
+                            runCatching { EpdController.clearTransientUpdate(true) }
+                            resumeAfterToolSwitch()
+                        }
+                    })
             }
 
             override fun onSwipeNextPage(anchorY: Float) {
@@ -794,6 +869,33 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 }
             }
         })
+    }
+
+    private fun applyPanPreviewTransform(vp: ViewportState) {
+        val preview = binding.viewportPanPreview
+        preview.pivotX = 0f
+        preview.pivotY = 0f
+        preview.scaleX = vp.scale
+        preview.scaleY = vp.scale
+        preview.translationX = vp.offsetX
+        preview.translationY = vp.offsetY
+        lastAppliedPanScale = vp.scale
+        lastAppliedPanOx = vp.offsetX
+        lastAppliedPanOy = vp.offsetY
+    }
+
+    private fun hideAndRecyclePanPreview() {
+        panPreviewMounted = false
+        binding.viewportPanClip.visibility = View.GONE
+        binding.viewportPanPreview.setImageBitmap(null)
+        binding.viewportPanPreview.scaleX = 1f
+        binding.viewportPanPreview.scaleY = 1f
+        binding.viewportPanPreview.translationX = 0f
+        binding.viewportPanPreview.translationY = 0f
+        panPreviewBitmap?.let { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        panPreviewBitmap = null
     }
 
     private fun initSurfaceView() {
@@ -962,10 +1064,19 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     pm
                 }
                 .subscribe({
-                    mainHandler.post { onRestored() }
+                    mainHandler.post {
+                        onRestored()
+                        runCatching {
+                            EpdController.clearTransientUpdate(false)
+                            EpdController.invalidate(binding.surfaceViewRoot, UpdateMode.GU)
+                        }
+                    }
                 }, {
                     it.printStackTrace()
-                    mainHandler.post { onRestored() }
+                    mainHandler.post {
+                        onRestored()
+                        runCatching { EpdController.clearTransientUpdate(true) }
+                    }
                 })
         }
         binding.lassoOverlay.onMutationCommitted = { updatedShapes, updatedImages, shapesChanged, deletedImages ->
@@ -995,12 +1106,16 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 .subscribe({
                     mainHandler.post {
                         binding.lassoOverlay.finishFloatingDragCleanup()
-                        runCatching { EpdController.invalidate(surfaceView, UpdateMode.GU) }
+                        runCatching {
+                            EpdController.clearTransientUpdate(false)
+                            EpdController.invalidate(binding.surfaceViewRoot, UpdateMode.GU)
+                        }
                     }
                 }, {
                     it.printStackTrace()
                     mainHandler.post {
                         binding.lassoOverlay.finishFloatingDragCleanup()
+                        runCatching { EpdController.clearTransientUpdate(true) }
                     }
                 })
         }
@@ -3645,7 +3760,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     @Subscribe(threadMode = ThreadMode.MAIN)
     fun onApplyFastModeEvent(event: ApplyFastModeEvent) {
         if (event.enable) {
-            EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X)
+            EpdController.applyTransientUpdate(UpdateMode.ANIMATION_QUALITY)
         } else {
             EpdController.clearTransientUpdate(true)
         }
@@ -3693,6 +3808,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         private const val ONYX_ACTION_REQUIRE_FLOAT_BUTTON_STATUS = "onyx.action.REQUIRE_FLOAT_BUTTON_STATUS"
         private const val ARGS_STATUS = "args_status"
         private const val AUTO_SAVE_DELAY_MS = 900L
+        private const val PAN_PREVIEW_INTERVAL_MS = 20L
         private const val PREFS_NAME = "inkcraft_onyx_prefs"
         private const val KEY_PEN_UP_REFRESH = "pen_up_refresh"
         private const val KEY_PEN_UP_DELAY_MS = "pen_up_delay_ms"

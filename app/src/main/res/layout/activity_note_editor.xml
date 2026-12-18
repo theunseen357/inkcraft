@@ -413,6 +413,30 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+        <!-- Hardware-composited clipped container for silky-smooth, zero-void 2-finger Zoom & Pan -->
+        <FrameLayout
+            android:id="@+id/viewport_pan_clip"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="top|start"
+            android:background="@color/white"
+            android:clickable="false"
+            android:clipChildren="true"
+            android:clipToPadding="true"
+            android:focusable="false"
+            android:visibility="gone">
+
+            <ImageView
+                android:id="@+id/viewport_pan_preview"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="top|start"
+                android:clickable="false"
+                android:contentDescription="Zoom and pan preview"
+                android:focusable="false"
+                android:scaleType="fitXY" />
+        </FrameLayout>
+
         <!-- Compact 50/50 Split Screen Top Notebook Control Strip (floats at top of surfaceView_root; excluded in TouchHelper so SurfaceView NEVER resizes!) -->
         <LinearLayout
             android:id="@+id/split_top_pane"

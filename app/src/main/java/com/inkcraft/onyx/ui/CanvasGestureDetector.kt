@@ -61,6 +61,8 @@ class CanvasGestureDetector(
     private var lastFocusX = 0f
     private var lastFocusY = 0f
     private var lastSpan = 0f
+    private var pinchLockBaseSpan = 0f
+    private var pinchZoomUnlocked = false
     private var activeViewport = ViewportState.IDENTITY
 
     fun onTouchEvent(event: MotionEvent): Boolean {
@@ -99,7 +101,9 @@ class CanvasGestureDetector(
                     val (fx, fy, span) = computeFocusAndSpan(event)
                     lastFocusX = fx
                     lastFocusY = fy
-                    lastSpan = span.coerceAtLeast(10f)
+                    val safeSpan = span.coerceAtLeast(10f)
+                    lastSpan = safeSpan
+                    pinchLockBaseSpan = safeSpan
                 } else if (count >= 2 && mode != Mode.PINCH_PAN) {
                     multiTapPeakFingers = maxOf(multiTapPeakFingers, count)
                     val (fx, fy, span) = computeFocusAndSpan(event)
@@ -131,7 +135,12 @@ class CanvasGestureDetector(
                                 callbacks.onViewportGestureStart(gestureAnchorY, activeViewport)
                                 lastFocusX = fx
                                 lastFocusY = fy
-                                lastSpan = span.coerceAtLeast(10f)
+                                val safeSpan = span.coerceAtLeast(10f)
+                                lastSpan = safeSpan
+                                pinchLockBaseSpan = safeSpan
+                                // Unlock zoom immediately if the user initiated with a pinch; otherwise lock scale
+                                // during pure 2-finger pan until finger distance intentionally spreads/pinches.
+                                pinchZoomUnlocked = spanDelta > PINCH_SLOP_PX
                             }
                         }
                     }
@@ -144,11 +153,15 @@ class CanvasGestureDetector(
                             val (fx, fy, span) = computeFocusAndSpan(event)
                             val safePrevSpan = lastSpan.coerceAtLeast(10f)
                             val safeSpan = span.coerceAtLeast(10f)
-                            val rawScaleFactor = (safeSpan / safePrevSpan).coerceIn(0.75f, 1.35f)
-                            val scaleFactor = if (!activeViewport.isScaled && abs(rawScaleFactor - 1f) < 0.014f) {
-                                1f
+                            val scaleFactor = if (!pinchZoomUnlocked) {
+                                if (abs(safeSpan - pinchLockBaseSpan) >= PINCH_UNLOCK_SLOP_PX) {
+                                    pinchZoomUnlocked = true
+                                    1f
+                                } else {
+                                    1f
+                                }
                             } else {
-                                rawScaleFactor
+                                (safeSpan / safePrevSpan).coerceIn(0.75f, 1.35f)
                             }
                             val panDx = fx - lastFocusX
                             val panDy = fy - lastFocusY
@@ -276,8 +289,9 @@ class CanvasGestureDetector(
     }
 
     companion object {
-        private const val MULTI_TAP_SLOP_PX = 90f
-        private const val PINCH_SLOP_PX = 75f
+        private const val MULTI_TAP_SLOP_PX = 64f
+        private const val PINCH_SLOP_PX = 54f
+        private const val PINCH_UNLOCK_SLOP_PX = 42f
         private const val MULTI_TAP_MAX_DURATION_MS = 420L
         private const val DOUBLE_TAP_GAP_MS = 560L
         private const val SWIPE_WIDTH_FRACTION = 0.45f

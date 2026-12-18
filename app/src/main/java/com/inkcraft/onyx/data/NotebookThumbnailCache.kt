@@ -375,6 +375,20 @@ object NotebookThumbnailCache {
                     y += step
                 }
             }
+            PageTemplate.MEDIUM_GRID -> {
+                val cols = 11
+                val step = (width - padX * 2f) / cols
+                var x = padX
+                while (x <= width - padX + 0.5f) {
+                    canvas.drawLine(x, padY, x, height - padY, linePaint)
+                    x += step
+                }
+                var y = padY
+                while (y <= height - padY + 0.5f) {
+                    canvas.drawLine(padX, y, width - padX, y, linePaint)
+                    y += step
+                }
+            }
             PageTemplate.SMALL_GRID -> {
                 val cols = 14
                 val step = (width - padX * 2f) / cols

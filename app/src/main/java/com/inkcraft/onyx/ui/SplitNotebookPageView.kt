@@ -122,7 +122,7 @@ class SplitNotebookPageView @JvmOverloads constructor(
                     lastSpan = span.coerceAtLeast(10f)
                     if (!isTwoFingerGesturing) {
                         isTwoFingerGesturing = true
-                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_QUALITY) }
                     }
                 }
             }
