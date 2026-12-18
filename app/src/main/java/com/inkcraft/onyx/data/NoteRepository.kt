@@ -766,6 +766,14 @@ class NoteRepository private constructor(private val appContext: Context) {
         return destFile
     }
 
+    fun saveBitmapToImageStorage(bitmap: android.graphics.Bitmap): File {
+        val destFile = File(imageStorageDir, "${UUID.randomUUID()}.png")
+        FileOutputStream(destFile).use { fos ->
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        return destFile
+    }
+
     @Synchronized
     fun upsertPageImage(notebookId: String, image: PageImage) {
         val now = System.currentTimeMillis()

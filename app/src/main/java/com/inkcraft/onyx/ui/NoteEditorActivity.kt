@@ -192,6 +192,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private var penProximityState = PenProximityState.AWAY
     private var showPenProximityIndicator = true
+    private var fullRefreshAfterMotion = false
     private var sideButtonDoubleClickAction: SideButtonAction = SideButtonAction.NONE
     private val sideButtonDetector = SideButtonDoubleClickDetector()
 
@@ -404,6 +405,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         penBundle.autoShapeHoldMs = prefs.getInt(KEY_AUTO_SHAPE_HOLD_MS, 550)
         penBundle.isEnableScribbleToErase = prefs.getBoolean(KEY_SCRIBBLE_TO_ERASE, true)
         showPenProximityIndicator = prefs.getBoolean(KEY_SHOW_PEN_PROXIMITY, true)
+        fullRefreshAfterMotion = prefs.getBoolean(KEY_FULL_REFRESH_AFTER_MOTION, false)
         sideButtonDoubleClickAction = SideButtonAction.fromId(
             prefs.getString(KEY_SIDE_BUTTON_DOUBLE_CLICK, SideButtonAction.NONE.id),
         )
@@ -422,6 +424,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             .putInt(KEY_AUTO_SHAPE_HOLD_MS, penBundle.autoShapeHoldMs)
             .putBoolean(KEY_SCRIBBLE_TO_ERASE, penBundle.isEnableScribbleToErase)
             .putBoolean(KEY_SHOW_PEN_PROXIMITY, showPenProximityIndicator)
+            .putBoolean(KEY_FULL_REFRESH_AFTER_MOTION, fullRefreshAfterMotion)
             .putString(KEY_SIDE_BUTTON_DOUBLE_CLICK, sideButtonDoubleClickAction.id)
             .putString(KEY_TOOLBAR_CONFIG, toolbarConfig.serialize())
             .putString(KEY_ACTIVE_PEN_SLOT, activePenSlotId)
@@ -829,15 +832,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     }
                     .subscribe({
                         mainHandler.post {
-                            // Drop floating GPU preview & leave fast mode ONLY AFTER razor-sharp 300 PPI
-                            // SurfaceView frame is posted, then run ONE spotless non-flashing GU cleanup!
+                            // Drop floating GPU preview AFTER razor-sharp 300 PPI SurfaceView is ready,
+                            // then run flashless Regal (or user-selected GC) de-ghosting across both HWC layers!
                             hideAndRecyclePanPreview()
-                            runCatching {
-                                EpdController.clearTransientUpdate(false)
-                                EpdController.invalidate(binding.surfaceViewRoot, UpdateMode.GU)
-                            }
                             syncZoomPill(penManager.getViewportState(topPane))
-                            resumeAfterToolSwitch()
+                            runPostMotionDeghostCleanup {
+                                resumeAfterToolSwitch()
+                            }
                         }
                     }, {
                         it.printStackTrace()
@@ -896,6 +897,38 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             if (!bmp.isRecycled) bmp.recycle()
         }
         panPreviewBitmap = null
+    }
+
+    /**
+     * Eliminates residual A2 animation ghosting AFTER the floating GPU preview has been hidden
+     * and the razor-sharp 300 PPI SurfaceView buffer is exposed:
+     *  1. Waits 1 frame so SurfaceFlinger drops the overlay layer first.
+     *  2. Exits transient A2 mode WITH Onyx's hardware post-A2 recovery (clearTransientUpdate(true)).
+     *  3. Drives Carta 1200's flashless UpdateMode.REGAL (or UpdateMode.GC if user selected Full Refresh)
+     *     on both SurfaceView and View layers so zero ghosting trails remain on white grid paper.
+     */
+    private fun runPostMotionDeghostCleanup(onFinished: (() -> Unit)? = null) {
+        binding.surfaceViewRoot.post {
+            val cleanupMode = if (fullRefreshAfterMotion) UpdateMode.GC else UpdateMode.REGAL
+            runCatching { EpdController.clearTransientUpdate(true) }
+            penManager.createObservable()
+                .map { pm ->
+                    pm.renderToScreenWithMode(cleanupMode)
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        runCatching { EpdController.repaintEveryThing(cleanupMode) }
+                        onFinished?.invoke()
+                    }
+                }, {
+                    it.printStackTrace()
+                    mainHandler.post {
+                        runCatching { EpdController.repaintEveryThing(cleanupMode) }
+                        onFinished?.invoke()
+                    }
+                })
+        }
     }
 
     private fun initSurfaceView() {
@@ -1005,6 +1038,27 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
         // Unified Lasso Action Bar listeners
         binding.btnLassoCrop.setOnClickListener { launchCropForSelectedImage() }
+        binding.btnLassoRotate90.setOnClickListener {
+            binding.lassoOverlay.rotateSelectionBy(90f)
+            refreshLassoActionBarOnEink()
+        }
+        binding.btnLassoFlipH.setOnClickListener {
+            binding.lassoOverlay.flipSelection(horizontal = true)
+            refreshLassoActionBarOnEink()
+        }
+        binding.btnLassoFlipV.setOnClickListener {
+            binding.lassoOverlay.flipSelection(horizontal = false)
+            refreshLassoActionBarOnEink()
+        }
+        binding.btnLassoCut.setOnClickListener {
+            if (binding.lassoOverlay.cutSelectionToClipboard()) {
+                Toast.makeText(
+                    this,
+                    "Cut ${LassoClipboard.summary()} — tap Paste on any page or notebook",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
         binding.btnLassoDuplicate.setOnClickListener {
             binding.lassoOverlay.duplicateSelection { srcFile ->
                 repository.copyImageToStorage(srcFile)
@@ -1029,6 +1083,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             binding.lassoOverlay.deleteSelection()
         }
         binding.btnLassoDone.setOnClickListener { exitLassoMode() }
+
+        binding.lassoOverlay.saveTransformedBitmap = { bmp ->
+            runCatching { repository.saveBitmapToImageStorage(bmp) }.getOrNull()
+        }
 
         binding.lassoOverlay.onSelectionChanged = { summary ->
             updateLassoActionBar(summary)
@@ -1066,10 +1124,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 .subscribe({
                     mainHandler.post {
                         onRestored()
-                        runCatching {
-                            EpdController.clearTransientUpdate(false)
-                            EpdController.invalidate(binding.surfaceViewRoot, UpdateMode.GU)
-                        }
+                        runPostMotionDeghostCleanup()
                     }
                 }, {
                     it.printStackTrace()
@@ -1106,10 +1161,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 .subscribe({
                     mainHandler.post {
                         binding.lassoOverlay.finishFloatingDragCleanup()
-                        runCatching {
-                            EpdController.clearTransientUpdate(false)
-                            EpdController.invalidate(binding.surfaceViewRoot, UpdateMode.GU)
-                        }
+                        runPostMotionDeghostCleanup()
                     }
                 }, {
                     it.printStackTrace()
@@ -1686,6 +1738,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
         if (summary.isEmpty) {
             binding.btnLassoCrop.visibility = View.GONE
+            binding.btnLassoRotate90.visibility = View.GONE
+            binding.btnLassoFlipH.visibility = View.GONE
+            binding.btnLassoFlipV.visibility = View.GONE
+            binding.btnLassoCut.visibility = View.GONE
             binding.btnLassoDuplicate.visibility = View.GONE
             binding.btnLassoCopy.visibility = View.GONE
             binding.btnLassoDelete.visibility = View.GONE
@@ -1700,6 +1756,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
         binding.lassoActionBar.visibility = View.VISIBLE
         binding.btnLassoCrop.visibility = if (summary.singleSelectedImage != null) View.VISIBLE else View.GONE
+        binding.btnLassoRotate90.visibility = View.VISIBLE
+        binding.btnLassoFlipH.visibility = View.VISIBLE
+        binding.btnLassoFlipV.visibility = View.VISIBLE
+        binding.btnLassoCut.visibility = View.VISIBLE
         binding.btnLassoDuplicate.visibility = View.VISIBLE
         binding.btnLassoCopy.visibility = View.VISIBLE
         binding.btnLassoDelete.visibility = View.VISIBLE
@@ -2402,6 +2462,22 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         sheetBinding.segRefresh450.setOnClickListener { applyPenUpRefresh(true, 450) }
         sheetBinding.segRefresh700.setOnClickListener { applyPenUpRefresh(true, 700) }
         syncRefreshSegments()
+
+        fun syncDeghostSegments() {
+            EditorialSheetHelper.styleSegment(sheetBinding.segDeghostRegal, !fullRefreshAfterMotion)
+            EditorialSheetHelper.styleSegment(sheetBinding.segDeghostGc, fullRefreshAfterMotion)
+        }
+
+        fun applyDeghostMode(useFullGc: Boolean) {
+            fullRefreshAfterMotion = useFullGc
+            saveUserPrefs()
+            syncDeghostSegments()
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+
+        sheetBinding.segDeghostRegal.setOnClickListener { applyDeghostMode(false) }
+        sheetBinding.segDeghostGc.setOnClickListener { applyDeghostMode(true) }
+        syncDeghostSegments()
 
         fun syncAutoShapeSegments() {
             val enabled = penBundle.isEnableAutoShape
@@ -3816,6 +3892,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         private const val KEY_AUTO_SHAPE_HOLD_MS = "auto_shape_hold_ms"
         private const val KEY_SCRIBBLE_TO_ERASE = "scribble_to_erase_enabled"
         private const val KEY_SHOW_PEN_PROXIMITY = "show_pen_proximity_indicator"
+        private const val KEY_FULL_REFRESH_AFTER_MOTION = "full_refresh_after_motion"
         private const val KEY_SIDE_BUTTON_DOUBLE_CLICK = "side_button_double_click_action"
         private const val KEY_TOOLBAR_CONFIG = "toolbar_config"
         private const val KEY_ACTIVE_PEN_SLOT = "active_pen_slot"

@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -16,6 +17,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.inkcraft.onyx.data.LassoClipboard
+import com.inkcraft.onyx.model.LassoTransformMath
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.ViewportState
 import com.inkcraft.onyx.pen.data.ShapeFactory
@@ -29,6 +31,7 @@ import com.onyx.android.sdk.pen.data.TouchPointList
 import java.io.File
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
@@ -59,7 +62,7 @@ class LassoOverlayView @JvmOverloads constructor(
         val isEmpty: Boolean get() = strokeCount == 0 && imageCount == 0
     }
 
-    private enum class DragMode { NONE, MOVE, RESIZE_TL, RESIZE_TR, RESIZE_BL, RESIZE_BR }
+    private enum class DragMode { NONE, MOVE, RESIZE_TL, RESIZE_TR, RESIZE_BL, RESIZE_BR, ROTATE }
 
     private var viewport = ViewportState.IDENTITY
     private var paneOriginY: Float = 0f
@@ -84,11 +87,15 @@ class LassoOverlayView @JvmOverloads constructor(
     private var liveTranslateY = 0f
     private var liveScaleX = 1f
     private var liveScaleY = 1f
+    private var liveRotationDeg = 0f
+    private var rotateStartTouchAngleDeg = 0f
     private var livePivotX = 0f
     private var livePivotY = 0f
 
     var onSelectionChanged: ((SelectionSummary) -> Unit)? = null
     var onMutationCommitted: ((updatedShapes: List<Shape>, updatedImages: List<PageImage>, shapesChanged: Boolean, deletedImages: List<PageImage>) -> Unit)? = null
+    /** Persists a newly rotated or flipped image bitmap into notebook storage and returns its file. */
+    var saveTransformedBitmap: ((Bitmap) -> File?)? = null
     /** Called after deleting a selection so editor can re-arm hardware dash lasso. */
     var onDeselectedToDrawLoop: (() -> Unit)? = null
     /** Called when user taps outside an active selection (lasso or image) to exit back to normal drawing mode. */
@@ -112,6 +119,7 @@ class LassoOverlayView @JvmOverloads constructor(
     private var lastGhostAppliedTx = 0f
     private var lastGhostAppliedTy = 0f
     private var lastGhostAppliedScale = 1f
+    private var lastGhostAppliedRot = 0f
 
     fun attachDragGhostView(ghost: ImageView) {
         dragGhostView = ghost
@@ -161,6 +169,19 @@ class LassoOverlayView @JvmOverloads constructor(
         color = Color.WHITE
         style = Paint.Style.STROKE
         strokeWidth = 2.5f
+    }
+    private val rotateHandleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val rotateHandleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val rotateDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.FILL
     }
     private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
@@ -458,6 +479,72 @@ class LassoOverlayView @JvmOverloads constructor(
     }
 
     /**
+     * Cuts current selection: copies strokes & images to [LassoClipboard], then removes them
+     * atomically from the current page (Undo-safe!).
+     */
+    fun cutSelectionToClipboard(): Boolean {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return false
+        if (!copySelectionToClipboard()) return false
+        deleteSelection()
+        return true
+    }
+
+    /**
+     * Rotates all currently selected strokes and images clockwise around the selection center by [angleDeg].
+     */
+    fun rotateSelectionBy(angleDeg: Float) {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
+        if (selectionPageBounds.isEmpty) recomputeSelectionBounds()
+        val cx = selectionPageBounds.centerX()
+        val cy = selectionPageBounds.centerY()
+        var shapesChanged = false
+        for (idx in selectedShapeIndices) {
+            val orig = allShapes[idx]
+            val rotatedPts = rotatePoints(orig.touchPointList, cx, cy, angleDeg)
+            allShapes[idx] = ShapeUtils.cloneShape(orig, rotatedPts)
+            shapesChanged = true
+        }
+        for (i in allImages.indices) {
+            if (allImages[i].id !in selectedImageIds) continue
+            rotateAndReplaceImage(i, cx, cy, angleDeg)
+        }
+        resetLiveTransform()
+        recomputeSelectionBounds()
+        visibility = VISIBLE
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, emptyList())
+        notifySelection()
+        invalidate()
+    }
+
+    /**
+     * Mirrors all currently selected strokes and images horizontally ([horizontal] = true) or
+     * vertically ([horizontal] = false) around the selection center.
+     */
+    fun flipSelection(horizontal: Boolean) {
+        if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
+        if (selectionPageBounds.isEmpty) recomputeSelectionBounds()
+        val cx = selectionPageBounds.centerX()
+        val cy = selectionPageBounds.centerY()
+        var shapesChanged = false
+        for (idx in selectedShapeIndices) {
+            val orig = allShapes[idx]
+            val flippedPts = flipPoints(orig.touchPointList, cx, cy, horizontal)
+            allShapes[idx] = ShapeUtils.cloneShape(orig, flippedPts)
+            shapesChanged = true
+        }
+        for (i in allImages.indices) {
+            if (allImages[i].id !in selectedImageIds) continue
+            flipAndReplaceImage(i, cx, cy, horizontal)
+        }
+        resetLiveTransform()
+        recomputeSelectionBounds()
+        visibility = VISIBLE
+        onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, emptyList())
+        notifySelection()
+        invalidate()
+    }
+
+    /**
      * Pastes items from [LassoClipboard] centered in the current viewport and selects them for immediate drag/resize.
      */
     fun pasteFromClipboard(
@@ -604,6 +691,7 @@ class LassoOverlayView @JvmOverloads constructor(
             g.translationY = 0f
             g.scaleX = 1f
             g.scaleY = 1f
+            g.rotation = 0f
         }
         dragGhostBitmap?.let { bmp ->
             if (!bmp.isRecycled) bmp.recycle()
@@ -713,6 +801,7 @@ class LassoOverlayView @JvmOverloads constructor(
         ghost.translationY = 0f
         ghost.scaleX = 1f
         ghost.scaleY = 1f
+        ghost.rotation = 0f
         ghost.pivotX = toScreenX(anchorPageX) - ghostLeft
         ghost.pivotY = toScreenY(anchorPageY) - ghostTop
         ghost.visibility = VISIBLE
@@ -720,6 +809,7 @@ class LassoOverlayView @JvmOverloads constructor(
         lastGhostAppliedTx = 0f
         lastGhostAppliedTy = 0f
         lastGhostAppliedScale = 1f
+        lastGhostAppliedRot = 0f
         return true
     }
 
@@ -728,13 +818,15 @@ class LassoOverlayView @JvmOverloads constructor(
         liveTranslateY = 0f
         liveScaleX = 1f
         liveScaleY = 1f
+        liveRotationDeg = 0f
         livePivotX = 0f
         livePivotY = 0f
     }
 
     private fun hasActiveLiveTransform(): Boolean {
         return abs(liveTranslateX) > 0.5f || abs(liveTranslateY) > 0.5f ||
-            abs(liveScaleX - 1f) > 0.005f || abs(liveScaleY - 1f) > 0.005f
+            abs(liveScaleX - 1f) > 0.005f || abs(liveScaleY - 1f) > 0.005f ||
+            abs(liveRotationDeg) > 0.4f
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -749,11 +841,16 @@ class LassoOverlayView @JvmOverloads constructor(
         }
         if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
 
-        // While actively dragging/resizing (fallback without ghost), mask old area cleanly white
+        // While actively dragging/resizing/rotating (fallback without ghost), mask old area cleanly white
         if (hasActiveLiveTransform()) {
             val oldScreen = toScreenRect(selectionPageBounds)
             oldScreen.inset(-6f, -6f)
             canvas.drawRect(oldScreen, maskWhitePaint)
+
+            val rotSave = canvas.save()
+            if (abs(liveRotationDeg) > 0.4f) {
+                canvas.rotate(liveRotationDeg, toScreenX(livePivotX), toScreenY(livePivotY))
+            }
 
             for (img in allImages) {
                 if (img.id !in selectedImageIds) continue
@@ -788,12 +885,17 @@ class LassoOverlayView @JvmOverloads constructor(
                 }
                 if (started) canvas.drawPath(path, previewStrokePaint)
             }
+            canvas.restoreToCount(rotSave)
         }
 
-        // Draw crisp monochrome selection bounding box + 4 corner resize handles
+        // Draw crisp monochrome selection bounding box + 4 corner resize handles + top/bottom rotation handle
         val displayPageRect = if (hasActiveLiveTransform()) transformRect(selectionPageBounds) else selectionPageBounds
         val screenBox = toScreenRect(displayPageRect)
         screenBox.inset(-6f, -6f)
+        val boxSave = canvas.save()
+        if (abs(liveRotationDeg) > 0.4f) {
+            canvas.rotate(liveRotationDeg, toScreenX(livePivotX), toScreenY(livePivotY))
+        }
         canvas.drawRect(screenBox, if (hasActiveLiveTransform()) previewBoxPaint else boxPaint)
 
         val r = HANDLE_HALF
@@ -801,11 +903,36 @@ class LassoOverlayView @JvmOverloads constructor(
         drawHandle(canvas, screenBox.right, screenBox.top, r)
         drawHandle(canvas, screenBox.left, screenBox.bottom, r)
         drawHandle(canvas, screenBox.right, screenBox.bottom, r)
+        drawRotateHandle(canvas, screenBox)
+        canvas.restoreToCount(boxSave)
     }
 
     private fun drawHandle(canvas: Canvas, cx: Float, cy: Float, r: Float) {
         canvas.drawRect(cx - r, cy - r, cx + r, cy + r, handleFill)
         canvas.drawRect(cx - r, cy - r, cx + r, cy + r, handleStroke)
+    }
+
+    private fun computeRotateHandleCenter(screenBox: RectF): Pair<Float, Float> {
+        val cx = screenBox.centerX()
+        val cy = if (screenBox.top >= ROTATE_HANDLE_TOP_CLEARANCE_PX) {
+            screenBox.top - ROTATE_HANDLE_OFFSET_PX
+        } else {
+            screenBox.bottom + ROTATE_HANDLE_OFFSET_PX
+        }
+        return cx to cy
+    }
+
+    private fun drawRotateHandle(canvas: Canvas, screenBox: RectF) {
+        val (rx, ry) = computeRotateHandleCenter(screenBox)
+        val stemStartY = if (ry < screenBox.top) screenBox.top else screenBox.bottom
+        canvas.drawLine(rx, stemStartY, rx, ry, rotateHandleStroke)
+        canvas.drawCircle(rx, ry, ROTATE_HANDLE_RADIUS, rotateHandleFill)
+        canvas.drawCircle(rx, ry, ROTATE_HANDLE_RADIUS, rotateHandleStroke)
+        // Crisp inner rotation arc + indicator dot so the handle is unmistakable on E-Ink
+        val arcR = ROTATE_HANDLE_RADIUS * 0.52f
+        val arcRect = RectF(rx - arcR, ry - arcR, rx + arcR, ry + arcR)
+        canvas.drawArc(arcRect, -60f, 250f, false, rotateHandleStroke)
+        canvas.drawCircle(rx + arcR * 0.7f, ry - arcR * 0.6f, 2.8f, rotateDotPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -829,6 +956,13 @@ class LassoOverlayView @JvmOverloads constructor(
                         DragMode.RESIZE_TR -> { anchorPageX = origBounds.left; anchorPageY = origBounds.bottom }
                         DragMode.RESIZE_BL -> { anchorPageX = origBounds.right; anchorPageY = origBounds.top }
                         DragMode.RESIZE_BR -> { anchorPageX = origBounds.left; anchorPageY = origBounds.top }
+                        DragMode.ROTATE -> {
+                            anchorPageX = origBounds.centerX()
+                            anchorPageY = origBounds.centerY()
+                            rotateStartTouchAngleDeg = Math.toDegrees(
+                                atan2((py - anchorPageY).toDouble(), (px - anchorPageX).toDouble()),
+                            ).toFloat()
+                        }
                         else -> { anchorPageX = origBounds.centerX(); anchorPageY = origBounds.centerY() }
                     }
                     livePivotX = anchorPageX
@@ -922,6 +1056,35 @@ class LassoOverlayView @JvmOverloads constructor(
                         }
                     }
 
+                    DragMode.ROTATE -> {
+                        val curAngle = Math.toDegrees(
+                            atan2((py - anchorPageY).toDouble(), (px - anchorPageX).toDouble()),
+                        ).toFloat()
+                        val snapped = LassoTransformMath.snapRotationAngle(
+                            curAngle - rotateStartTouchAngleDeg,
+                            ROTATE_SNAP_THRESHOLD_DEG,
+                        )
+                        liveRotationDeg = snapped
+                        if (floatingDragging) {
+                            val now = SystemClock.uptimeMillis()
+                            val hitCardinal = snapped != lastGhostAppliedRot &&
+                                (snapped == 0f || snapped == 90f || snapped == -90f || snapped == 180f)
+                            if (hitCardinal ||
+                                (now - lastGhostUpdateUptimeMs >= GHOST_MOVE_INTERVAL_MS &&
+                                    abs(snapped - lastGhostAppliedRot) >= 1.2f)
+                            ) {
+                                lastGhostUpdateUptimeMs = now
+                                lastGhostAppliedRot = snapped
+                                dragGhostView?.let { g ->
+                                    g.rotation = snapped
+                                }
+                                if (!surfaceLiftedForDrag) invalidate()
+                            }
+                        } else {
+                            invalidate()
+                        }
+                    }
+
                     DragMode.NONE -> Unit
                 }
             }
@@ -933,12 +1096,13 @@ class LassoOverlayView @JvmOverloads constructor(
                 dragMode = DragMode.NONE
 
                 if (wasFloating) {
-                    // Snap ghost to exact final coordinates right before committing
+                    // Snap ghost to exact final coordinates/angle right before committing
                     dragGhostView?.let { g ->
                         g.translationX = liveTranslateX * viewport.scale
                         g.translationY = liveTranslateY * viewport.scale
                         g.scaleX = liveScaleX
                         g.scaleY = liveScaleY
+                        g.rotation = liveRotationDeg
                     }
                 } else if (activeDrag) {
                     runCatching { EpdController.clearTransientUpdate(true) }
@@ -969,6 +1133,8 @@ class LassoOverlayView @JvmOverloads constructor(
         if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return DragMode.NONE
         val box = toScreenRect(selectionPageBounds)
         box.inset(-6f, -6f)
+        val (rx, ry) = computeRotateHandleCenter(box)
+        if (hypot(sx - rx, sy - ry) <= HANDLE_HIT_RADIUS) return DragMode.ROTATE
         if (hypot(sx - box.left, sy - box.top) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_TL
         if (hypot(sx - box.right, sy - box.top) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_TR
         if (hypot(sx - box.left, sy - box.bottom) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_BL
@@ -979,35 +1145,156 @@ class LassoOverlayView @JvmOverloads constructor(
 
     private fun commitLiveTransform() {
         var shapesChanged = false
-        for (idx in selectedShapeIndices) {
-            val orig = allShapes[idx]
-            val newPts = transformPoints(
-                orig.touchPointList,
-                liveTranslateX,
-                liveTranslateY,
-                liveScaleX,
-                liveScaleY,
-                livePivotX,
-                livePivotY,
-            )
-            allShapes[idx] = ShapeUtils.cloneShape(orig, newPts)
-            shapesChanged = true
-        }
-        for (i in allImages.indices) {
-            val img = allImages[i]
-            if (img.id !in selectedImageIds) continue
-            val r = transformRect(RectF(img.x, img.y, img.x + img.width, img.y + img.height))
-            allImages[i] = img.copy(
-                x = r.left,
-                y = r.top,
-                width = r.width().coerceAtLeast(48f),
-                height = r.height().coerceAtLeast(48f),
-            )
+        val isRotate = abs(liveRotationDeg) > 0.4f
+        if (isRotate) {
+            val angle = liveRotationDeg
+            val px = livePivotX
+            val py = livePivotY
+            for (idx in selectedShapeIndices) {
+                val orig = allShapes[idx]
+                val newPts = rotatePoints(orig.touchPointList, px, py, angle)
+                allShapes[idx] = ShapeUtils.cloneShape(orig, newPts)
+                shapesChanged = true
+            }
+            for (i in allImages.indices) {
+                if (allImages[i].id !in selectedImageIds) continue
+                rotateAndReplaceImage(i, px, py, angle)
+            }
+        } else {
+            for (idx in selectedShapeIndices) {
+                val orig = allShapes[idx]
+                val newPts = transformPoints(
+                    orig.touchPointList,
+                    liveTranslateX,
+                    liveTranslateY,
+                    liveScaleX,
+                    liveScaleY,
+                    livePivotX,
+                    livePivotY,
+                )
+                allShapes[idx] = ShapeUtils.cloneShape(orig, newPts)
+                shapesChanged = true
+            }
+            for (i in allImages.indices) {
+                val img = allImages[i]
+                if (img.id !in selectedImageIds) continue
+                val r = transformRect(RectF(img.x, img.y, img.x + img.width, img.y + img.height))
+                allImages[i] = img.copy(
+                    x = r.left,
+                    y = r.top,
+                    width = r.width().coerceAtLeast(48f),
+                    height = r.height().coerceAtLeast(48f),
+                )
+            }
         }
         resetLiveTransform()
         recomputeSelectionBounds()
         onMutationCommitted?.invoke(allShapes.toList(), allImages.toList(), shapesChanged, emptyList())
         notifySelection()
+    }
+
+    private fun rotatePoints(src: TouchPointList, cx: Float, cy: Float, angleDeg: Float): TouchPointList {
+        val out = TouchPointList()
+        for (p in src.points) {
+            if (p == null) continue
+            val copy = TouchPoint(p)
+            val (rx, ry) = LassoTransformMath.rotatePoint(p.x, p.y, cx, cy, angleDeg)
+            copy.x = rx
+            copy.y = ry
+            out.add(copy)
+        }
+        return out
+    }
+
+    private fun flipPoints(src: TouchPointList, cx: Float, cy: Float, horizontal: Boolean): TouchPointList {
+        val out = TouchPointList()
+        for (p in src.points) {
+            if (p == null) continue
+            val copy = TouchPoint(p)
+            val (fx, fy) = if (horizontal) {
+                LassoTransformMath.flipPointHorizontal(p.x, p.y, cx)
+            } else {
+                LassoTransformMath.flipPointVertical(p.x, p.y, cy)
+            }
+            copy.x = fx
+            copy.y = fy
+            out.add(copy)
+        }
+        return out
+    }
+
+    private fun rotateAndReplaceImage(index: Int, groupPivotX: Float, groupPivotY: Float, angleDeg: Float) {
+        val img = allImages[index]
+        val src = loadImageBitmapForTransform(img) ?: return
+        val matrix = Matrix().apply { postRotate(angleDeg) }
+        val transformed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+        val savedFile = saveTransformedBitmap?.invoke(transformed)
+        if (savedFile == null) {
+            if (transformed !== src && !transformed.isRecycled) transformed.recycle()
+            return
+        }
+        val bounds = LassoTransformMath.computeRotatedImageBounds(
+            imgLeft = img.x,
+            imgTop = img.y,
+            imgWidth = img.width,
+            imgHeight = img.height,
+            groupPivotX = groupPivotX,
+            groupPivotY = groupPivotY,
+            angleDeg = angleDeg,
+        )
+        allImages[index] = img.copy(
+            filePath = savedFile.absolutePath,
+            x = bounds.left,
+            y = bounds.top,
+            width = bounds.width,
+            height = bounds.height,
+        )
+        val prev = imgBitmapCache.put(img.id, transformed)
+        if (prev != null && prev !== transformed && !prev.isRecycled) {
+            prev.recycle()
+        }
+    }
+
+    private fun flipAndReplaceImage(index: Int, groupCenterX: Float, groupCenterY: Float, horizontal: Boolean) {
+        val img = allImages[index]
+        val src = loadImageBitmapForTransform(img) ?: return
+        val matrix = Matrix().apply {
+            if (horizontal) postScale(-1f, 1f) else postScale(1f, -1f)
+        }
+        val transformed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+        val savedFile = saveTransformedBitmap?.invoke(transformed)
+        if (savedFile == null) {
+            if (transformed !== src && !transformed.isRecycled) transformed.recycle()
+            return
+        }
+        val bounds = LassoTransformMath.computeFlippedImageBounds(
+            imgLeft = img.x,
+            imgTop = img.y,
+            imgWidth = img.width,
+            imgHeight = img.height,
+            groupCenterX = groupCenterX,
+            groupCenterY = groupCenterY,
+            horizontal = horizontal,
+        )
+        allImages[index] = img.copy(
+            filePath = savedFile.absolutePath,
+            x = bounds.left,
+            y = bounds.top,
+            width = bounds.width,
+            height = bounds.height,
+        )
+        val prev = imgBitmapCache.put(img.id, transformed)
+        if (prev != null && prev !== transformed && !prev.isRecycled) {
+            prev.recycle()
+        }
+    }
+
+    private fun loadImageBitmapForTransform(img: PageImage): Bitmap? {
+        val cached = imgBitmapCache[img.id]
+        if (cached != null && !cached.isRecycled) return cached
+        val decoded = BitmapFactory.decodeFile(img.filePath) ?: return null
+        imgBitmapCache[img.id] = decoded
+        return decoded
     }
 
     private fun recomputeSelectionBounds() {
@@ -1206,6 +1493,10 @@ class LassoOverlayView @JvmOverloads constructor(
     companion object {
         private const val HANDLE_HIT_RADIUS = 56f
         private const val HANDLE_HALF = 11f
+        private const val ROTATE_HANDLE_OFFSET_PX = 52f
+        private const val ROTATE_HANDLE_RADIUS = 16f
+        private const val ROTATE_HANDLE_TOP_CLEARANCE_PX = 110f
+        private const val ROTATE_SNAP_THRESHOLD_DEG = 5f
         private const val GHOST_PAD_PX = 20f
         private const val MAX_GHOST_BITMAP_DIM = 2048f
         private const val GHOST_MOVE_INTERVAL_MS = 20L

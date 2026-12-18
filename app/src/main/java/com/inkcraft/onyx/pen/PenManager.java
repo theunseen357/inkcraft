@@ -2347,6 +2347,29 @@ public class PenManager {
         getRendererHelper().renderToScreen(getCurrentMode(), getSurfaceView(), getRenderContext());
     }
 
+    /**
+     * Posts the already-rendered offscreen bitmap to SurfaceView using an explicit E-Ink waveform
+     * (e.g. flashless UpdateMode.REGAL or full UpdateMode.GC to scrub A2 ghosting), then restores
+     * HAND_WRITING_REPAINT_MODE for 0ms stylus writing.
+     */
+    @WorkerThread
+    public void renderToScreenWithMode(@NonNull UpdateMode mode) {
+        SurfaceView sv = getSurfaceView();
+        if (sv != null) {
+            try {
+                EpdController.setViewDefaultUpdateMode(sv, mode);
+            } catch (Throwable ignored) {
+            }
+        }
+        renderToScreen();
+        if (sv != null) {
+            try {
+                EpdController.setViewDefaultUpdateMode(sv, UpdateMode.HAND_WRITING_REPAINT_MODE);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     @WorkerThread
     public void renderToBitmap() {
         getRendererHelper().renderToBitmap(getCurrentMode(), getSurfaceView(), getRenderContext());

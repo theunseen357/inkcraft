@@ -606,16 +606,61 @@
                 android:textStyle="bold"
                 android:visibility="gone" />
 
-            <!-- Duplicate in-place -->
+            <!-- Rotate 90° Clockwise -->
             <TextView
-                android:id="@+id/btn_lasso_duplicate"
+                android:id="@+id/btn_lasso_rotate_90"
                 android:layout_width="wrap_content"
                 android:layout_height="30dp"
                 android:layout_marginEnd="5dp"
                 android:background="@drawable/bg_editorial_pill_btn"
                 android:gravity="center"
                 android:paddingHorizontal="10dp"
-                android:text="Duplicate"
+                android:text="↻ 90°"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Flip Horizontal -->
+            <TextView
+                android:id="@+id/btn_lasso_flip_h"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="9dp"
+                android:text="⇄ Flip H"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Flip Vertical -->
+            <TextView
+                android:id="@+id/btn_lasso_flip_v"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="9dp"
+                android:text="⇅ Flip V"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Cut to Clipboard -->
+            <TextView
+                android:id="@+id/btn_lasso_cut"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Cut"
                 android:textColor="@color/black"
                 android:textSize="12sp"
                 android:textStyle="bold"
@@ -646,6 +691,21 @@
                 android:gravity="center"
                 android:paddingHorizontal="10dp"
                 android:text="Paste"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <!-- Duplicate in-place -->
+            <TextView
+                android:id="@+id/btn_lasso_duplicate"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_editorial_pill_btn"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Duplicate"
                 android:textColor="@color/black"
                 android:textSize="12sp"
                 android:textStyle="bold"
