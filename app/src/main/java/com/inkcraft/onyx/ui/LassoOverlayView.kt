@@ -12,6 +12,8 @@ import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
 import com.inkcraft.onyx.data.LassoClipboard
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.ViewportState
@@ -24,6 +26,8 @@ import com.onyx.android.sdk.pen.data.TouchPointList
 import java.io.File
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -85,18 +89,38 @@ class LassoOverlayView @JvmOverloads constructor(
     /** Called when user taps outside an active selection (lasso or image) to exit back to normal drawing mode. */
     var onOutsideTapExitToNormal: (() -> Unit)? = null
 
-    /** Hardware-blit SurfaceView drag hooks for silky-smooth ~35fps E-Ink dragging & resizing. */
-    var onHardwareDragStart: ((
+    /** Called ONCE on drag start to render clean background without selected items onto SurfaceView. */
+    var onLiftSelectionFromSurface: ((
         unselectedShapes: List<Shape>,
         unselectedImages: List<PageImage>,
-        selectedShapes: List<Shape>,
-        selectedImages: List<PageImage>,
-        selectionPageBounds: RectF,
+        onLiftedMainThread: () -> Unit,
     ) -> Unit)? = null
-    var onHardwareDragMove: ((currentSelectionPageBounds: RectF) -> Unit)? = null
-    var onHardwareDragEnd: (() -> Unit)? = null
+    /** Called if user tapped selection & lifted without moving, to restore SurfaceView cleanly. */
+    var onRestoreSurfaceAfterNoOpDrag: ((onRestoredMainThread: () -> Unit) -> Unit)? = null
 
-    private var hardwareDragging = false
+    private var dragGhostView: ImageView? = null
+    private var dragGhostBitmap: Bitmap? = null
+    private var floatingDragging = false
+    private var surfaceLiftedForDrag = false
+    private var dragSessionGen = 0
+
+    fun attachDragGhostView(ghost: ImageView) {
+        dragGhostView = ghost
+    }
+
+    /**
+     * Called on main thread once final Onyx ink (or no-op surface restore) finishes posting to SurfaceView,
+     * hiding the floating layer with zero flicker.
+     */
+    fun finishFloatingDragCleanup() {
+        if (!floatingDragging && dragGhostView?.visibility != VISIBLE && dragGhostBitmap == null) {
+            return
+        }
+        floatingDragging = false
+        surfaceLiftedForDrag = false
+        hideAndRecycleGhost()
+        invalidate()
+    }
 
     private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK
@@ -346,6 +370,13 @@ class LassoOverlayView @JvmOverloads constructor(
     }
 
     fun exitLassoMode() {
+        dragSessionGen++
+        if (floatingDragging) {
+            runCatching { EpdController.clearTransientUpdate(true) }
+        }
+        floatingDragging = false
+        surfaceLiftedForDrag = false
+        hideAndRecycleGhost()
         runCatching { EpdController.resetViewUpdateMode(this) }
         visibility = GONE
         selectedShapeIndices.clear()
@@ -547,10 +578,117 @@ class LassoOverlayView @JvmOverloads constructor(
     }
 
     private fun recycleCaches() {
+        hideAndRecycleGhost()
         for (b in imgBitmapCache.values) {
             if (!b.isRecycled) b.recycle()
         }
         imgBitmapCache.clear()
+    }
+
+    private fun hideAndRecycleGhost() {
+        dragGhostView?.let { g ->
+            g.visibility = GONE
+            g.setImageBitmap(null)
+            g.translationX = 0f
+            g.translationY = 0f
+            g.scaleX = 1f
+            g.scaleY = 1f
+        }
+        dragGhostBitmap?.let { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        dragGhostBitmap = null
+    }
+
+    /**
+     * Renders ONLY the selected strokes, selected images, selection frame, and 4 handles ONCE
+     * into a compact cropped Bitmap (< 1.5ms) and mounts it on [dragGhostView] so every ACTION_MOVE
+     * updates ONLY translationX/Y or scaleX/Y directly on the UI RenderThread!
+     */
+    private fun startFloatingGhostLayer(): Boolean {
+        val ghost = dragGhostView ?: return false
+        if (selectionPageBounds.isEmpty) return false
+        hideAndRecycleGhost()
+
+        val selScreen = viewport.pageRectToScreen(selectionPageBounds)
+        if (selScreen.width() < 2f && selScreen.height() < 2f) return false
+
+        val pad = GHOST_PAD_PX
+        val ghostLeft = floor((selScreen.left - pad).toDouble()).toInt()
+        val ghostTop = floor((selScreen.top - pad).toDouble()).toInt()
+        val ghostW = ceil((selScreen.right + pad - ghostLeft).toDouble()).toInt().coerceAtLeast(16)
+        val ghostH = ceil((selScreen.bottom + pad - ghostTop).toDouble()).toInt().coerceAtLeast(16)
+
+        val maxDim = max(ghostW, ghostH).toFloat()
+        val renderScale = if (maxDim > MAX_GHOST_BITMAP_DIM) MAX_GHOST_BITMAP_DIM / maxDim else 1f
+        val bmpW = (ghostW * renderScale).toInt().coerceAtLeast(8)
+        val bmpH = (ghostH * renderScale).toInt().coerceAtLeast(8)
+
+        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.save()
+        c.scale(renderScale, renderScale)
+        c.translate(-ghostLeft.toFloat(), -ghostTop.toFloat())
+
+        for (img in allImages) {
+            if (img.id !in selectedImageIds) continue
+            val imgBmp = imgBitmapCache[img.id] ?: continue
+            if (imgBmp.isRecycled) continue
+            val imgScreenRect = viewport.pageRectToScreen(
+                RectF(img.x, img.y, img.x + img.width, img.y + img.height),
+            )
+            c.drawBitmap(imgBmp, null, imgScreenRect, imgPaint)
+        }
+
+        val strokePath = Path()
+        for (idx in selectedShapeIndices) {
+            val shape = allShapes.getOrNull(idx) ?: continue
+            val pts = shape.touchPointList?.points ?: continue
+            if (pts.size < 2) continue
+            previewStrokePaint.color = shape.strokeColor
+            previewStrokePaint.strokeWidth = max(2f, shape.renderStrokeWidth * viewport.scale)
+            strokePath.reset()
+            var started = false
+            for (p in pts) {
+                if (p == null) continue
+                val sx = viewport.pageToScreenX(p.x)
+                val sy = viewport.pageToScreenY(p.y)
+                if (!started) {
+                    strokePath.moveTo(sx, sy)
+                    started = true
+                } else {
+                    strokePath.lineTo(sx, sy)
+                }
+            }
+            if (started) c.drawPath(strokePath, previewStrokePaint)
+        }
+
+        val boxRect = RectF(selScreen).apply { inset(-6f, -6f) }
+        c.drawRect(boxRect, previewBoxPaint)
+        val r = HANDLE_HALF
+        drawHandle(c, boxRect.left, boxRect.top, r)
+        drawHandle(c, boxRect.right, boxRect.top, r)
+        drawHandle(c, boxRect.left, boxRect.bottom, r)
+        drawHandle(c, boxRect.right, boxRect.bottom, r)
+        c.restore()
+
+        dragGhostBitmap = bmp
+        val lp = (ghost.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(ghostW, ghostH)
+        lp.width = ghostW
+        lp.height = ghostH
+        lp.leftMargin = ghostLeft
+        lp.topMargin = ghostTop
+        ghost.layoutParams = lp
+        ghost.setImageBitmap(bmp)
+        ghost.translationX = 0f
+        ghost.translationY = 0f
+        ghost.scaleX = 1f
+        ghost.scaleY = 1f
+        ghost.pivotX = viewport.pageToScreenX(anchorPageX) - ghostLeft
+        ghost.pivotY = viewport.pageToScreenY(anchorPageY) - ghostTop
+        ghost.visibility = VISIBLE
+        return true
     }
 
     private fun resetLiveTransform() {
@@ -569,7 +707,14 @@ class LassoOverlayView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (hardwareDragging) return
+        if (floatingDragging) {
+            if (!surfaceLiftedForDrag && hasActiveLiveTransform()) {
+                val oldScreen = viewport.pageRectToScreen(selectionPageBounds)
+                oldScreen.inset(-6f, -6f)
+                canvas.drawRect(oldScreen, maskWhitePaint)
+            }
+            return
+        }
         if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
 
         // While actively dragging/resizing, mask old area cleanly white & draw crisp monochrome preview
@@ -653,24 +798,24 @@ class LassoOverlayView @JvmOverloads constructor(
                     }
                     livePivotX = anchorPageX
                     livePivotY = anchorPageY
-                    val hwStart = onHardwareDragStart
-                    if (hwStart != null) {
-                        hardwareDragging = true
+                    val liftCb = onLiftSelectionFromSurface
+                    if (liftCb != null && startFloatingGhostLayer()) {
+                        floatingDragging = true
+                        surfaceLiftedForDrag = false
+                        val gen = ++dragSessionGen
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
                         val unselectedShapes = allShapes.filterIndexed { idx, _ -> idx !in selectedShapeIndices }
-                        val selectedShapes = allShapes.filterIndexed { idx, _ -> idx in selectedShapeIndices }
                         val unselectedImgs = allImages.filter { it.id !in selectedImageIds }
-                        val selectedImgs = allImages.filter { it.id in selectedImageIds }
-                        hwStart.invoke(
-                            unselectedShapes,
-                            unselectedImgs,
-                            selectedShapes,
-                            selectedImgs,
-                            RectF(selectionPageBounds),
-                        )
-                        // Clear static overlay box once so SurfaceView owns 100% of drag frames
+                        // Clear static dashed box once; floating ImageView now owns 100% of drag visuals
                         invalidate()
+                        liftCb.invoke(unselectedShapes, unselectedImgs) {
+                            if (gen == dragSessionGen && floatingDragging) {
+                                surfaceLiftedForDrag = true
+                                invalidate()
+                            }
+                        }
                     } else {
-                        runCatching { EpdController.setViewDefaultUpdateMode(this, UpdateMode.DU) }
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
                         invalidate()
                     }
                 } else {
@@ -695,8 +840,12 @@ class LassoOverlayView @JvmOverloads constructor(
                     DragMode.MOVE -> {
                         liveTranslateX = px - dragStartPageX
                         liveTranslateY = py - dragStartPageY
-                        if (hardwareDragging) {
-                            onHardwareDragMove?.invoke(transformRect(selectionPageBounds))
+                        if (floatingDragging) {
+                            dragGhostView?.let { g ->
+                                g.translationX = liveTranslateX * viewport.scale
+                                g.translationY = liveTranslateY * viewport.scale
+                            }
+                            if (!surfaceLiftedForDrag) invalidate()
                         } else {
                             invalidate()
                         }
@@ -710,8 +859,12 @@ class LassoOverlayView @JvmOverloads constructor(
                         val uniform = max(curW / origW, curH / origH).coerceIn(0.2f, 5.0f)
                         liveScaleX = uniform
                         liveScaleY = uniform
-                        if (hardwareDragging) {
-                            onHardwareDragMove?.invoke(transformRect(selectionPageBounds))
+                        if (floatingDragging) {
+                            dragGhostView?.let { g ->
+                                g.scaleX = uniform
+                                g.scaleY = uniform
+                            }
+                            if (!surfaceLiftedForDrag) invalidate()
                         } else {
                             invalidate()
                         }
@@ -722,17 +875,31 @@ class LassoOverlayView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (hardwareDragging) {
-                    hardwareDragging = false
-                    onHardwareDragEnd?.invoke()
-                } else {
-                    runCatching { EpdController.resetViewUpdateMode(this) }
-                }
-                if (dragMode != DragMode.NONE && hasActiveLiveTransform()) {
-                    commitLiveTransform()
-                }
+                val wasFloating = floatingDragging
+                val activeDrag = dragMode != DragMode.NONE
+                val moved = activeDrag && hasActiveLiveTransform()
                 dragMode = DragMode.NONE
-                invalidate()
+
+                if (wasFloating || activeDrag) {
+                    runCatching { EpdController.clearTransientUpdate(true) }
+                }
+
+                if (moved) {
+                    // Ghost stays visible until PenManager finishes rendering crisp Onyx ink -> finishFloatingDragCleanup()
+                    commitLiveTransform()
+                    if (!wasFloating) {
+                        invalidate()
+                    }
+                } else if (wasFloating) {
+                    val restoreCb = onRestoreSurfaceAfterNoOpDrag
+                    if (restoreCb != null) {
+                        restoreCb.invoke { finishFloatingDragCleanup() }
+                    } else {
+                        finishFloatingDragCleanup()
+                    }
+                } else {
+                    invalidate()
+                }
             }
         }
         return true
@@ -979,5 +1146,7 @@ class LassoOverlayView @JvmOverloads constructor(
     companion object {
         private const val HANDLE_HIT_RADIUS = 56f
         private const val HANDLE_HALF = 11f
+        private const val GHOST_PAD_PX = 20f
+        private const val MAX_GHOST_BITMAP_DIM = 2048f
     }
 }

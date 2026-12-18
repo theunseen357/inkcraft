@@ -154,11 +154,6 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var lastPreviewPostMs: Long = 0L
     private var lastPenSwitchUptimeMs: Long = 0L
 
-    // Zero-backlog hardware-blit Lasso drag state
-    private val pendingLassoDragBounds = AtomicReference<RectF?>(null)
-    private val lassoDragBlitInFlight = AtomicBoolean(false)
-    private var lastLassoBlitDispatchMs: Long = 0L
-
     private var notebook: NotebookRecord? = null
     private var pages: MutableList<PageRecord> = mutableListOf()
     private var currentPageIdx: Int = 0
@@ -173,6 +168,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var splitPages: List<PageRecord> = emptyList()
     private var splitPageIdx: Int = 0
     private var splitRenderGeneration: Int = 0
+    private var fullScreenCanvasHeightPx: Int = 0
+    private var lastZoomPillLabel: String? = null
 
     private enum class PenProximityState { AWAY, NEAR, DOWN }
 
@@ -437,6 +434,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         mainHandler.removeCallbacks(autoSaveRunnable)
         mainHandler.removeCallbacks(hideShapeBadgeRunnable)
         mainHandler.removeCallbacks(penAwayFallbackRunnable)
+        runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         notebook?.let { nb ->
             OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, pages.size)
@@ -454,7 +452,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         notebookModifiedThisSession = false
         val appCtx = applicationContext
         val w = penManager.canvasWidth
-        val h = penManager.canvasHeight
+        val h = penManager.getLogicalPageHeight(penManager.canvasHeight)
         ioExecutor.execute {
             runCatching {
                 NoteExporter.exportNotebookPdfToTree(
@@ -474,6 +472,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         mainHandler.removeCallbacks(autoSaveRunnable)
         mainHandler.removeCallbacks(hideShapeBadgeRunnable)
         mainHandler.removeCallbacks(penAwayFallbackRunnable)
+        runCatching { EpdController.clearTransientUpdate(false) }
         flushSaveBlockingIfDirty()
         binding.splitPageView.releaseBitmap()
         TouchUtils.enableFingerTouch(this)
@@ -658,6 +657,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
             override fun getCanvasSize(): Pair<Float, Float> {
                 return surfaceView.width.toFloat() to surfaceView.height.toFloat()
+            }
+
+            override fun getContentHeight(): Float {
+                val h = surfaceView.height
+                return penManager.getLogicalPageHeight(h).toFloat()
             }
 
             override fun onTwoFingerDoubleTap() {
@@ -883,23 +887,32 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 exitLassoMode()
             }
         }
-        binding.lassoOverlay.onHardwareDragStart = { unselShapes, unselImgs, selShapes, selImgs, selBounds ->
-            pendingLassoDragBounds.set(null)
-            lassoDragBlitInFlight.set(false)
-            lastLassoBlitDispatchMs = 0L
-            runOnPenThread { pm ->
-                pm.beginLassoDragPreview(unselShapes, unselImgs, selShapes, selImgs, selBounds)
-            }
+        binding.lassoOverlay.attachDragGhostView(binding.lassoDragGhost)
+        binding.lassoOverlay.onLiftSelectionFromSurface = { unselShapes, unselImgs, onLifted ->
+            penManager.createObservable()
+                .map { pm ->
+                    pm.liftSelectedOffSurface(unselShapes, unselImgs)
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post { onLifted() }
+                }, {
+                    it.printStackTrace()
+                    mainHandler.post { onLifted() }
+                })
         }
-        binding.lassoOverlay.onHardwareDragMove = { currentBounds ->
-            pendingLassoDragBounds.set(RectF(currentBounds))
-            dispatchNextLassoDragBlit()
-        }
-        binding.lassoOverlay.onHardwareDragEnd = {
-            pendingLassoDragBounds.set(null)
-            runOnPenThread { pm ->
-                pm.endLassoDragPreview()
-            }
+        binding.lassoOverlay.onRestoreSurfaceAfterNoOpDrag = { onRestored ->
+            penManager.createObservable()
+                .map { pm ->
+                    pm.renderToScreen()
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post { onRestored() }
+                }, {
+                    it.printStackTrace()
+                    mainHandler.post { onRestored() }
+                })
         }
         binding.lassoOverlay.onMutationCommitted = { updatedShapes, updatedImages, shapesChanged, deletedImages ->
             val nb = notebook
@@ -915,9 +928,21 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     }
                 }
             }
-            runOnPenThread { pm ->
-                pm.applyLassoMutationAndRender(updatedShapes, updatedImages, shapesChanged)
-            }
+            penManager.createObservable()
+                .map { pm ->
+                    pm.applyLassoMutationAndRender(updatedShapes, updatedImages, shapesChanged)
+                    pm
+                }
+                .subscribe({
+                    mainHandler.post {
+                        binding.lassoOverlay.finishFloatingDragCleanup()
+                    }
+                }, {
+                    it.printStackTrace()
+                    mainHandler.post {
+                        binding.lassoOverlay.finishFloatingDragCleanup()
+                    }
+                })
         }
     }
 
@@ -1322,32 +1347,6 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun disarmHardwareLassoDashAndPauseRaw() {
         drawEraseHandler?.setLassoDashMode(false)
         pauseRawDrawing()
-    }
-
-    private fun dispatchNextLassoDragBlit() {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastLassoBlitDispatchMs < 26L && lassoDragBlitInFlight.get()) return
-        if (!lassoDragBlitInFlight.compareAndSet(false, true)) return
-        val bounds = pendingLassoDragBounds.getAndSet(null)
-        if (bounds == null) {
-            lassoDragBlitInFlight.set(false)
-            return
-        }
-        lastLassoBlitDispatchMs = now
-        penManager.createObservable()
-            .map { pm ->
-                pm.updateLassoDragPreview(bounds)
-                pm
-            }
-            .subscribe({
-                lassoDragBlitInFlight.set(false)
-                if (pendingLassoDragBounds.get() != null) {
-                    dispatchNextLassoDragBlit()
-                }
-            }, {
-                lassoDragBlitInFlight.set(false)
-                it.printStackTrace()
-            })
     }
 
     private fun computeLassoExcludeRects(): List<Rect> {
@@ -1807,6 +1806,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun renderToSurfaceView() {
         Log.d(TAG, "renderToSurfaceView")
+        val isSplit = binding.splitTopPane.visibility == View.VISIBLE
+        if (!isSplit && surfaceView.height > 0) {
+            fullScreenCanvasHeightPx = maxOf(fullScreenCanvasHeightPx, surfaceView.height)
+        }
+        penManager.setLogicalPageHeightPx(computeLogicalPageHeightPx())
         val activePage = pages.getOrNull(currentPageIdx)
         val nb = notebook
         if (activePage != null) {
@@ -1851,6 +1855,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun loadPageIntoCanvas(page: PageRecord, onLoadedMainThread: (() -> Unit)?) {
         val pdfPath = notebook?.pdfPath
+        penManager.setLogicalPageHeightPx(computeLogicalPageHeightPx())
         ioExecutor.execute {
             val shapes = repository.loadPageShapes(page.id)
             val images = repository.listPageImages(page.id)
@@ -1933,7 +1938,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 currentPageDirty = false
                 val now = System.currentTimeMillis()
                 val saveW = maxOf(page.widthPx, w)
-                val saveH = maxOf(page.heightPx, h)
+                val saveH = maxOf(page.heightPx, penManager.logicalPageHeightPx, h)
                 if (pageIdx in pages.indices && pages[pageIdx].id == pageId) {
                     pages[pageIdx] = pages[pageIdx].copy(updatedAt = now, widthPx = saveW, heightPx = saveH)
                 }
@@ -1959,7 +1964,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         try {
             val shapes = penManager.snapshotShapesForSave()
             val saveW = maxOf(page.widthPx, penManager.canvasWidth)
-            val saveH = maxOf(page.heightPx, penManager.canvasHeight)
+            val saveH = maxOf(page.heightPx, penManager.logicalPageHeightPx, penManager.canvasHeight)
             currentPageDirty = false
             repository.savePageShapes(nb.id, page.id, shapes, saveW, saveH)
             NotebookThumbnailCache.invalidateNotebook(this, nb.id)
@@ -2580,6 +2585,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     // ---- 50/50 Top-Bottom Split Screen Two Notebooks Engine ----
 
+    private fun computeLogicalPageHeightPx(): Int {
+        val isSplit = binding.splitTopPane.visibility == View.VISIBLE
+        if (!isSplit) return 0
+        val activePageH = pages.getOrNull(currentPageIdx)?.heightPx ?: 0
+        val portraitFallbackH = (resources.displayMetrics.widthPixels * 4) / 3
+        return maxOf(fullScreenCanvasHeightPx, activePageH, portraitFallbackH)
+    }
+
     private fun openNotebookInSplitTop(targetNotebookId: String) {
         if (targetNotebookId == notebook?.id) {
             Toast.makeText(this, "That notebook is already open in the bottom half", Toast.LENGTH_SHORT).show()
@@ -2590,6 +2603,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val topPages = repository.listPages(topNb.id)
         if (topPages.isEmpty()) return
 
+        val wasVisible = binding.splitTopPane.visibility == View.VISIBLE
+        if (!wasVisible && surfaceView.height > 0) {
+            fullScreenCanvasHeightPx = maxOf(fullScreenCanvasHeightPx, surfaceView.height)
+        }
+
         splitNotebook = topNb
         splitPages = topPages
         splitPageIdx = OpenNotebooksManager.getSavedPageIndex(topNb.id).coerceIn(0, topPages.lastIndex)
@@ -2597,12 +2615,16 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         syncOpenTabsBadge()
 
         closeNotebooksSidebar(resumeDrawing = false)
-        val wasVisible = binding.splitTopPane.visibility == View.VISIBLE
+        if (!wasVisible) {
+            // Cleanly shut down old full-screen TouchHelper BEFORE shrinking SurfaceView to bottom 50%
+            runOnPenThread { it.releaseRawSession() }
+        }
         binding.splitTopPane.visibility = View.VISIBLE
+        penManager.setLogicalPageHeightPx(computeLogicalPageHeightPx())
         renderSplitTopPage()
 
         if (!wasVisible) {
-            // SurfaceView resizes to bottom 50%; re-attach Onyx TouchHelper cleanly to the bottom half!
+            // Re-attach fresh Onyx TouchHelper cleanly after bottom-50% layout settles
             binding.surfaceView.post {
                 surfaceChangedFilter.onNext(true)
             }
@@ -2795,7 +2817,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         splitPages = emptyList()
         splitPageIdx = 0
         binding.splitPageView.releaseBitmap()
+        runOnPenThread { it.releaseRawSession() }
         binding.splitTopPane.visibility = View.GONE
+        penManager.setLogicalPageHeightPx(0)
         binding.surfaceView.post {
             surfaceChangedFilter.onNext(true)
         }
@@ -2848,7 +2872,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         notebookId = nb.id,
                         notebookTitle = nb.title,
                         fallbackWidthPx = penManager.canvasWidth,
-                        fallbackHeightPx = penManager.canvasHeight,
+                        fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         treeUri = treeUri,
                     )
                     mainHandler.post {
@@ -2876,7 +2900,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         notebookId = nb.id,
                         notebookTitle = nb.title,
                         fallbackWidthPx = penManager.canvasWidth,
-                        fallbackHeightPx = penManager.canvasHeight,
+                        fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         destinationUri = destinationUri,
                     )
                     mainHandler.post {
@@ -2915,7 +2939,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         images = images,
                         shapes = shapes,
                         widthPx = penManager.canvasWidth,
-                        heightPx = penManager.canvasHeight,
+                        heightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                     )
                     mainHandler.post { shareExportedFile(file, "image/png") }
                 } catch (t: Throwable) {
@@ -2959,9 +2983,16 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun syncZoomPill(vp: ViewportState) {
-        if (vp.scale > 1.02f) {
+        val nextLabel = when {
+            vp.scale > 1.02f -> "${(vp.scale * 100f).roundToInt()}%"
+            vp.offsetY < -8f -> "Top"
+            else -> null
+        }
+        if (nextLabel == lastZoomPillLabel) return
+        lastZoomPillLabel = nextLabel
+        if (nextLabel != null) {
             binding.btnZoomReset.visibility = View.VISIBLE
-            binding.btnZoomReset.text = "${(vp.scale * 100f).roundToInt()}%"
+            binding.btnZoomReset.text = nextLabel
         } else {
             binding.btnZoomReset.visibility = View.GONE
         }
@@ -3142,10 +3173,20 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun applyCurrentPenStateToScreen() {
         hasFocus = hasWindowFocus()
-        runOnPenThread { pm ->
-            pm.applyCurrentPenState()
-            pm.renderToScreen()
-        }
+        penManager.createObservable()
+            .map { pm ->
+                pm.renderToScreen()
+                pm.applyCurrentPenState()
+                pm
+            }
+            .subscribe({
+                mainHandler.post {
+                    syncZoomPill(penManager.viewportState)
+                    if (!lassoMode && isWindowClearForRawInput()) {
+                        resumeAfterToolSwitch()
+                    }
+                }
+            }, { it.printStackTrace() })
     }
 
     private fun applyToolSwitch() {

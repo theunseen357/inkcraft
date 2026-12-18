@@ -10,7 +10,7 @@ import kotlin.math.hypot
  *  - Strictly ignores stylus/eraser events (Onyx SFTouchRender owns stylus at ~15ms).
  *  - 2-finger double-tap -> Undo (reliable on 2 taps, including fast 2->1->2 finger bounce).
  *  - 3-finger double-tap -> Redo.
- *  - 2-finger pinch-to-zoom & pan (plus 1-finger pan while zoomed > 1x).
+ *  - Strictly 2-finger-only pan AND pinch-to-zoom (1 finger NEVER pans the page).
  *  - Deliberate single-finger horizontal sweep across >= 45% of width (when at 1x) -> page turn / auto-add page.
  */
 class CanvasGestureDetector(
@@ -19,6 +19,7 @@ class CanvasGestureDetector(
     interface Callbacks {
         fun getViewport(): ViewportState
         fun getCanvasSize(): Pair<Float, Float>
+        fun getContentHeight(): Float
         fun onTwoFingerDoubleTap()
         fun onThreeFingerDoubleTap()
         fun onViewportGestureStart(baseViewport: ViewportState)
@@ -31,18 +32,15 @@ class CanvasGestureDetector(
     private enum class Mode {
         IDLE,
         SINGLE_FINGER_TRACKING,
-        SINGLE_FINGER_PAN,
         MULTI_TAP_CANDIDATE,
         PINCH_PAN,
     }
 
     private var mode = Mode.IDLE
 
-    // Single-finger tracking
+    // Single-finger tracking (for deliberate edge-to-edge page swipe ONLY — NEVER pans!)
     private var downX = 0f
     private var downY = 0f
-    private var lastX = 0f
-    private var lastY = 0f
 
     // Multi-finger tap / double-tap tracking
     private var multiTapPeakFingers = 0
@@ -56,7 +54,7 @@ class CanvasGestureDetector(
     private var lastMultiTapEndTime = 0L
     private var lastMultiTapFingers = 0
 
-    // Pinch/pan tracking
+    // 2-finger pinch/pan tracking
     private var lastFocusX = 0f
     private var lastFocusY = 0f
     private var lastSpan = 0f
@@ -76,8 +74,6 @@ class CanvasGestureDetector(
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
                 downY = event.y
-                lastX = event.x
-                lastY = event.y
                 multiTapPeakFingers = 1
                 multiTapStartTime = now
                 droppedToSingleFingerDuringTwoTap = false
@@ -96,7 +92,13 @@ class CanvasGestureDetector(
                     // User lifted one finger slightly and tapped the 2nd tap without lifting the other finger completely
                     bouncedTwoFingerDoubleTap = true
                     droppedToSingleFingerDuringTwoTap = false
-                } else if (count >= 2 && mode != Mode.PINCH_PAN && mode != Mode.SINGLE_FINGER_PAN) {
+                } else if (count >= 2 && mode == Mode.PINCH_PAN) {
+                    // Re-anchor smoothly if a 2nd finger returned mid-gesture so there is zero jump
+                    val (fx, fy, span) = computeFocusAndSpan(event)
+                    lastFocusX = fx
+                    lastFocusY = fy
+                    lastSpan = span.coerceAtLeast(10f)
+                } else if (count >= 2 && mode != Mode.PINCH_PAN) {
                     multiTapPeakFingers = maxOf(multiTapPeakFingers, count)
                     val (fx, fy, span) = computeFocusAndSpan(event)
                     multiTapStartFocusX = fx
@@ -104,49 +106,17 @@ class CanvasGestureDetector(
                     multiTapStartSpan = span
                     lastFocusX = fx
                     lastFocusY = fy
-                    lastSpan = span
+                    lastSpan = span.coerceAtLeast(10f)
                     mode = Mode.MULTI_TAP_CANDIDATE
-                } else if (count >= 2 && mode == Mode.SINGLE_FINGER_PAN) {
-                    val (fx, fy, span) = computeFocusAndSpan(event)
-                    lastFocusX = fx
-                    lastFocusY = fy
-                    lastSpan = span
-                    mode = Mode.PINCH_PAN
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
                 val (viewW, viewH) = callbacks.getCanvasSize()
+                val contentH = callbacks.getContentHeight().coerceAtLeast(viewH)
                 when (mode) {
                     Mode.SINGLE_FINGER_TRACKING -> {
-                        val dx = event.x - downX
-                        val dy = event.y - downY
-                        val vp = callbacks.getViewport()
-                        val dist = hypot(dx, dy)
-                        if (vp.isZoomed && ((now - multiTapStartTime) > 75L && dist > TOUCH_SLOP_PX || dist > 75f)) {
-                            mode = Mode.SINGLE_FINGER_PAN
-                            activeViewport = vp
-                            callbacks.onViewportGestureStart(vp)
-                            lastX = event.x
-                            lastY = event.y
-                        }
-                    }
-
-                    Mode.SINGLE_FINGER_PAN -> {
-                        val dx = event.x - lastX
-                        val dy = event.y - lastY
-                        lastX = event.x
-                        lastY = event.y
-                        activeViewport = activeViewport.zoomAndPan(
-                            scaleFactor = 1f,
-                            focusX = event.x,
-                            focusY = event.y,
-                            panDx = dx,
-                            panDy = dy,
-                            viewW = viewW,
-                            viewH = viewH,
-                        )
-                        callbacks.onViewportGestureUpdate(activeViewport)
+                        // Intentionally NEVER pan with 1 finger — panning & zooming are strictly 2-finger gestures
                     }
 
                     Mode.MULTI_TAP_CANDIDATE -> {
@@ -160,17 +130,23 @@ class CanvasGestureDetector(
                                 callbacks.onViewportGestureStart(activeViewport)
                                 lastFocusX = fx
                                 lastFocusY = fy
-                                lastSpan = span.coerceAtLeast(1f)
+                                lastSpan = span.coerceAtLeast(10f)
                             }
                         }
                     }
 
                     Mode.PINCH_PAN -> {
+                        // Strictly require >= 2 fingers to move or zoom the screen
                         if (event.pointerCount >= 2) {
                             val (fx, fy, span) = computeFocusAndSpan(event)
                             val safePrevSpan = lastSpan.coerceAtLeast(10f)
                             val safeSpan = span.coerceAtLeast(10f)
-                            val scaleFactor = (safeSpan / safePrevSpan).coerceIn(0.75f, 1.35f)
+                            val rawScaleFactor = (safeSpan / safePrevSpan).coerceIn(0.75f, 1.35f)
+                            val scaleFactor = if (!activeViewport.isScaled && abs(rawScaleFactor - 1f) < 0.014f) {
+                                1f
+                            } else {
+                                rawScaleFactor
+                            }
                             val panDx = fx - lastFocusX
                             val panDy = fy - lastFocusY
                             lastFocusX = fx
@@ -185,6 +161,7 @@ class CanvasGestureDetector(
                                 panDy = panDy,
                                 viewW = viewW,
                                 viewH = viewH,
+                                contentH = contentH,
                             )
                             callbacks.onViewportGestureUpdate(activeViewport)
                         }
@@ -208,7 +185,7 @@ class CanvasGestureDetector(
                 when (mode) {
                     Mode.SINGLE_FINGER_TRACKING -> {
                         val vp = callbacks.getViewport()
-                        if (!vp.isZoomed && viewW > 0f) {
+                        if (!vp.isScaled && viewW > 0f) {
                             val dx = event.x - downX
                             val dy = event.y - downY
                             val absDx = abs(dx)
@@ -253,7 +230,7 @@ class CanvasGestureDetector(
                         }
                     }
 
-                    Mode.PINCH_PAN, Mode.SINGLE_FINGER_PAN -> {
+                    Mode.PINCH_PAN -> {
                         callbacks.onViewportGestureEnd(activeViewport)
                     }
 
@@ -266,7 +243,7 @@ class CanvasGestureDetector(
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                if (mode == Mode.PINCH_PAN || mode == Mode.SINGLE_FINGER_PAN) {
+                if (mode == Mode.PINCH_PAN) {
                     callbacks.onViewportGestureEnd(activeViewport)
                 }
                 mode = Mode.IDLE
@@ -297,11 +274,10 @@ class CanvasGestureDetector(
     }
 
     companion object {
-        // Tuned specifically for 300 PPI Go 10.3 so natural 2-finger landing pad shift (~6-9mm)
-        // NEVER hijacks Tap 1 as a pinch gesture — guaranteeing reliable Undo on exactly 2 taps.
-        private const val TOUCH_SLOP_PX = 34f
-        private const val MULTI_TAP_SLOP_PX = 120f
-        private const val PINCH_SLOP_PX = 95f
+        // Tuned specifically for 300 PPI Go 10.3 so natural 2-finger landing pad shift
+        // never hijacks Tap 1 as a pinch gesture while keeping 2-finger pan/zoom responsive.
+        private const val MULTI_TAP_SLOP_PX = 90f
+        private const val PINCH_SLOP_PX = 75f
         private const val MULTI_TAP_MAX_DURATION_MS = 420L
         private const val DOUBLE_TAP_GAP_MS = 560L
         private const val SWIPE_WIDTH_FRACTION = 0.45f

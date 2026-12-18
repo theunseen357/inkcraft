@@ -533,6 +533,18 @@
             android:layout_height="match_parent"
             android:visibility="gone" />
 
+        <!-- Hardware-composited floating layer for silky-smooth 60Hz Lasso drag & resize (touch pass-through) -->
+        <ImageView
+            android:id="@+id/lasso_drag_ghost"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:clickable="false"
+            android:contentDescription="Dragging selection"
+            android:focusable="false"
+            android:scaleType="fitXY"
+            android:visibility="gone" />
+
         <!-- Floating Lasso Action Island (floats inside surfaceView_root so SurfaceView NEVER changes size!) -->
         <HorizontalScrollView
             android:id="@+id/lasso_action_bar"

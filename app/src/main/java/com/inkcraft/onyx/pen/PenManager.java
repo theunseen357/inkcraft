@@ -70,6 +70,8 @@ public class PenManager {
     private TouchHelper touchHelper;
     private boolean hostSurfaceAttached;
     private boolean rawSessionNeedsRestart;
+    private final Rect lastAttachedGlobalRect = new Rect();
+    private volatile int logicalPageHeightPx = 0;
 
     private InteractiveMode currentMode = InteractiveMode.SCRIBBLE;
 
@@ -126,6 +128,18 @@ public class PenManager {
     public void setPdfBackground(@Nullable String pdfPath, int pdfPageIndex) {
         this.currentPdfPath = pdfPath;
         this.currentPdfPageIndex = pdfPageIndex;
+    }
+
+    public void setLogicalPageHeightPx(int heightPx) {
+        this.logicalPageHeightPx = Math.max(0, heightPx);
+    }
+
+    public int getLogicalPageHeightPx() {
+        return logicalPageHeightPx;
+    }
+
+    public int getLogicalPageHeight(int fallbackHeight) {
+        return Math.max(fallbackHeight, logicalPageHeightPx);
     }
 
     public ViewportState getViewportState() {
@@ -289,6 +303,45 @@ public class PenManager {
         }
         PenBundle.getInstance().setExcludeRectList(excludeRectList);
         getTouchHelper().setLimitRect(limitRect, excludeRectList);
+    }
+
+    /**
+     * Renders the clean page WITHOUT the selected items ONCE directly to SurfaceView when a Lasso
+     * drag/resize starts, so the lightweight UI-thread floating ImageView glides at 60Hz on top
+     * with zero per-frame SurfaceView locks or 18MB bitmap copies.
+     */
+    @WorkerThread
+    public void liftSelectedOffSurface(
+            @NonNull List<Shape> unselectedShapes,
+            @NonNull List<PageImage> unselectedImages) {
+        int w = getCanvasWidth();
+        int h = getCanvasHeight();
+        SurfaceView sv = getSurfaceView();
+        if (w <= 0 || h <= 0 || sv == null || !isHostSurfaceValid(sv)) {
+            return;
+        }
+        setRawDrawingRenderEnabled(false);
+        Bitmap baseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas baseCanvas = new Canvas(baseBmp);
+            drawBackgroundAndSpecificImages(baseCanvas, w, h, unselectedImages);
+            if (!unselectedShapes.isEmpty()) {
+                renderShapesIntoCanvas(baseBmp, baseCanvas, unselectedShapes, viewportState);
+            }
+            Canvas svCanvas = CanvasUtils.lockHardwareCanvas(sv.getHolder(), null);
+            if (svCanvas != null) {
+                try {
+                    svCanvas.drawBitmap(baseBmp, 0f, 0f, null);
+                } finally {
+                    EpdController.enablePost(sv, 1);
+                    CanvasUtils.unlockCanvasAndPost(sv, svCanvas);
+                }
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        } finally {
+            BitmapUtils.recycle(baseBmp);
+        }
     }
 
     /**
@@ -478,14 +531,15 @@ public class PenManager {
             canvas.scale(vp.getScale(), vp.getScale());
         }
 
+        int pageH = getLogicalPageHeight(height);
         boolean drewPdf = false;
         String pdfPath = currentPdfPath;
         int pdfIdx = currentPdfPageIndex;
         if (pdfPath != null && !pdfPath.isEmpty() && pdfIdx >= 0) {
-            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, pdfPath, pdfIdx, width, height);
+            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, pdfPath, pdfIdx, width, pageH);
         }
         if (!drewPdf) {
-            TemplateRenderer.drawTemplate(canvas, width, height, pageTemplate, null);
+            TemplateRenderer.drawTemplate(canvas, width, pageH, pageTemplate, null);
         }
 
         if (imgs != null && !imgs.isEmpty()) {
@@ -566,7 +620,7 @@ public class PenManager {
     @WorkerThread
     public boolean capturePageBitmapToFile(@NonNull File destFile) {
         int w = getCanvasWidth();
-        int h = getCanvasHeight();
+        int h = getLogicalPageHeight(getCanvasHeight());
         if (w <= 0 || h <= 0) {
             return false;
         }
@@ -660,7 +714,7 @@ public class PenManager {
     public void commitViewportAndRender(@NonNull ViewportState nextViewport) {
         int w = getCanvasWidth();
         int h = getCanvasHeight();
-        this.viewportState = nextViewport.clamped(w, h);
+        this.viewportState = nextViewport.clamped(w, h, getLogicalPageHeight(h));
         setRawDrawingRenderEnabled(false);
         getRenderContext().eraseArgs = null;
         redrawAllShapesToBitmap();
@@ -831,14 +885,15 @@ public class PenManager {
             canvas.scale(vp.getScale(), vp.getScale());
         }
 
+        int pageH = getLogicalPageHeight(height);
         boolean drewPdf = false;
         String pdfPath = currentPdfPath;
         int pdfIdx = currentPdfPageIndex;
         if (pdfPath != null && !pdfPath.isEmpty() && pdfIdx >= 0) {
-            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, pdfPath, pdfIdx, width, height);
+            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, pdfPath, pdfIdx, width, pageH);
         }
         if (!drewPdf) {
-            TemplateRenderer.drawTemplate(canvas, width, height, pageTemplate, null);
+            TemplateRenderer.drawTemplate(canvas, width, pageH, pageTemplate, null);
         }
 
         List<PageImage> imgs = getPageImagesSnapshot();
@@ -1016,6 +1071,8 @@ public class PenManager {
         surfaceView = null;
         hostSurfaceAttached = false;
         rawSessionNeedsRestart = false;
+        lastAttachedGlobalRect.setEmpty();
+        logicalPageHeightPx = 0;
         currentMode = InteractiveMode.SCRIBBLE;
     }
 
@@ -1023,8 +1080,13 @@ public class PenManager {
     public void releaseRawSession() {
         rawSessionNeedsRestart = true;
         hostSurfaceAttached = false;
+        lastAttachedGlobalRect.setEmpty();
         if (touchHelper != null) {
-            touchHelper.closeRawDrawing();
+            try {
+                touchHelper.closeRawDrawing();
+            } catch (Throwable ignored) {
+            }
+            touchHelper = null;
         }
     }
 
@@ -1036,6 +1098,8 @@ public class PenManager {
         if (view.getWidth() == 0 || view.getHeight() == 0) {
             throw new IllegalStateException("can not start when view width or height is 0");
         }
+        Rect currentGlobalRect = ViewUtils.globalVisibleRect(view);
+        boolean sameGlobalRect = !currentGlobalRect.isEmpty() && currentGlobalRect.equals(lastAttachedGlobalRect);
         Bitmap existingBitmap = getRenderContext().bitmap;
         boolean sameSize = existingBitmap != null
                 && existingBitmap.getWidth() == view.getWidth()
@@ -1043,24 +1107,35 @@ public class PenManager {
         boolean preserveBitmap = surfaceView != null
                 && surfaceView == view
                 && BitmapUtils.isValid(existingBitmap)
-                && sameSize;
+                && sameSize
+                && sameGlobalRect
+                && !rawSessionNeedsRestart
+                && touchHelper != null;
         if (hostSurfaceAttached && preserveBitmap && isHostSurfaceValid(view)) {
             Debug.i(getClass(), "not attach for note view not changed");
             return;
         }
         surfaceView = view;
         if (!preserveBitmap) {
+            viewportState = viewportState.clamped(
+                    view.getWidth(),
+                    view.getHeight(),
+                    getLogicalPageHeight(view.getHeight()));
             getRenderContext().recycleBitmap();
             getRenderContext().bitmap = createBitmap();
             bindCanvasToBitmap();
         }
-        if (touchHelper == null) {
-            touchHelper = TouchHelper.create(view, callback);
-            touchHelper.setPostInputEvent(true);
-        } else {
-            touchHelper.bindHostView(view, callback);
+        if (touchHelper != null) {
+            try {
+                touchHelper.closeRawDrawing();
+            } catch (Throwable ignored) {
+            }
+            touchHelper = null;
         }
-        Rect limitRect = ViewUtils.localVisibleRect(getSurfaceView());
+        touchHelper = TouchHelper.create(view, callback);
+        touchHelper.setPostInputEvent(true);
+
+        Rect limitRect = new Rect(0, 0, view.getWidth(), view.getHeight());
         List<Rect> excludeRectList = new ArrayList<>();
         if (floatMenuLayout != null && floatMenuLayout.getVisibility() == View.VISIBLE) {
             Rect funcMenuExcludeRect = ViewUtils.relativelyParentRect(floatMenuLayout);
@@ -1072,8 +1147,11 @@ public class PenManager {
         touchHelper.setLimitRect(limitRect, excludeRectList);
 
         touchHelper.openRawDrawing();
+        // Re-apply limit rect right after openRawDrawing() so native reader & EPD limit match the moved/resized SurfaceView
+        touchHelper.setLimitRect(limitRect, excludeRectList);
         touchHelper.setPenUpRefreshEnabled(PenBundle.getInstance().isEnablePenUpRefresh());
         touchHelper.setPenUpRefreshTimeMs(PenBundle.getInstance().getPenUpRefreshTimeMs());
+        lastAttachedGlobalRect.set(currentGlobalRect);
         hostSurfaceAttached = true;
         rawSessionNeedsRestart = false;
         if (hostViewFocused) {
@@ -1082,6 +1160,18 @@ public class PenManager {
         if (!preserveBitmap) {
             restoreDrawShapesToBitmap();
         }
+    }
+
+    @WorkerThread
+    public void syncCurrentLimitAndExcludeRects() {
+        TouchHelper th = getTouchHelper();
+        SurfaceView sv = getSurfaceView();
+        if (th == null || sv == null || sv.getWidth() <= 0 || sv.getHeight() <= 0) {
+            return;
+        }
+        Rect limitRect = new Rect(0, 0, sv.getWidth(), sv.getHeight());
+        List<Rect> excludes = PenBundle.getInstance().getExcludeRectList();
+        th.setLimitRect(limitRect, excludes != null ? new ArrayList<>(excludes) : new ArrayList<>());
     }
 
     private static boolean isHostSurfaceValid(SurfaceView view) {
@@ -1122,12 +1212,22 @@ public class PenManager {
     }
 
     public Bitmap createBitmap() {
-        if (getSurfaceView() == null) {
+        SurfaceView sv = getSurfaceView();
+        if (sv == null) {
             return null;
         }
-        Rect limitRect = new Rect();
-        getSurfaceView().getLocalVisibleRect(limitRect);
-        Bitmap bitmap = Bitmap.createBitmap(limitRect.width(), limitRect.height(), Bitmap.Config.ARGB_8888);
+        int w = sv.getWidth();
+        int h = sv.getHeight();
+        if (w <= 0 || h <= 0) {
+            Rect limitRect = new Rect();
+            sv.getLocalVisibleRect(limitRect);
+            w = limitRect.width();
+            h = limitRect.height();
+        }
+        if (w <= 0 || h <= 0) {
+            return null;
+        }
+        Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bitmap);
         drawPageBackgroundAndImages(c, bitmap.getWidth(), bitmap.getHeight(), null);
         return bitmap;
@@ -1352,6 +1452,7 @@ public class PenManager {
         if (!getTouchHelper().isRawDrawingCreated()) {
             getTouchHelper().restartRawDrawing();
         }
+        syncCurrentLimitAndExcludeRects();
         PenBundle penBundle = PenBundle.getInstance();
         setPenUpRefreshEnabled(penBundle.isEnablePenUpRefresh());
         setPenUpRefreshTimeMs(penBundle.getPenUpRefreshTimeMs());

@@ -45,11 +45,10 @@ public class ResumeRawDrawingRequest extends RxRequest {
             return;
         }
         ThreadUtils.mySleep(delayResumePenTimeMs);
+        penManager.syncCurrentLimitAndExcludeRects();
         penManager.applyErasePenParams();
         penManager.setPenUpRefreshEnabled(getPenBundle().isEnablePenUpRefresh());
         penManager.setPenUpRefreshTimeMs(getPenBundle().getPenUpRefreshTimeMs());
-        List<Rect> excludes = getPenBundle().getExcludeRectList();
-        penManager.setDrawExcludeRect(excludes != null ? excludes : new ArrayList<>());
         if (resumeRawInputReader) {
             penManager.setRawInputReaderEnable(true);
         }

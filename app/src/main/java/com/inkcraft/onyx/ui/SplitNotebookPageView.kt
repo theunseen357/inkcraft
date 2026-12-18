@@ -9,19 +9,20 @@ import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.View
 import com.onyx.android.sdk.api.device.epd.EpdController
 import com.onyx.android.sdk.api.device.epd.UpdateMode
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 
 /**
- * Interactive full-width scrollable & pinch-zoomable E-Ink viewer for the Top Half
+ * Interactive full-width 2-finger scrollable & pinch-zoomable E-Ink viewer for the Top Half
  * of InkCraft's 50/50 Top-Bottom Split Screen mode.
  *
  * Fits the reference notebook/PDF page to 100% width by default so textbook problems & notes
- * remain large and sharp in a half-screen pane; scroll smoothly vertically with 1 finger or stylus,
- * pinch-zoom up to 3.5x, or double-tap to reset zoom.
+ * remain large and sharp in a half-screen pane; pan & zoom strictly with 2 fingers (1 finger
+ * or accidental palm resting never moves the reference page), or double-tap to reset zoom.
  */
 class SplitNotebookPageView @JvmOverloads constructor(
     context: Context,
@@ -38,31 +39,10 @@ class SplitNotebookPageView @JvmOverloads constructor(
     private var offsetX = 0f
     private var offsetY = 0f
 
-    private var isDragging = false
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var activePointerId = MotionEvent.INVALID_POINTER_ID
-
-    private val scaleDetector = ScaleGestureDetector(
-        context,
-        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val prevScale = userScale
-                val nextScale = (userScale * detector.scaleFactor).coerceIn(1f, 3.5f)
-                if (nextScale != prevScale) {
-                    val ratio = nextScale / prevScale
-                    val fx = detector.focusX
-                    val fy = detector.focusY
-                    offsetX = fx - (fx - offsetX) * ratio
-                    offsetY = fy - (fy - offsetY) * ratio
-                    userScale = nextScale
-                    clampOffsets()
-                    invalidate()
-                }
-                return true
-            }
-        },
-    )
+    private var isTwoFingerGesturing = false
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
+    private var lastSpan = 0f
 
     private val tapDetector = GestureDetector(
         context,
@@ -141,56 +121,104 @@ class SplitNotebookPageView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // Ignore stylus/eraser so accidental pen hover/tap never shifts the top reference pane
+        for (i in 0 until event.pointerCount) {
+            val tool = event.getToolType(i)
+            if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+                return true
+            }
+        }
+
         tapDetector.onTouchEvent(event)
-        scaleDetector.onTouchEvent(event)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
-                activePointerId = event.getPointerId(0)
-                lastTouchX = event.x
-                lastTouchY = event.y
-                isDragging = true
-                runCatching { EpdController.setViewDefaultUpdateMode(this, UpdateMode.DU) }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    val (fx, fy, span) = computeFocusAndSpan(event)
+                    lastFocusX = fx
+                    lastFocusY = fy
+                    lastSpan = span.coerceAtLeast(10f)
+                    if (!isTwoFingerGesturing) {
+                        isTwoFingerGesturing = true
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
+                    }
+                }
             }
             MotionEvent.ACTION_MOVE -> {
-                if (isDragging && !scaleDetector.isInProgress) {
-                    val idx = event.findPointerIndex(activePointerId)
-                    if (idx >= 0) {
-                        val x = event.getX(idx)
-                        val y = event.getY(idx)
-                        val dx = x - lastTouchX
-                        val dy = y - lastTouchY
-                        lastTouchX = x
-                        lastTouchY = y
-                        offsetX += dx
-                        offsetY += dy
-                        clampOffsets()
-                        invalidate()
+                // Strictly require 2 fingers to pan and/or pinch-zoom
+                if (isTwoFingerGesturing && event.pointerCount >= 2) {
+                    val (fx, fy, span) = computeFocusAndSpan(event)
+                    val safePrevSpan = lastSpan.coerceAtLeast(10f)
+                    val safeSpan = span.coerceAtLeast(10f)
+                    val rawScaleFactor = (safeSpan / safePrevSpan).coerceIn(0.75f, 1.35f)
+                    val scaleFactor = if (userScale <= 1.005f && abs(rawScaleFactor - 1f) < 0.014f) {
+                        1f
+                    } else {
+                        rawScaleFactor
                     }
+                    val panDx = fx - lastFocusX
+                    val panDy = fy - lastFocusY
+                    lastFocusX = fx
+                    lastFocusY = fy
+                    lastSpan = safeSpan
+
+                    val prevScale = userScale
+                    val nextScale = (userScale * scaleFactor).coerceIn(1f, 3.5f)
+                    val ratio = nextScale / prevScale
+                    offsetX = fx - (fx - offsetX) * ratio + panDx
+                    offsetY = fy - (fy - offsetY) * ratio + panDy
+                    userScale = nextScale
+                    clampOffsets()
+                    invalidate()
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                val upIdx = event.actionIndex
-                if (event.getPointerId(upIdx) == activePointerId) {
-                    val newIdx = if (upIdx == 0) 1 else 0
-                    if (newIdx < event.pointerCount) {
-                        activePointerId = event.getPointerId(newIdx)
-                        lastTouchX = event.getX(newIdx)
-                        lastTouchY = event.getY(newIdx)
-                    }
+                // If >= 2 pointers remain, re-anchor focus to the remaining pointers cleanly
+                val remaining = event.pointerCount - 1
+                if (isTwoFingerGesturing && remaining >= 2) {
+                    val (fx, fy, span) = computeFocusAndSpan(event, skipIndex = event.actionIndex)
+                    lastFocusX = fx
+                    lastFocusY = fy
+                    lastSpan = span.coerceAtLeast(10f)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                isDragging = false
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                runCatching {
-                    EpdController.resetViewUpdateMode(this)
-                    EpdController.invalidate(this, UpdateMode.DU)
+                if (isTwoFingerGesturing) {
+                    isTwoFingerGesturing = false
+                    runCatching {
+                        EpdController.clearTransientUpdate(true)
+                        EpdController.invalidate(this, UpdateMode.DU)
+                    }
                 }
             }
         }
         return true
+    }
+
+    private fun computeFocusAndSpan(event: MotionEvent, skipIndex: Int = -1): Triple<Float, Float, Float> {
+        var count = 0
+        var sumX = 0f
+        var sumY = 0f
+        for (i in 0 until event.pointerCount) {
+            if (i == skipIndex) continue
+            sumX += event.getX(i)
+            sumY += event.getY(i)
+            count++
+        }
+        if (count == 0) return Triple(0f, 0f, 10f)
+        val fx = sumX / count
+        val fy = sumY / count
+        var sumDist = 0f
+        for (i in 0 until event.pointerCount) {
+            if (i == skipIndex) continue
+            sumDist += hypot(event.getX(i) - fx, event.getY(i) - fy)
+        }
+        val span = (sumDist / count) * 2f
+        return Triple(fx, fy, span)
     }
 
     override fun onDraw(canvas: Canvas) {

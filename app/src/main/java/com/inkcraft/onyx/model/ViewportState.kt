@@ -13,6 +13,9 @@ data class ViewportState(
     val offsetX: Float = 0f,
     val offsetY: Float = 0f,
 ) {
+    val isScaled: Boolean
+        get() = scale > 1.005f
+
     val isZoomed: Boolean
         get() = scale > 1.005f || offsetX != 0f || offsetY != 0f
 
@@ -31,20 +34,29 @@ data class ViewportState(
         )
     }
 
-    fun clamped(viewW: Float, viewH: Float): ViewportState {
+    @JvmOverloads
+    fun clamped(viewW: Float, viewH: Float, contentH: Float = viewH): ViewportState {
         val s = scale.coerceIn(MIN_SCALE, MAX_SCALE)
-        if (s <= 1.005f || viewW <= 0f || viewH <= 0f) {
+        if (viewW <= 0f || viewH <= 0f) {
             return IDENTITY
         }
-        val minOx = viewW - viewW * s
-        val minOy = viewH - viewH * s
+        val effectiveContentH = maxOf(viewH, contentH)
+        val clampedScale = if (s <= 1.005f) 1f else s
+        val minOx = (viewW - viewW * clampedScale).coerceAtMost(0f)
+        val minOy = (viewH - effectiveContentH * clampedScale).coerceAtMost(0f)
+        val ox = if (minOx >= -0.5f) 0f else offsetX.coerceIn(minOx, 0f)
+        val oy = if (minOy >= -0.5f) 0f else offsetY.coerceIn(minOy, 0f)
+        if (clampedScale == 1f && ox == 0f && oy == 0f) {
+            return IDENTITY
+        }
         return ViewportState(
-            scale = s,
-            offsetX = offsetX.coerceIn(minOx, 0f),
-            offsetY = offsetY.coerceIn(minOy, 0f),
+            scale = clampedScale,
+            offsetX = ox,
+            offsetY = oy,
         )
     }
 
+    @JvmOverloads
     fun zoomAndPan(
         scaleFactor: Float,
         focusX: Float,
@@ -53,13 +65,14 @@ data class ViewportState(
         panDy: Float,
         viewW: Float,
         viewH: Float,
+        contentH: Float = viewH,
     ): ViewportState {
         val newScale = (scale * scaleFactor).coerceIn(MIN_SCALE, MAX_SCALE)
         val pageFocusX = screenToPageX(focusX)
         val pageFocusY = screenToPageY(focusY)
         val rawOx = focusX - pageFocusX * newScale + panDx
         val rawOy = focusY - pageFocusY * newScale + panDy
-        return ViewportState(newScale, rawOx, rawOy).clamped(viewW, viewH)
+        return ViewportState(newScale, rawOx, rawOy).clamped(viewW, viewH, contentH)
     }
 
     companion object {
