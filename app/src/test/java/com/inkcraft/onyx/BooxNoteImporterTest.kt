@@ -1,11 +1,14 @@
 package com.inkcraft.onyx
 
 import com.inkcraft.onyx.data.BooxNoteImporter
+import com.inkcraft.onyx.model.PageTemplate
 import com.inkcraft.onyx.pen.data.ShapeFactory
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -32,7 +35,7 @@ class BooxNoteImporterTest {
             strokeUuid = strokeId,
             colorArgb = 0xFF000000L,
             strokeWidth = 0.8f,
-            penType = 2L, // Fountain
+            penType = 5L, // Fountain pen in Boox Firmware
             pointsUuid = pointsId,
         )
         val shapeZipBytes = zipSingleEntry("shapes.pb", shapeContainerPb)
@@ -186,6 +189,262 @@ class BooxNoteImporterTest {
         assertEquals(2480f - expectedOffsetY, p2.y, 0.01f)
     }
 
+    @Test
+    fun parsesBooxGo103ImagesMatricesUniversalShapesDpiWidthsTemplatesAndDeletedFilter() {
+        val noteId = "1234567890abcdef1234567890abcdef"
+        val pageId = "fedcba0987654321fedcba0987654321"
+        val pointsId = "11111111-2222-3333-4444-555555555555"
+
+        val sMoved = "aaaa0000-0000-0000-0000-000000000001"
+        val sYellow = "aaaa0000-0000-0000-0000-000000000002"
+        val sDeleted = "aaaa0000-0000-0000-0000-000000000003"
+        val sOrphan = "aaaa0000-0000-0000-0000-000000000004"
+        val sImage = "aaaa0000-0000-0000-0000-000000000005"
+        val sOval = "aaaa0000-0000-0000-0000-000000000006"
+        val sArrow = "aaaa0000-0000-0000-0000-000000000007"
+        val sRect = "aaaa0000-0000-0000-0000-000000000008"
+
+        // note_info with toolbar-cropped f23=2354 but full 1860x2480 in f12.pageInfoMap
+        val noteMeta = ByteArrayOutputStream().apply {
+            writeProtoString(this, 1, noteId)
+            writeProtoString(this, 6, "Go103 Rich Test")
+            writeProtoString(
+                this,
+                12,
+                """{"defaultPageRect":{"left":0,"top":0,"right":1860,"bottom":2480},"pageInfoMap":{"$pageId":{"width":1860,"height":2480}}}""",
+            )
+            writeProtoString(this, 20, """{"pageNameList":["$pageId"]}""")
+            writeProtoFloat(this, 22, 1860f)
+            writeProtoFloat(this, 23, 2354f)
+        }.toByteArray()
+        val noteInfoPb = ByteArrayOutputStream().apply {
+            writeProtoBytes(this, 1, noteMeta)
+        }.toByteArray()
+
+        val dpiExtra = """{"dpi":320.0,"maxPressure":4095.0}"""
+        val shapeContainer = ByteArrayOutputStream().apply {
+            // 1. Lasso-moved Ballpoint stroke (tx=+900, ty=+10)
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sMoved,
+                    colorArgb = 0xFF808080L,
+                    width = 4.133858f,
+                    penType = 2L,
+                    pointsUuid = pointsId,
+                    extraJson = dpiExtra,
+                    matrixJson = """{"values":[1.0,0.0,900.0,0.0,1.0,10.0,0.0,0.0,1.0]}""",
+                ),
+            )
+            // 2. Fat yellow highlighter (80px @ 320dpi)
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sYellow,
+                    colorArgb = 0xFFF0FF00L,
+                    width = 80.0f,
+                    penType = 15L,
+                    pointsUuid = pointsId,
+                    extraJson = dpiExtra,
+                ),
+            )
+            // 3. Deleted stroke (f15 status = 1) — must be excluded!
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sDeleted,
+                    colorArgb = 0xFF000000L,
+                    width = 4.0f,
+                    penType = 2L,
+                    pointsUuid = pointsId,
+                    extraJson = dpiExtra,
+                    status = 1L,
+                ),
+            )
+            // 4. Embedded PNG image (penType = 19)
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sImage,
+                    colorArgb = 0xFF000000L,
+                    width = 1.0f,
+                    penType = 19L,
+                    pointsUuid = pointsId,
+                    boundingRectJson = """{"left":170.0,"top":1700.0,"right":670.0,"bottom":2340.0}""",
+                    resourceJson = """{"relativePath":"/slide.png"}""",
+                ),
+            )
+            // 5. Oval geometric shape (penType = 40)
+            val ovalFc = """{"features":[{"geometry":{"coordinates":[[0.0,0.0],[200.0,200.0]],"type":"MultiPoint"},"properties":{"strokeAttr":{"color":-16777216,"enableColor":true,"width":3.0},"subType":"Oval"}}],"universalShapeType":"oval"}"""
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sOval,
+                    colorArgb = 0xFF000000L,
+                    width = 3.0f,
+                    penType = 40L,
+                    pointsUuid = pointsId,
+                    extraJson = dpiExtra,
+                    matrixJson = """{"values":[1.5,0.0,900.0,0.0,1.5,1600.0,0.0,0.0,1.0]}""",
+                    shapeDataJson = """{"featureCollection":"${ovalFc.replace("\"", "\\\"")}"}""",
+                ),
+            )
+            // 6. Arrow geometric shape (DirectionLine)
+            val arrowFc = """{"features":[{"geometry":{"coordinates":[[1000.0,1500.0],[1400.0,1550.0]],"type":"DirectionLine"},"properties":{"strokeAttr":{"color":-16777216,"enableColor":true,"width":4.0}}}],"universalShapeType":"direction_line"}"""
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sArrow,
+                    colorArgb = 0xFF000000L,
+                    width = 4.0f,
+                    penType = 40L,
+                    pointsUuid = pointsId,
+                    extraJson = dpiExtra,
+                    shapeDataJson = """{"featureCollection":"${arrowFc.replace("\"", "\\\"")}"}""",
+                ),
+            )
+            // 7. Rectangle (4 stitched polygon segments -> 1 closed shape)
+            val rectFc = """{"features":[{"geometry":{"coordinates":[[[0.0,0.0],[200.0,0.0]],[[200.0,0.0],[200.0,200.0]],[[200.0,200.0],[0.0,200.0]],[[0.0,200.0],[0.0,0.0]]],"type":"Polygon"},"properties":{"strokeAttr":{"color":-16777216,"enableColor":true,"width":2.0}}}],"universalShapeType":"rectangle"}"""
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = sRect,
+                    colorArgb = 0xFF000000L,
+                    width = 2.0f,
+                    penType = 40L,
+                    pointsUuid = pointsId,
+                    extraJson = dpiExtra,
+                    matrixJson = """{"values":[2.0,0.0,100.0,0.0,1.0,50.0,0.0,0.0,1.0]}""",
+                    shapeDataJson = """{"featureCollection":"${rectFc.replace("\"", "\\\"")}"}""",
+                ),
+            )
+        }.toByteArray()
+
+        val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+        val multiPoints = encodeMultiStrokePointsFile(
+            pageId = pageId,
+            pointsId = pointsId,
+            strokes = listOf(
+                sMoved to listOf(Triple(200f, 1000f, 2048), Triple(300f, 1100f, 2048)),
+                sYellow to listOf(Triple(250f, 560f, 2048), Triple(1250f, 570f, 2048)),
+                sDeleted to listOf(Triple(150f, 150f, 2048), Triple(250f, 150f, 2048)),
+                sOrphan to listOf(Triple(160f, 160f, 2048), Triple(260f, 160f, 2048)),
+                sImage to listOf(Triple(600f, 800f, 2048), Triple(1100f, 1500f, 2048)),
+            ),
+        )
+        val templateJson = """{"properties":{"resourceAttr":{"resName":"new_scribble_back_ground_grid_5_5"}}}"""
+
+        val archive = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                putEntry(zos, "$noteId/note/pb/note_info", noteInfoPb)
+                putEntry(zos, "$noteId/template/json/$pageId.template_json", templateJson.toByteArray(StandardCharsets.UTF_8))
+                putEntry(zos, "$noteId/resource/data/slide.png", fakePng)
+                putEntry(zos, "$noteId/shape/$pageId#group1#1000.zip", zipSingleEntry("shapes.pb", shapeContainer))
+                putEntry(zos, "$noteId/point/$pageId/$pageId#$pointsId#points", multiPoints)
+            }
+        }.toByteArray()
+
+        val parsed = BooxNoteImporter.parseNoteArchive(archive, "Fallback", targetWidthPx = 1754, targetHeightPx = 2480)
+        assertEquals(1, parsed.size)
+        val nb = parsed[0]
+        assertEquals(PageTemplate.SMALL_GRID, nb.defaultTemplate)
+        val page = nb.pages[0]
+        assertEquals(PageTemplate.SMALL_GRID, page.template)
+        assertEquals(1754, page.width)
+        assertEquals(2480, page.height)
+
+        // Exact image extracted and scaled cleanly to A4 (1754/1860)
+        val scale = 1754f / 1860f
+        val dy = (2480f - 2480f * scale) * 0.5f
+        assertEquals(1, page.images.size)
+        val img = page.images[0]
+        assertArrayEquals(fakePng, img.bytes)
+        assertEquals("png", img.fileExtension)
+        assertEquals(170f * scale, img.x, 0.05f)
+        assertEquals(1700f * scale + dy, img.y, 0.05f)
+        assertEquals(500f * scale, img.width, 0.05f)
+        assertEquals(640f * scale, img.height, 0.05f)
+
+        // Expected active shapes:
+        // 1 moved stroke + 1 yellow highlighter + 1 oval + 2 arrow strokes (shaft + head) + 1 stitched rect = 6
+        // (deleted f15=1, orphan point, and image type=19 are all excluded!)
+        assertEquals(6, page.shapes.size)
+
+        // Check moved Ballpoint stroke: type=PENCIL, color=#FF808080, shifted by (+900, +10), width ~ 4.133858 * 25.4 / 320 * scale
+        val moved = page.shapes[0]
+        assertEquals(ShapeFactory.SHAPE_PENCIL_SCRIBBLE, moved.shapeType)
+        assertEquals(0xFF808080.toInt(), moved.strokeColor)
+        assertEquals((4.133858f * 25.4f / 320f) * scale, moved.strokeWidth, 0.005f)
+        assertEquals((200f + 900f) * scale, moved.touchPointList.get(0).x, 0.05f)
+        assertEquals((1000f + 10f) * scale + dy, moved.touchPointList.get(0).y, 0.05f)
+
+        // Check yellow highlighter: type=MARKER, color=#FFF0FF00, width ~ 80 * 25.4 / 320 * scale (~5.99mm)
+        val yellow = page.shapes[1]
+        assertEquals(ShapeFactory.SHAPE_MARKER_SCRIBBLE, yellow.shapeType)
+        assertEquals(0xFFF0FF00.toInt(), yellow.strokeColor)
+        assertEquals((80f * 25.4f / 320f) * scale, yellow.strokeWidth, 0.01f)
+
+        // Check oval has 73 smooth closed points centered at (900 + 150, 1600 + 150) * scale
+        val oval = page.shapes[2]
+        assertEquals(73, oval.touchPointList.size())
+    }
+
+    @Test
+    fun parsesRealBooxGo103SampleNoteArchiveWhenConfigured() {
+        val samplePath = System.getenv("BOOX_SAMPLE_NOTE_PATH")?.trim().orEmpty()
+        if (samplePath.isEmpty()) return
+        val sample = File(samplePath)
+        if (!sample.exists()) return
+
+        val parsed = BooxNoteImporter.parseFromFile(sample, targetWidthPx = 1754, targetHeightPx = 2480)
+        assertEquals(1, parsed.size)
+        val nb = parsed[0]
+        assertEquals("test", nb.title)
+        assertEquals(PageTemplate.SMALL_GRID, nb.defaultTemplate)
+        assertEquals(1, nb.pages.size)
+
+        val page = nb.pages[0]
+        assertEquals(1754, page.width)
+        assertEquals(2480, page.height)
+        assertEquals(1, page.images.size)
+        assertEquals(79777, page.images[0].bytes.size)
+        assertEquals("png", page.images[0].fileExtension)
+
+        // Verify all 2 yellow highlighters preserved with exact #FFF0FF00 color and distinct widths (~6mm fat, ~1.5mm thin)
+        val markers = page.shapes.filter { it.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE }
+        assertEquals(2, markers.size)
+        assertTrue(markers.all { it.strokeColor == 0xFFF0FF00.toInt() })
+        assertTrue(markers[0].strokeWidth > 5.0f && markers[0].strokeWidth < 7.0f)
+        assertTrue(markers[1].strokeWidth > 1.2f && markers[1].strokeWidth < 2.0f)
+
+        // Verify gray colors (#FF808080 and #FFC0C0C0) preserved accurately
+        assertTrue(page.shapes.any { it.strokeColor == 0xFF808080.toInt() })
+        assertTrue(page.shapes.any { it.strokeColor == 0xFFC0C0C0.toInt() })
+
+        // Verify the Lasso-moved scribble (>500 points) landed inside the RIGHT box (x > 950), not the left box
+        val movedScribble = page.shapes.firstOrNull { it.touchPointList.size() > 500 }
+        assertTrue("Expected Lasso-moved scribble stroke", movedScribble != null)
+        val movedMinX = movedScribble!!.touchPointList.points.minOf { it.x }
+        assertTrue("Moved scribble should sit in right box (minX=$movedMinX)", movedMinX > 950f)
+
+        // Verify zero deleted strokes leaked into the interior of the top-left "delete inside" rectangle
+        for (shape in page.shapes) {
+            for (pt in shape.touchPointList.points) {
+                val insideDeletedBox = pt.x in 210f..525f && pt.y in 155f..275f
+                assertTrue("Leaked deleted point at (${pt.x}, ${pt.y})", !insideDeletedBox)
+                assertTrue("x out of bounds: ${pt.x}", pt.x >= -1f && pt.x <= 1755f)
+                assertTrue("y out of bounds: ${pt.y}", pt.y >= -1f && pt.y <= 2481f)
+            }
+        }
+    }
+
     private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
         zos.putNextEntry(ZipEntry(name))
         zos.write(data)
@@ -279,6 +538,77 @@ class BooxNoteImporterTest {
         val c = ByteArrayOutputStream()
         writeProtoBytes(c, 1, s.toByteArray())
         return c.toByteArray()
+    }
+
+    private fun encodeMultiStrokePointsFile(
+        pageId: String,
+        pointsId: String,
+        strokes: List<Pair<String, List<Triple<Float, Float, Int>>>>,
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val header = ByteBuffer.allocate(76).order(ByteOrder.BIG_ENDIAN)
+        header.putInt(1)
+        header.put(padded36(pageId))
+        header.put(padded36(pointsId))
+        out.write(header.array())
+
+        val tableEntries = mutableListOf<Triple<String, Int, Int>>()
+        for ((strokeId, pts) in strokes) {
+            val startAddr = out.size()
+            for ((idx, pt) in pts.withIndex()) {
+                val rec = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+                rec.putInt(idx * 10)
+                rec.putFloat(pt.first)
+                rec.putFloat(pt.second)
+                rec.put(0.toByte())
+                rec.put(0.toByte())
+                rec.putShort(pt.third.toShort())
+                out.write(rec.array())
+            }
+            tableEntries += Triple(strokeId, startAddr, pts.size)
+        }
+
+        val tableStart = out.size()
+        for ((strokeId, startAddr, cnt) in tableEntries) {
+            val entry = ByteBuffer.allocate(44).order(ByteOrder.BIG_ENDIAN)
+            entry.put(padded36(strokeId))
+            entry.putInt(startAddr)
+            entry.putInt((cnt shl 4) or 4)
+            out.write(entry.array())
+        }
+
+        val footer = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN)
+        footer.putInt(tableStart)
+        out.write(footer.array())
+        return out.toByteArray()
+    }
+
+    private fun encodeRichShape(
+        uuid: String,
+        colorArgb: Long,
+        width: Float,
+        penType: Long,
+        pointsUuid: String,
+        boundingRectJson: String? = null,
+        matrixJson: String? = null,
+        extraJson: String? = null,
+        resourceJson: String? = null,
+        status: Long = 0L,
+        shapeDataJson: String? = null,
+    ): ByteArray {
+        val s = ByteArrayOutputStream()
+        writeProtoString(s, 1, uuid)
+        writeProtoVarint(s, 4, colorArgb)
+        writeProtoFloat(s, 5, width)
+        if (boundingRectJson != null) writeProtoString(s, 7, boundingRectJson)
+        if (matrixJson != null) writeProtoString(s, 8, matrixJson)
+        if (extraJson != null) writeProtoString(s, 11, extraJson)
+        writeProtoVarint(s, 12, penType)
+        if (resourceJson != null) writeProtoString(s, 14, resourceJson)
+        if (status != 0L) writeProtoVarint(s, 15, status)
+        writeProtoString(s, 16, pointsUuid)
+        if (shapeDataJson != null) writeProtoString(s, 20, shapeDataJson)
+        return s.toByteArray()
     }
 
     private fun writeProtoString(out: ByteArrayOutputStream, field: Int, value: String) {

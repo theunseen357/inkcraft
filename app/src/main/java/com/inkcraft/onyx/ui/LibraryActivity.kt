@@ -1185,13 +1185,7 @@ class LibraryActivity : AppCompatActivity() {
                         )
                         for (bn in parsed) {
                             val folderId = resolveImportedBooxFolderId(bn, isMultiBatch = true)
-                            val pageData = bn.pages.map { p -> p.shapes to (p.width to p.height) }
-                            repository.createNotebookWithPages(
-                                title = bn.title,
-                                folderId = folderId,
-                                template = PageTemplate.BLANK,
-                                pagesShapes = pageData,
-                            )
+                            repository.createNotebookFromBooxImport(bn, folderId)
                             importedCount++
                         }
                     }
@@ -1262,13 +1256,7 @@ class LibraryActivity : AppCompatActivity() {
         val createdList = mutableListOf<NotebookRecord>()
         for (bn in parsed) {
             val targetFolderId = resolveImportedBooxFolderId(bn, isMultiBatch = isBatch)
-            val pageData = bn.pages.map { p -> p.shapes to (p.width to p.height) }
-            createdList += repository.createNotebookWithPages(
-                title = bn.title,
-                folderId = targetFolderId,
-                template = PageTemplate.BLANK,
-                pagesShapes = pageData,
-            )
+            createdList += repository.createNotebookFromBooxImport(bn, targetFolderId)
         }
         mainHandler.post {
             setStatusBanner(null)

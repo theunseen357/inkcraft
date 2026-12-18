@@ -561,6 +561,93 @@ class NoteRepository private constructor(private val appContext: Context) {
         return NotebookRecord(nbId, folderId, trimmed, template, now, now, effectivePages.size, null)
     }
 
+    /**
+     * Persists a parsed Boox `.note` notebook including per-page templates, exact A4 dimensions,
+     * vector shapes, and embedded PNG/JPEG images in a single atomic transaction.
+     */
+    @Synchronized
+    fun createNotebookFromBooxImport(
+        parsed: BooxNoteImporter.ParsedBooxNotebook,
+        folderId: String?,
+    ): NotebookRecord {
+        val trimmed = parsed.title.trim().ifEmpty { "Boox Note" }
+        val now = System.currentTimeMillis()
+        val nbId = UUID.randomUUID().toString()
+        val defaultTpl = parsed.defaultTemplate
+        val effectivePages = if (parsed.pages.isEmpty()) {
+            listOf(
+                BooxNoteImporter.ParsedBooxPage(
+                    pageId = "page-1",
+                    width = parsed.canvasWidth,
+                    height = parsed.canvasHeight,
+                    shapes = emptyList(),
+                    images = emptyList(),
+                    template = defaultTpl,
+                ),
+            )
+        } else {
+            parsed.pages
+        }
+
+        // Write image files ahead of transaction; clean up on rollback
+        val savedImageFiles = mutableListOf<File>()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", nbId)
+                if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                put("title", trimmed)
+                put("default_template", defaultTpl.id)
+                putNull("pdf_path")
+                put("created_at", now)
+                put("updated_at", now)
+            })
+            effectivePages.forEachIndexed { idx, page ->
+                val pageId = UUID.randomUUID().toString()
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", pageId)
+                    put("notebook_id", nbId)
+                    put("page_index", idx)
+                    put("template", page.template.id)
+                    put("pdf_page_index", -1)
+                    put("width_px", page.width)
+                    put("height_px", page.height)
+                    put("shapes_blob", ShapeCodec.encodeShapes(page.shapes))
+                    put("updated_at", now)
+                })
+                for (img in page.images) {
+                    if (img.bytes.isEmpty()) continue
+                    val ext = img.fileExtension.ifBlank { "png" }
+                    val imgId = UUID.randomUUID().toString()
+                    val destFile = File(imageStorageDir, "$imgId.$ext")
+                    FileOutputStream(destFile).use { fos ->
+                        fos.write(img.bytes)
+                    }
+                    savedImageFiles += destFile
+                    db.insertOrThrow("page_images", null, ContentValues().apply {
+                        put("id", imgId)
+                        put("page_id", pageId)
+                        put("file_path", destFile.absolutePath)
+                        put("x", img.x)
+                        put("y", img.y)
+                        put("width", img.width)
+                        put("height", img.height)
+                        put("z_order", img.zOrder)
+                    })
+                }
+            }
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            for (f in savedImageFiles) runCatching { f.delete() }
+            throw t
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(nbId)
+        return NotebookRecord(nbId, folderId, trimmed, defaultTpl, now, now, effectivePages.size, null)
+    }
+
     @Synchronized
     fun renameNotebook(notebookId: String, newTitle: String) {
         val trimmed = newTitle.trim()
