@@ -133,6 +133,9 @@ public class DrawEraseInputHandler extends RawInputCallback {
             beginLassoGesture();
             return;
         }
+        if (touchPoint != null) {
+            penManager.selectActiveInputPaneByScreenY(touchPoint.y);
+        }
         if (penBundle.isEraseTool()) {
             beginEraseGesture(touchPoint);
             return;
@@ -235,6 +238,9 @@ public class DrawEraseInputHandler extends RawInputCallback {
         if (lassoDashMode) {
             beginLassoGesture();
             return;
+        }
+        if (point != null) {
+            penManager.selectActiveInputPaneByScreenY(point.y);
         }
         beginEraseGesture(point);
     }

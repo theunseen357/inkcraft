@@ -9,6 +9,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
@@ -60,6 +61,7 @@ class LassoOverlayView @JvmOverloads constructor(
     private enum class DragMode { NONE, MOVE, RESIZE_TL, RESIZE_TR, RESIZE_BL, RESIZE_BR }
 
     private var viewport = ViewportState.IDENTITY
+    private var paneOriginY: Float = 0f
     private val allShapes = mutableListOf<Shape>()
     private val allImages = mutableListOf<PageImage>()
     private val imgBitmapCache = HashMap<String, Bitmap>()
@@ -105,6 +107,10 @@ class LassoOverlayView @JvmOverloads constructor(
     private var floatingDragging = false
     private var surfaceLiftedForDrag = false
     private var dragSessionGen = 0
+    private var lastGhostUpdateUptimeMs = 0L
+    private var lastGhostAppliedTx = 0f
+    private var lastGhostAppliedTy = 0f
+    private var lastGhostAppliedScale = 1f
 
     fun attachDragGhostView(ghost: ImageView) {
         dragGhostView = ghost
@@ -162,9 +168,11 @@ class LassoOverlayView @JvmOverloads constructor(
         images: List<PageImage>,
         currentViewport: ViewportState,
         preselectImageId: String? = null,
+        paneTopY: Float = 0f,
     ) {
         recycleCaches()
         viewport = currentViewport
+        paneOriginY = paneTopY
         allShapes.clear()
         allShapes.addAll(shapes)
         allImages.clear()
@@ -463,8 +471,8 @@ class LassoOverlayView @JvmOverloads constructor(
         if (clipShapes.isEmpty() && clipImages.isEmpty()) return false
 
         val (origCx, origCy) = LassoClipboard.getOriginCenter()
-        val targetCx = viewport.screenToPageX(canvasW * 0.5f)
-        val targetCy = viewport.screenToPageY(canvasH * 0.45f)
+        val targetCx = toPageX(canvasW * 0.5f)
+        val targetCy = toPageY(paneOriginY + canvasH * 0.45f)
         val dx = targetCx - origCx
         val dy = targetCy - origCy
 
@@ -602,17 +610,24 @@ class LassoOverlayView @JvmOverloads constructor(
         dragGhostBitmap = null
     }
 
+    private fun toScreenX(px: Float): Float = viewport.pageToScreenX(px)
+    private fun toScreenY(py: Float): Float = paneOriginY + viewport.pageToScreenY(py)
+    private fun toPageX(sx: Float): Float = viewport.screenToPageX(sx)
+    private fun toPageY(sy: Float): Float = viewport.screenToPageY(sy - paneOriginY)
+    private fun toScreenRect(pageRect: RectF): RectF =
+        viewport.pageRectToScreen(pageRect).apply { offset(0f, paneOriginY) }
+
     /**
      * Renders ONLY the selected strokes, selected images, selection frame, and 4 handles ONCE
-     * into a compact cropped Bitmap (< 1.5ms) and mounts it on [dragGhostView] so every ACTION_MOVE
-     * updates ONLY translationX/Y or scaleX/Y directly on the UI RenderThread!
+     * into a compact cropped Bitmap (< 1.5ms) and mounts it on [dragGhostView] so every throttled
+     * ACTION_MOVE updates ONLY translationX/Y or scaleX/Y directly on the UI RenderThread!
      */
     private fun startFloatingGhostLayer(): Boolean {
         val ghost = dragGhostView ?: return false
         if (selectionPageBounds.isEmpty) return false
         hideAndRecycleGhost()
 
-        val selScreen = viewport.pageRectToScreen(selectionPageBounds)
+        val selScreen = toScreenRect(selectionPageBounds)
         if (selScreen.width() < 2f && selScreen.height() < 2f) return false
 
         val pad = GHOST_PAD_PX
@@ -636,7 +651,7 @@ class LassoOverlayView @JvmOverloads constructor(
             if (img.id !in selectedImageIds) continue
             val imgBmp = imgBitmapCache[img.id] ?: continue
             if (imgBmp.isRecycled) continue
-            val imgScreenRect = viewport.pageRectToScreen(
+            val imgScreenRect = toScreenRect(
                 RectF(img.x, img.y, img.x + img.width, img.y + img.height),
             )
             c.drawBitmap(imgBmp, null, imgScreenRect, imgPaint)
@@ -647,17 +662,24 @@ class LassoOverlayView @JvmOverloads constructor(
             val shape = allShapes.getOrNull(idx) ?: continue
             val pts = shape.touchPointList?.points ?: continue
             if (pts.size < 2) continue
-            previewStrokePaint.color = StrokeColor.toEinkDisplayColor(
-                shape.strokeColor,
-                shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE,
-            )
-            previewStrokePaint.strokeWidth = max(2f, shape.renderStrokeWidth * viewport.scale)
+            val isMarker = shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE
+            if (isMarker) {
+                // Keep highlights distinctly visible in 4-level DU4 fast E-Ink refresh mode
+                val baseColor = StrokeColor.toEinkDisplayColor(shape.strokeColor, true)
+                val lum = (0.299f * Color.red(baseColor) + 0.587f * Color.green(baseColor) + 0.114f * Color.blue(baseColor)).toInt()
+                val g = lum.coerceIn(72, 130)
+                previewStrokePaint.color = Color.argb(195, g, g, g)
+                previewStrokePaint.strokeWidth = max(4f, shape.renderStrokeWidth * viewport.scale)
+            } else {
+                previewStrokePaint.color = shape.strokeColor
+                previewStrokePaint.strokeWidth = max(3f, shape.renderStrokeWidth * viewport.scale)
+            }
             strokePath.reset()
             var started = false
             for (p in pts) {
                 if (p == null) continue
-                val sx = viewport.pageToScreenX(p.x)
-                val sy = viewport.pageToScreenY(p.y)
+                val sx = toScreenX(p.x)
+                val sy = toScreenY(p.y)
                 if (!started) {
                     strokePath.moveTo(sx, sy)
                     started = true
@@ -690,9 +712,13 @@ class LassoOverlayView @JvmOverloads constructor(
         ghost.translationY = 0f
         ghost.scaleX = 1f
         ghost.scaleY = 1f
-        ghost.pivotX = viewport.pageToScreenX(anchorPageX) - ghostLeft
-        ghost.pivotY = viewport.pageToScreenY(anchorPageY) - ghostTop
+        ghost.pivotX = toScreenX(anchorPageX) - ghostLeft
+        ghost.pivotY = toScreenY(anchorPageY) - ghostTop
         ghost.visibility = VISIBLE
+        lastGhostUpdateUptimeMs = 0L
+        lastGhostAppliedTx = 0f
+        lastGhostAppliedTy = 0f
+        lastGhostAppliedScale = 1f
         return true
     }
 
@@ -714,7 +740,7 @@ class LassoOverlayView @JvmOverloads constructor(
         super.onDraw(canvas)
         if (floatingDragging) {
             if (!surfaceLiftedForDrag && hasActiveLiveTransform()) {
-                val oldScreen = viewport.pageRectToScreen(selectionPageBounds)
+                val oldScreen = toScreenRect(selectionPageBounds)
                 oldScreen.inset(-6f, -6f)
                 canvas.drawRect(oldScreen, maskWhitePaint)
             }
@@ -722,9 +748,9 @@ class LassoOverlayView @JvmOverloads constructor(
         }
         if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return
 
-        // While actively dragging/resizing, mask old area cleanly white & draw crisp monochrome preview
+        // While actively dragging/resizing (fallback without ghost), mask old area cleanly white
         if (hasActiveLiveTransform()) {
-            val oldScreen = viewport.pageRectToScreen(selectionPageBounds)
+            val oldScreen = toScreenRect(selectionPageBounds)
             oldScreen.inset(-6f, -6f)
             canvas.drawRect(oldScreen, maskWhitePaint)
 
@@ -733,7 +759,7 @@ class LassoOverlayView @JvmOverloads constructor(
                 val bmp = imgBitmapCache[img.id] ?: continue
                 if (bmp.isRecycled) continue
                 val trPageRect = transformRect(RectF(img.x, img.y, img.x + img.width, img.y + img.height))
-                val trScreenRect = viewport.pageRectToScreen(trPageRect)
+                val trScreenRect = toScreenRect(trPageRect)
                 canvas.drawBitmap(bmp, null, trScreenRect, imgPaint)
             }
 
@@ -742,16 +768,16 @@ class LassoOverlayView @JvmOverloads constructor(
                 val pts = shape.touchPointList?.points ?: continue
                 if (pts.size < 2) continue
                 previewStrokePaint.color = StrokeColor.toEinkDisplayColor(
-                shape.strokeColor,
-                shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE,
-            )
+                    shape.strokeColor,
+                    shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE,
+                )
                 previewStrokePaint.strokeWidth = max(2f, shape.renderStrokeWidth * viewport.scale)
                 val path = Path()
                 var started = false
                 for (p in pts) {
                     if (p == null) continue
-                    val sx = viewport.pageToScreenX(transformX(p.x))
-                    val sy = viewport.pageToScreenY(transformY(p.y))
+                    val sx = toScreenX(transformX(p.x))
+                    val sy = toScreenY(transformY(p.y))
                     if (!started) {
                         path.moveTo(sx, sy)
                         started = true
@@ -765,7 +791,7 @@ class LassoOverlayView @JvmOverloads constructor(
 
         // Draw crisp monochrome selection bounding box + 4 corner resize handles
         val displayPageRect = if (hasActiveLiveTransform()) transformRect(selectionPageBounds) else selectionPageBounds
-        val screenBox = viewport.pageRectToScreen(displayPageRect)
+        val screenBox = toScreenRect(displayPageRect)
         screenBox.inset(-6f, -6f)
         canvas.drawRect(screenBox, if (hasActiveLiveTransform()) previewBoxPaint else boxPaint)
 
@@ -784,8 +810,8 @@ class LassoOverlayView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val sx = event.x
         val sy = event.y
-        val px = viewport.screenToPageX(sx)
-        val py = viewport.screenToPageY(sy)
+        val px = toPageX(sx)
+        val py = toPageY(sy)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -811,10 +837,11 @@ class LassoOverlayView @JvmOverloads constructor(
                         floatingDragging = true
                         surfaceLiftedForDrag = false
                         val gen = ++dragSessionGen
-                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
+                        // Use 4-level fast Direct Update (DU4) instead of harsh 1-bit ANIMATION_X:
+                        // preserves gray/yellow markers AND cleanly erases old frames without smear trails!
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.DU4) }
                         val unselectedShapes = allShapes.filterIndexed { idx, _ -> idx !in selectedShapeIndices }
                         val unselectedImgs = allImages.filter { it.id !in selectedImageIds }
-                        // Clear static dashed box once; floating ImageView now owns 100% of drag visuals
                         invalidate()
                         liftCb.invoke(unselectedShapes, unselectedImgs) {
                             if (gen == dragSessionGen && floatingDragging) {
@@ -823,7 +850,7 @@ class LassoOverlayView @JvmOverloads constructor(
                             }
                         }
                     } else {
-                        runCatching { EpdController.applyTransientUpdate(UpdateMode.ANIMATION_X) }
+                        runCatching { EpdController.applyTransientUpdate(UpdateMode.DU4) }
                         invalidate()
                     }
                 } else {
@@ -849,11 +876,20 @@ class LassoOverlayView @JvmOverloads constructor(
                         liveTranslateX = px - dragStartPageX
                         liveTranslateY = py - dragStartPageY
                         if (floatingDragging) {
-                            dragGhostView?.let { g ->
-                                g.translationX = liveTranslateX * viewport.scale
-                                g.translationY = liveTranslateY * viewport.scale
+                            val targetTx = liveTranslateX * viewport.scale
+                            val targetTy = liveTranslateY * viewport.scale
+                            val now = SystemClock.uptimeMillis()
+                            val deltaMoved = hypot(targetTx - lastGhostAppliedTx, targetTy - lastGhostAppliedTy)
+                            if (now - lastGhostUpdateUptimeMs >= GHOST_MOVE_INTERVAL_MS && deltaMoved >= 3f) {
+                                lastGhostUpdateUptimeMs = now
+                                lastGhostAppliedTx = targetTx
+                                lastGhostAppliedTy = targetTy
+                                dragGhostView?.let { g ->
+                                    g.translationX = targetTx
+                                    g.translationY = targetTy
+                                }
+                                if (!surfaceLiftedForDrag) invalidate()
                             }
-                            if (!surfaceLiftedForDrag) invalidate()
                         } else {
                             invalidate()
                         }
@@ -868,11 +904,18 @@ class LassoOverlayView @JvmOverloads constructor(
                         liveScaleX = uniform
                         liveScaleY = uniform
                         if (floatingDragging) {
-                            dragGhostView?.let { g ->
-                                g.scaleX = uniform
-                                g.scaleY = uniform
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastGhostUpdateUptimeMs >= GHOST_MOVE_INTERVAL_MS &&
+                                abs(uniform - lastGhostAppliedScale) >= 0.015f
+                            ) {
+                                lastGhostUpdateUptimeMs = now
+                                lastGhostAppliedScale = uniform
+                                dragGhostView?.let { g ->
+                                    g.scaleX = uniform
+                                    g.scaleY = uniform
+                                }
+                                if (!surfaceLiftedForDrag) invalidate()
                             }
-                            if (!surfaceLiftedForDrag) invalidate()
                         } else {
                             invalidate()
                         }
@@ -888,12 +931,20 @@ class LassoOverlayView @JvmOverloads constructor(
                 val moved = activeDrag && hasActiveLiveTransform()
                 dragMode = DragMode.NONE
 
+                if (wasFloating) {
+                    // Snap ghost to exact final coordinates right before committing
+                    dragGhostView?.let { g ->
+                        g.translationX = liveTranslateX * viewport.scale
+                        g.translationY = liveTranslateY * viewport.scale
+                        g.scaleX = liveScaleX
+                        g.scaleY = liveScaleY
+                    }
+                }
                 if (wasFloating || activeDrag) {
                     runCatching { EpdController.clearTransientUpdate(true) }
                 }
 
                 if (moved) {
-                    // Ghost stays visible until PenManager finishes rendering crisp Onyx ink -> finishFloatingDragCleanup()
                     commitLiveTransform()
                     if (!wasFloating) {
                         invalidate()
@@ -915,7 +966,7 @@ class LassoOverlayView @JvmOverloads constructor(
 
     private fun hitTestSelection(sx: Float, sy: Float): DragMode {
         if (selectedShapeIndices.isEmpty() && selectedImageIds.isEmpty()) return DragMode.NONE
-        val box = viewport.pageRectToScreen(selectionPageBounds)
+        val box = toScreenRect(selectionPageBounds)
         box.inset(-6f, -6f)
         if (hypot(sx - box.left, sy - box.top) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_TL
         if (hypot(sx - box.right, sy - box.top) <= HANDLE_HIT_RADIUS) return DragMode.RESIZE_TR
@@ -1156,5 +1207,6 @@ class LassoOverlayView @JvmOverloads constructor(
         private const val HANDLE_HALF = 11f
         private const val GHOST_PAD_PX = 20f
         private const val MAX_GHOST_BITMAP_DIM = 2048f
+        private const val GHOST_MOVE_INTERVAL_MS = 48L
     }
 }

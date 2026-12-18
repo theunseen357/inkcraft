@@ -86,6 +86,21 @@ public class PenManager {
     private volatile ViewportState viewportState = ViewportState.Companion.getIDENTITY();
     private volatile PageStateListener pageStateListener;
 
+    // Unified Single-SurfaceView Dual-Pane 50/50 Split Screen state (0ms hardware ink in BOTH halves!)
+    private static final int SPLIT_DIVIDER_HALF_PX = 2;
+    private volatile boolean splitModeEnabled = false;
+    private volatile int splitTopBarHeightPx = 0;
+    private volatile boolean activeInputOnTopPane = false;
+    private List<Shape> splitDrawShape = new ArrayList<>();
+    private final PageHistory<Shape> splitPageHistory = new PageHistory<>();
+    private volatile PageTemplate splitPageTemplate = PageTemplate.BLANK;
+    private volatile String splitPdfPath = null;
+    private volatile int splitPdfPageIndex = -1;
+    private final List<PageImage> splitPageImages = new ArrayList<>();
+    private volatile ViewportState splitViewportState = ViewportState.Companion.getIDENTITY();
+    private volatile PageStateListener splitPageStateListener;
+    private final Paint splitDividerPaint = new Paint();
+
     // Hardware-blit dirty-rect Lasso drag preview cache (30fps monochrome E-Ink smoothness)
     private static final float LASSO_FLOAT_PAD_PX = 16f;
     private static final float LASSO_HANDLE_HALF_PX = 11f;
@@ -112,10 +127,74 @@ public class PenManager {
         lassoDragHandleStroke.setColor(Color.WHITE);
         lassoDragHandleStroke.setStyle(Paint.Style.STROKE);
         lassoDragHandleStroke.setStrokeWidth(2.5f);
+        splitDividerPaint.setColor(Color.BLACK);
+        splitDividerPaint.setStyle(Paint.Style.FILL);
     }
 
     public void setPageStateListener(PageStateListener listener) {
         this.pageStateListener = listener;
+    }
+
+    public void setSplitPageStateListener(PageStateListener listener) {
+        this.splitPageStateListener = listener;
+    }
+
+    public boolean isSplitModeEnabled() {
+        return splitModeEnabled;
+    }
+
+    public int getSplitDividerY() {
+        int h = getCanvasHeight();
+        if (!splitModeEnabled || h <= 0) {
+            return 0;
+        }
+        int topStart = Math.max(0, splitTopBarHeightPx);
+        return topStart + (h - topStart) / 2;
+    }
+
+    public boolean isScreenYInTopPane(float screenY) {
+        return splitModeEnabled && screenY < getSplitDividerY();
+    }
+
+    public Rect getPaneRect(boolean topPane) {
+        int w = getCanvasWidth();
+        int h = getCanvasHeight();
+        if (w <= 0 || h <= 0) {
+            return new Rect(0, 0, 0, 0);
+        }
+        if (!splitModeEnabled) {
+            return new Rect(0, 0, w, h);
+        }
+        int topStart = Math.max(0, splitTopBarHeightPx);
+        int midY = getSplitDividerY();
+        if (topPane) {
+            return new Rect(0, topStart, w, Math.max(topStart, midY - SPLIT_DIVIDER_HALF_PX));
+        }
+        return new Rect(0, Math.min(h, midY + SPLIT_DIVIDER_HALF_PX), w, h);
+    }
+
+    public int getPaneTopY(boolean topPane) {
+        return getPaneRect(topPane).top;
+    }
+
+    public int getActivePaneTopY() {
+        return getPaneTopY(isActiveInputOnTopPane());
+    }
+
+    public boolean isActiveInputOnTopPane() {
+        return splitModeEnabled && activeInputOnTopPane;
+    }
+
+    public void setActiveInputOnTopPane(boolean topPane) {
+        this.activeInputOnTopPane = splitModeEnabled && topPane;
+    }
+
+    public void selectActiveInputPaneByScreenY(float screenY) {
+        if (!splitModeEnabled) {
+            this.activeInputOnTopPane = false;
+            return;
+        }
+        this.activeInputOnTopPane = (screenY < getSplitDividerY());
     }
 
     public PageTemplate getPageTemplate() {
@@ -147,38 +226,56 @@ public class PenManager {
         return viewportState;
     }
 
+    public ViewportState getViewportState(boolean topPane) {
+        return (splitModeEnabled && topPane) ? splitViewportState : viewportState;
+    }
+
+    public ViewportState getActiveViewportState() {
+        return getViewportState(isActiveInputOnTopPane());
+    }
+
     public float getViewportScale() {
-        return viewportState.getScale();
+        return getActiveViewportState().getScale();
     }
 
     public TouchPoint screenToPagePoint(TouchPoint src) {
+        return screenToPanePagePoint(src, isActiveInputOnTopPane());
+    }
+
+    public TouchPoint screenToPanePagePoint(TouchPoint src, boolean topPane) {
         if (src == null) {
             return null;
         }
-        ViewportState vp = viewportState;
+        ViewportState vp = getViewportState(topPane);
+        int paneTop = getPaneTopY(topPane);
         TouchPoint copy = new TouchPoint(src);
-        if (vp.isZoomed()) {
+        if (vp.isZoomed() || paneTop != 0) {
             copy.x = vp.screenToPageX(src.x);
-            copy.y = vp.screenToPageY(src.y);
+            copy.y = vp.screenToPageY(src.y - paneTop);
         }
         return copy;
     }
 
     public TouchPointList screenToPagePoints(TouchPointList src) {
+        return screenToPanePagePoints(src, isActiveInputOnTopPane());
+    }
+
+    public TouchPointList screenToPanePagePoints(TouchPointList src, boolean topPane) {
         TouchPointList out = new TouchPointList();
         if (src == null) {
             return out;
         }
-        ViewportState vp = viewportState;
-        boolean zoomed = vp.isZoomed();
+        ViewportState vp = getViewportState(topPane);
+        int paneTop = getPaneTopY(topPane);
+        boolean transform = vp.isZoomed() || paneTop != 0;
         for (TouchPoint p : src.getPoints()) {
             if (p == null) {
                 continue;
             }
             TouchPoint copy = new TouchPoint(p);
-            if (zoomed) {
+            if (transform) {
                 copy.x = vp.screenToPageX(p.x);
-                copy.y = vp.screenToPageY(p.y);
+                copy.y = vp.screenToPageY(p.y - paneTop);
             }
             out.add(copy);
         }
@@ -186,20 +283,36 @@ public class PenManager {
     }
 
     public RectF pageRectToScreen(@Nullable RectF pageRect) {
+        return panePageRectToScreen(pageRect, isActiveInputOnTopPane());
+    }
+
+    public RectF panePageRectToScreen(@Nullable RectF pageRect, boolean topPane) {
         if (pageRect == null) {
             return null;
         }
-        ViewportState vp = viewportState;
-        if (!vp.isZoomed()) {
-            return new RectF(pageRect);
+        ViewportState vp = getViewportState(topPane);
+        int paneTop = getPaneTopY(topPane);
+        RectF out = vp.isZoomed() ? vp.pageRectToScreen(pageRect) : new RectF(pageRect);
+        if (paneTop != 0) {
+            out.offset(0f, paneTop);
         }
-        return vp.pageRectToScreen(pageRect);
+        return out;
     }
 
     public List<PageImage> getPageImagesSnapshot() {
         synchronized (pageImages) {
             return new ArrayList<>(pageImages);
         }
+    }
+
+    public List<PageImage> getSplitPageImagesSnapshot() {
+        synchronized (splitPageImages) {
+            return new ArrayList<>(splitPageImages);
+        }
+    }
+
+    public List<PageImage> getPaneImagesSnapshot(boolean topPane) {
+        return (splitModeEnabled && topPane) ? getSplitPageImagesSnapshot() : getPageImagesSnapshot();
     }
 
     /**
@@ -216,8 +329,9 @@ public class PenManager {
             @NonNull Shape snappedShape,
             @Nullable RectF roughPageBounds,
             boolean resumeRawRenderAfter) {
-        List<Shape> before = new ArrayList<>(drawShape);
-        drawShape.add(snappedShape);
+        List<Shape> targetList = getDrawShape();
+        List<Shape> before = new ArrayList<>(targetList);
+        targetList.add(snappedShape);
         RectF dirty = null;
         if (roughPageBounds != null && !roughPageBounds.isEmpty()) {
             dirty = new RectF(roughPageBounds);
@@ -297,7 +411,8 @@ public class PenManager {
                 scribbleBox.union(lastPt.x, lastPt.y);
             }
         }
-        if (scribbleBox == null || drawShape.isEmpty()) {
+        List<Shape> targetList = getDrawShape();
+        if (scribbleBox == null || targetList.isEmpty()) {
             commitShapeDirectly(fallbackShape);
             return false;
         }
@@ -307,7 +422,7 @@ public class PenManager {
         expandedBox.inset(-hitRadius, -hitRadius);
 
         List<Shape> erased = new ArrayList<>();
-        for (Shape existing : drawShape) {
+        for (Shape existing : targetList) {
             if (existing == null || existing.getBoundingRect() == null) continue;
             RectF sr = new RectF(existing.getBoundingRect());
             float pad = Math.max(8f, existing.getRenderStrokeWidth() * 0.5f + hitRadius);
@@ -323,8 +438,8 @@ public class PenManager {
             return false;
         }
 
-        List<Shape> before = new ArrayList<>(drawShape);
-        drawShape.removeAll(erased);
+        List<Shape> before = new ArrayList<>(targetList);
+        targetList.removeAll(erased);
 
         RectF dirty = new RectF(scribbleBox);
         for (Shape s : erased) {
@@ -359,9 +474,10 @@ public class PenManager {
 
     @WorkerThread
     private void commitShapeDirectly(@NonNull Shape shape) {
-        List<Shape> before = new ArrayList<>(drawShape);
+        List<Shape> targetList = getDrawShape();
+        List<Shape> before = new ArrayList<>(targetList);
         activeRenderMode(InteractiveMode.SCRIBBLE);
-        drawShape.add(shape);
+        targetList.add(shape);
         List<Shape> single = new ArrayList<>(1);
         single.add(shape);
         renderShapesWithViewport(single);
@@ -400,15 +516,29 @@ public class PenManager {
 
     @WorkerThread
     public void restoreNormalExcludeRect(@Nullable View floatMenuLayout) {
+        List<View> views = new ArrayList<>();
+        if (floatMenuLayout != null) {
+            views.add(floatMenuLayout);
+        }
+        setExcludeRectViews(views);
+    }
+
+    @WorkerThread
+    public void setExcludeRectViews(@Nullable List<View> overlayViews) {
         if (getTouchHelper() == null || getSurfaceView() == null) {
             return;
         }
-        Rect limitRect = ViewUtils.localVisibleRect(getSurfaceView());
+        SurfaceView sv = getSurfaceView();
+        Rect limitRect = new Rect(0, 0, sv.getWidth(), sv.getHeight());
         List<Rect> excludeRectList = new ArrayList<>();
-        if (floatMenuLayout != null && floatMenuLayout.getVisibility() == View.VISIBLE) {
-            Rect funcMenuExcludeRect = ViewUtils.relativelyParentRect(floatMenuLayout);
-            if (funcMenuExcludeRect != null && !funcMenuExcludeRect.isEmpty()) {
-                excludeRectList.add(funcMenuExcludeRect);
+        if (overlayViews != null) {
+            for (View v : overlayViews) {
+                if (v != null && v.getVisibility() == View.VISIBLE) {
+                    Rect r = ViewUtils.relativelyParentRect(v);
+                    if (r != null && !r.isEmpty()) {
+                        excludeRectList.add(r);
+                    }
+                }
             }
         }
         PenBundle.getInstance().setExcludeRectList(excludeRectList);
@@ -417,8 +547,7 @@ public class PenManager {
 
     /**
      * Renders the clean page WITHOUT the selected items ONCE directly to SurfaceView when a Lasso
-     * drag/resize starts, so the lightweight UI-thread floating ImageView glides at 60Hz on top
-     * with zero per-frame SurfaceView locks or 18MB bitmap copies.
+     * drag/resize starts, so the lightweight UI-thread floating ImageView glides smoothly on top.
      */
     @WorkerThread
     public void liftSelectedOffSurface(
@@ -434,9 +563,26 @@ public class PenManager {
         Bitmap baseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         try {
             Canvas baseCanvas = new Canvas(baseBmp);
-            drawBackgroundAndSpecificImages(baseCanvas, w, h, unselectedImages);
-            if (!unselectedShapes.isEmpty()) {
-                renderShapesIntoCanvas(baseBmp, baseCanvas, unselectedShapes, viewportState);
+            boolean activeTop = isActiveInputOnTopPane();
+            if (splitModeEnabled) {
+                // Draw the OTHER pane intact first
+                boolean otherTop = !activeTop;
+                drawPaneBackgroundAndImages(baseCanvas, otherTop, w, h, null, getPaneImagesSnapshot(otherTop));
+                List<Shape> otherShapes = otherTop ? splitDrawShape : drawShape;
+                if (!otherShapes.isEmpty()) {
+                    renderShapesIntoPaneCanvas(baseBmp, baseCanvas, otherTop, otherShapes);
+                }
+                // Draw the ACTIVE pane WITHOUT the selected items
+                drawPaneBackgroundAndImages(baseCanvas, activeTop, w, h, null, unselectedImages);
+                if (!unselectedShapes.isEmpty()) {
+                    renderShapesIntoPaneCanvas(baseBmp, baseCanvas, activeTop, unselectedShapes);
+                }
+                drawSplitDividerLine(baseCanvas, w);
+            } else {
+                drawPaneBackgroundAndImages(baseCanvas, false, w, h, null, unselectedImages);
+                if (!unselectedShapes.isEmpty()) {
+                    renderShapesIntoPaneCanvas(baseBmp, baseCanvas, false, unselectedShapes);
+                }
             }
             Canvas svCanvas = CanvasUtils.lockHardwareCanvas(sv.getHolder(), null);
             if (svCanvas != null) {
@@ -699,21 +845,24 @@ public class PenManager {
             @NonNull List<Shape> updatedShapes,
             @NonNull List<PageImage> updatedImages,
             boolean shapesChanged) {
-        List<Shape> before = shapesChanged ? new ArrayList<>(drawShape) : null;
+        boolean topPane = isActiveInputOnTopPane();
+        List<Shape> targetShapes = topPane ? splitDrawShape : drawShape;
+        List<PageImage> targetImages = topPane ? splitPageImages : pageImages;
+        List<Shape> before = shapesChanged ? new ArrayList<>(targetShapes) : null;
         setRawDrawingRenderEnabled(false);
         getRenderContext().eraseArgs = null;
         if (shapesChanged) {
-            drawShape.clear();
+            targetShapes.clear();
             for (Shape s : updatedShapes) {
                 if (s != null) {
                     s.setTransparent(false);
-                    drawShape.add(s);
+                    targetShapes.add(s);
                 }
             }
         }
-        synchronized (pageImages) {
-            pageImages.clear();
-            pageImages.addAll(updatedImages);
+        synchronized (targetImages) {
+            targetImages.clear();
+            targetImages.addAll(updatedImages);
         }
         clearImageBitmapCache();
         redrawAllShapesToBitmap();
@@ -738,7 +887,9 @@ public class PenManager {
         try {
             Canvas c = new Canvas(snapshot);
             ViewportState prevVp = viewportState;
+            boolean prevSplit = splitModeEnabled;
             viewportState = ViewportState.Companion.getIDENTITY();
+            splitModeEnabled = false;
             try {
                 drawPageBackgroundAndImages(c, w, h, null);
                 if (!drawShape.isEmpty()) {
@@ -756,6 +907,7 @@ public class PenManager {
                 }
             } finally {
                 viewportState = prevVp;
+                splitModeEnabled = prevSplit;
             }
             try (FileOutputStream fos = new FileOutputStream(destFile)) {
                 snapshot.compress(Bitmap.CompressFormat.PNG, 100, fos);
@@ -785,10 +937,16 @@ public class PenManager {
 
     /**
      * Fast 30-60fps viewport preview blitted directly to SurfaceView during active pinch/pan
-     * while EpdController ANIMATION_X transient mode is active.
+     * while EpdController ANIMATION_X transient mode is active. In Split Mode, clips strictly
+     * to the targeted half so the other notebook stays crisp and undisturbed!
      */
     @WorkerThread
     public void previewViewportOnScreen(@NonNull ViewportState base, @NonNull ViewportState current) {
+        previewViewportOnScreen(false, base, current);
+    }
+
+    @WorkerThread
+    public void previewViewportOnScreen(boolean topPane, @NonNull ViewportState base, @NonNull ViewportState current) {
         Bitmap bitmap = getRenderContext().bitmap;
         SurfaceView sv = getSurfaceView();
         if (bitmap == null || bitmap.isRecycled() || sv == null || !isHostSurfaceValid(sv)) {
@@ -799,15 +957,36 @@ public class PenManager {
             return;
         }
         try {
-            canvas.drawColor(Color.WHITE);
-            float relScale = current.getScale() / Math.max(0.01f, base.getScale());
-            float relDx = current.getOffsetX() - base.getOffsetX() * relScale;
-            float relDy = current.getOffsetY() - base.getOffsetY() * relScale;
-            Matrix m = new Matrix();
-            m.postScale(relScale, relScale);
-            m.postTranslate(relDx, relDy);
-            Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
-            canvas.drawBitmap(bitmap, m, p);
+            boolean useSplit = splitModeEnabled;
+            Rect paneRect = getPaneRect(topPane);
+            int paneTop = paneRect.top;
+            if (useSplit) {
+                // Keep the OTHER half 100% intact on screen while transforming only the active half
+                canvas.drawBitmap(bitmap, 0f, 0f, null);
+                int save = canvas.save();
+                canvas.clipRect(paneRect);
+                canvas.drawColor(Color.WHITE);
+                float relScale = current.getScale() / Math.max(0.01f, base.getScale());
+                float relDx = current.getOffsetX() - base.getOffsetX() * relScale;
+                float relDy = paneTop * (1f - relScale) + current.getOffsetY() - base.getOffsetY() * relScale;
+                Matrix m = new Matrix();
+                m.postScale(relScale, relScale);
+                m.postTranslate(relDx, relDy);
+                Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
+                canvas.drawBitmap(bitmap, m, p);
+                canvas.restoreToCount(save);
+                drawSplitDividerLine(canvas, bitmap.getWidth());
+            } else {
+                canvas.drawColor(Color.WHITE);
+                float relScale = current.getScale() / Math.max(0.01f, base.getScale());
+                float relDx = current.getOffsetX() - base.getOffsetX() * relScale;
+                float relDy = current.getOffsetY() - base.getOffsetY() * relScale;
+                Matrix m = new Matrix();
+                m.postScale(relScale, relScale);
+                m.postTranslate(relDx, relDy);
+                Paint p = new Paint(Paint.FILTER_BITMAP_FLAG);
+                canvas.drawBitmap(bitmap, m, p);
+            }
         } catch (Exception e) {
             e.printStackTrace();
         } finally {
@@ -817,14 +996,27 @@ public class PenManager {
     }
 
     /**
-     * Commits final zoom/pan viewport, re-renders crisp PDF/template + images + vector strokes,
-     * posts to screen, and updates hardware pen stroke width to match zoom scale.
+     * Commits final zoom/pan viewport for either Top or Bottom pane, re-renders crisp
+     * PDF/template + images + vector strokes, posts to screen, and updates hardware stroke width.
      */
     @WorkerThread
     public void commitViewportAndRender(@NonNull ViewportState nextViewport) {
-        int w = getCanvasWidth();
-        int h = getCanvasHeight();
-        this.viewportState = nextViewport.clamped(w, h, getLogicalPageHeight(h));
+        commitViewportAndRender(false, nextViewport);
+    }
+
+    @WorkerThread
+    public void commitViewportAndRender(boolean topPane, @NonNull ViewportState nextViewport) {
+        int fullW = getCanvasWidth();
+        int fullH = getCanvasHeight();
+        Rect paneRect = getPaneRect(topPane);
+        int viewW = paneRect.width() > 0 ? paneRect.width() : fullW;
+        int viewH = paneRect.height() > 0 ? paneRect.height() : fullH;
+        ViewportState clamped = nextViewport.clamped(viewW, viewH, getLogicalPageHeight(fullH));
+        if (splitModeEnabled && topPane) {
+            this.splitViewportState = clamped;
+        } else {
+            this.viewportState = clamped;
+        }
         setRawDrawingRenderEnabled(false);
         getRenderContext().eraseArgs = null;
         redrawAllShapesToBitmap();
@@ -833,19 +1025,35 @@ public class PenManager {
     }
 
     public boolean canUndo() {
-        return pageHistory.canUndo();
+        return canUndo(isActiveInputOnTopPane());
+    }
+
+    public boolean canUndo(boolean topPane) {
+        return (splitModeEnabled && topPane) ? splitPageHistory.canUndo() : pageHistory.canUndo();
     }
 
     public boolean canRedo() {
-        return pageHistory.canRedo();
+        return canRedo(isActiveInputOnTopPane());
+    }
+
+    public boolean canRedo(boolean topPane) {
+        return (splitModeEnabled && topPane) ? splitPageHistory.canRedo() : pageHistory.canRedo();
     }
 
     @WorkerThread
     public void recordHistoryBeforeMutation(List<Shape> beforeSnapshot) {
-        if (beforeSnapshot != null) {
-            pageHistory.recordBeforeState(beforeSnapshot);
+        boolean topPane = isActiveInputOnTopPane();
+        if (topPane) {
+            if (beforeSnapshot != null) {
+                splitPageHistory.recordBeforeState(beforeSnapshot);
+            }
+            notifySplitPageState(true);
+        } else {
+            if (beforeSnapshot != null) {
+                pageHistory.recordBeforeState(beforeSnapshot);
+            }
+            notifyPageState(true);
         }
-        notifyPageState(true);
     }
 
     private void notifyPageState(boolean mutated) {
@@ -859,24 +1067,136 @@ public class PenManager {
         }
     }
 
+    private void notifySplitPageState(boolean mutated) {
+        PageStateListener listener = splitPageStateListener;
+        if (listener != null) {
+            listener.onPageStateChanged(
+                    splitPageHistory.canUndo(),
+                    splitPageHistory.canRedo(),
+                    splitDrawShape.size(),
+                    mutated);
+        }
+    }
+
     @WorkerThread
     public boolean undoAndRender() {
-        List<Shape> restored = pageHistory.undo(drawShape);
+        return undoAndRender(isActiveInputOnTopPane());
+    }
+
+    @WorkerThread
+    public boolean undoAndRender(boolean topPane) {
+        boolean targetTop = splitModeEnabled && topPane;
+        activeInputOnTopPane = targetTop;
+        List<Shape> list = targetTop ? splitDrawShape : drawShape;
+        PageHistory<Shape> hist = targetTop ? splitPageHistory : pageHistory;
+        List<Shape> restored = hist.undo(list);
         if (restored == null) {
             return false;
         }
-        applyRestoredShapes(restored, true);
+        applyRestoredShapes(targetTop, restored, true);
         return true;
     }
 
     @WorkerThread
     public boolean redoAndRender() {
-        List<Shape> restored = pageHistory.redo(drawShape);
+        return redoAndRender(isActiveInputOnTopPane());
+    }
+
+    @WorkerThread
+    public boolean redoAndRender(boolean topPane) {
+        boolean targetTop = splitModeEnabled && topPane;
+        activeInputOnTopPane = targetTop;
+        List<Shape> list = targetTop ? splitDrawShape : drawShape;
+        PageHistory<Shape> hist = targetTop ? splitPageHistory : pageHistory;
+        List<Shape> restored = hist.redo(list);
         if (restored == null) {
             return false;
         }
-        applyRestoredShapes(restored, true);
+        applyRestoredShapes(targetTop, restored, true);
         return true;
+    }
+
+    /**
+     * Opens or switches the Top Half notebook page inside the unified zero-latency SurfaceView
+     * (NO SurfaceView resize, NO TouchHelper restart — 0ms ink works immediately in BOTH halves!).
+     */
+    @WorkerThread
+    public void openSplitPaneContent(
+            @Nullable List<Shape> shapes,
+            @Nullable PageTemplate template,
+            @Nullable String pdfPath,
+            int pdfPageIndex,
+            @Nullable List<PageImage> images,
+            int topBarHeightPx,
+            @Nullable List<View> excludeViews) {
+        this.splitModeEnabled = true;
+        this.splitTopBarHeightPx = Math.max(0, topBarHeightPx);
+        this.splitPageTemplate = template != null ? template : PageTemplate.BLANK;
+        this.splitPdfPath = pdfPath;
+        this.splitPdfPageIndex = pdfPageIndex;
+        this.splitViewportState = ViewportState.Companion.getIDENTITY();
+        synchronized (splitPageImages) {
+            splitPageImages.clear();
+            if (images != null) {
+                splitPageImages.addAll(images);
+            }
+        }
+        splitPageHistory.clear();
+        splitDrawShape.clear();
+        if (shapes != null) {
+            for (Shape s : shapes) {
+                if (s != null) {
+                    s.setTransparent(false);
+                    splitDrawShape.add(s);
+                }
+            }
+        }
+        Rect bottomRect = getPaneRect(false);
+        if (bottomRect.width() > 0 && bottomRect.height() > 0) {
+            this.viewportState = viewportState.clamped(
+                    bottomRect.width(),
+                    bottomRect.height(),
+                    getLogicalPageHeight(getCanvasHeight()));
+        }
+        getRenderContext().eraseArgs = null;
+        if (getRenderContext().bitmap != null) {
+            setRawDrawingRenderEnabled(false);
+            redrawAllShapesToBitmap();
+            renderToScreen();
+        }
+        setExcludeRectViews(excludeViews);
+        notifySplitPageState(false);
+    }
+
+    /**
+     * Exits 50/50 Split Screen cleanly back to 100% fullscreen without resizing SurfaceView!
+     */
+    @WorkerThread
+    public void closeSplitPane(@Nullable List<View> excludeViews) {
+        this.splitModeEnabled = false;
+        this.splitTopBarHeightPx = 0;
+        this.activeInputOnTopPane = false;
+        this.splitDrawShape.clear();
+        this.splitPageHistory.clear();
+        this.splitPdfPath = null;
+        this.splitPdfPageIndex = -1;
+        this.splitViewportState = ViewportState.Companion.getIDENTITY();
+        synchronized (splitPageImages) {
+            splitPageImages.clear();
+        }
+        int w = getCanvasWidth();
+        int h = getCanvasHeight();
+        if (w > 0 && h > 0) {
+            this.viewportState = viewportState.clamped(w, h, h);
+        }
+        getRenderContext().eraseArgs = null;
+        if (getRenderContext().bitmap != null) {
+            setRawDrawingRenderEnabled(false);
+            redrawAllShapesToBitmap();
+            renderToScreen();
+        }
+        setExcludeRectViews(excludeViews);
+        notifyPageState(false);
     }
 
     @WorkerThread
@@ -976,7 +1296,19 @@ public class PenManager {
 
     @WorkerThread
     public void drawPageBackgroundAndImages(@NonNull Canvas canvas, int width, int height, @Nullable RectF screenClipRect) {
+        drawPaneBackgroundAndImages(canvas, false, width, height, screenClipRect, getPageImagesSnapshot());
+    }
+
+    private void drawPaneBackgroundAndImages(
+            @NonNull Canvas canvas,
+            boolean topPane,
+            int fullW,
+            int fullH,
+            @Nullable RectF screenClipRect,
+            @Nullable List<PageImage> imgs) {
+        Rect paneRect = splitModeEnabled ? getPaneRect(topPane) : new Rect(0, 0, fullW, fullH);
         int clipSave = canvas.save();
+        canvas.clipRect(paneRect);
         if (screenClipRect != null) {
             canvas.clipRect(screenClipRect);
         }
@@ -986,28 +1318,31 @@ public class PenManager {
         if (screenClipRect != null) {
             canvas.drawRect(screenClipRect, white);
         } else {
-            canvas.drawRect(0f, 0f, width, height, white);
+            canvas.drawRect(paneRect, white);
         }
 
-        ViewportState vp = viewportState;
+        ViewportState vp = getViewportState(topPane);
+        if (paneRect.top != 0) {
+            canvas.translate(0f, paneRect.top);
+        }
         if (vp.isZoomed()) {
             canvas.translate(vp.getOffsetX(), vp.getOffsetY());
             canvas.scale(vp.getScale(), vp.getScale());
         }
 
-        int pageH = getLogicalPageHeight(height);
+        int pageH = getLogicalPageHeight(fullH);
         boolean drewPdf = false;
-        String pdfPath = currentPdfPath;
-        int pdfIdx = currentPdfPageIndex;
+        String pdfPath = (splitModeEnabled && topPane) ? splitPdfPath : currentPdfPath;
+        int pdfIdx = (splitModeEnabled && topPane) ? splitPdfPageIndex : currentPdfPageIndex;
+        PageTemplate tpl = (splitModeEnabled && topPane) ? splitPageTemplate : pageTemplate;
         if (pdfPath != null && !pdfPath.isEmpty() && pdfIdx >= 0) {
-            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, pdfPath, pdfIdx, width, pageH);
+            drewPdf = PdfPageRenderer.INSTANCE.drawPdfPageOnCanvas(canvas, pdfPath, pdfIdx, fullW, pageH);
         }
         if (!drewPdf) {
-            TemplateRenderer.drawTemplate(canvas, width, pageH, pageTemplate, null);
+            TemplateRenderer.drawTemplate(canvas, fullW, pageH, tpl, null);
         }
 
-        List<PageImage> imgs = getPageImagesSnapshot();
-        if (!imgs.isEmpty()) {
+        if (imgs != null && !imgs.isEmpty()) {
             Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
             for (PageImage img : imgs) {
                 Bitmap bmp = getOrLoadImageBitmap(img.getFilePath());
@@ -1020,14 +1355,66 @@ public class PenManager {
         canvas.restoreToCount(clipSave);
     }
 
+    private void renderShapesIntoPaneCanvas(
+            @NonNull Bitmap targetBmp,
+            @NonNull Canvas canvas,
+            boolean topPane,
+            @NonNull List<Shape> shapes) {
+        if (shapes.isEmpty()) {
+            return;
+        }
+        Rect paneRect = splitModeEnabled ? getPaneRect(topPane) : new Rect(0, 0, targetBmp.getWidth(), targetBmp.getHeight());
+        ViewportState vp = getViewportState(topPane);
+        int save = canvas.save();
+        canvas.clipRect(paneRect);
+        if (paneRect.top != 0) {
+            canvas.translate(0f, paneRect.top);
+        }
+        if (vp.isZoomed()) {
+            canvas.translate(vp.getOffsetX(), vp.getOffsetY());
+            canvas.scale(vp.getScale(), vp.getScale());
+        }
+        RendererHelper helper = new RendererHelper();
+        RendererHelper.RenderContext ctx = helper.getRenderContext();
+        ctx.bitmap = targetBmp;
+        ctx.canvas = canvas;
+        ctx.viewPoint = new Point(0, 0);
+        for (Shape s : shapes) {
+            if (s != null) {
+                s.setTransparent(false);
+                s.render(ctx);
+            }
+        }
+        canvas.restoreToCount(save);
+    }
+
+    private void drawSplitDividerLine(@NonNull Canvas canvas, int width) {
+        if (!splitModeEnabled) {
+            return;
+        }
+        int midY = getSplitDividerY();
+        canvas.drawRect(0f, midY - SPLIT_DIVIDER_HALF_PX, width, midY + SPLIT_DIVIDER_HALF_PX, splitDividerPaint);
+    }
+
     @WorkerThread
     public void renderShapesWithViewport(@NonNull List<Shape> shapes) {
-        if (shapes.isEmpty() || getRenderContext().bitmap == null) {
+        renderShapesInPaneWithViewport(isActiveInputOnTopPane(), shapes);
+    }
+
+    @WorkerThread
+    private void renderShapesInPaneWithViewport(boolean topPane, @NonNull List<Shape> shapes) {
+        Bitmap bitmap = getRenderContext().bitmap;
+        if (shapes.isEmpty() || bitmap == null) {
             return;
         }
         Canvas c = getCanvas();
-        ViewportState vp = viewportState;
+        Rect paneRect = splitModeEnabled ? getPaneRect(topPane) : new Rect(0, 0, bitmap.getWidth(), bitmap.getHeight());
+        ViewportState vp = getViewportState(topPane);
         int save = c.save();
+        c.clipRect(paneRect);
+        if (paneRect.top != 0) {
+            c.translate(0f, paneRect.top);
+        }
         if (vp.isZoomed()) {
             c.translate(vp.getOffsetX(), vp.getOffsetY());
             c.scale(vp.getScale(), vp.getScale());
@@ -1039,6 +1426,16 @@ public class PenManager {
     @WorkerThread
     public List<Shape> snapshotShapesForSave() {
         return new ArrayList<>(drawShape);
+    }
+
+    @WorkerThread
+    public List<Shape> snapshotSplitShapesForSave() {
+        return new ArrayList<>(splitDrawShape);
+    }
+
+    @WorkerThread
+    public List<Shape> snapshotActiveShapesForLasso() {
+        return isActiveInputOnTopPane() ? new ArrayList<>(splitDrawShape) : new ArrayList<>(drawShape);
     }
 
     public int getCanvasWidth() {
@@ -1055,22 +1452,23 @@ public class PenManager {
         return surfaceView != null ? surfaceView.getHeight() : 0;
     }
 
-    private void applyRestoredShapes(List<Shape> restored, boolean mutated) {
-        RectF dirty = computeDiffDirtyRect(drawShape, restored);
+    private void applyRestoredShapes(boolean topPane, List<Shape> restored, boolean mutated) {
+        List<Shape> targetList = topPane ? splitDrawShape : drawShape;
+        RectF dirty = computeDiffDirtyRect(targetList, restored);
         setRawDrawingRenderEnabled(false);
         getRenderContext().eraseArgs = null;
-        drawShape.clear();
+        targetList.clear();
         for (Shape s : restored) {
             if (s != null) {
                 s.setTransparent(false);
-                drawShape.add(s);
+                targetList.add(s);
             }
         }
         Bitmap bitmap = getRenderContext().bitmap;
-        RectF screenDirty = pageRectToScreen(dirty);
+        RectF screenDirty = panePageRectToScreen(dirty, topPane);
         if (dirty != null && screenDirty != null && bitmap != null
                 && !shouldUseFullRefresh(screenDirty, bitmap.getWidth(), bitmap.getHeight())) {
-            RectF refreshScreenRect = redrawDirtyRegionToBitmap(dirty);
+            RectF refreshScreenRect = redrawDirtyRegionToBitmap(topPane, dirty);
             try {
                 if (refreshScreenRect != null) {
                     refreshPartial(refreshScreenRect);
@@ -1084,27 +1482,41 @@ public class PenManager {
             redrawAllShapesToBitmap();
             renderToScreen();
         }
-        notifyPageState(mutated);
+        if (topPane) {
+            notifySplitPageState(mutated);
+        } else {
+            notifyPageState(mutated);
+        }
     }
 
     /**
      * Redraws a Page-Space dirty rect (background + images + intersecting shapes) into bitmap
-     * and returns the corresponding Screen-Space refresh rect.
+     * strictly clipped to the active pane, returning the Screen-Space refresh rect.
      */
     @WorkerThread
     @Nullable
     public RectF redrawDirtyRegionToBitmap(@NonNull RectF pageDirty) {
+        return redrawDirtyRegionToBitmap(isActiveInputOnTopPane(), pageDirty);
+    }
+
+    @WorkerThread
+    @Nullable
+    public RectF redrawDirtyRegionToBitmap(boolean topPane, @NonNull RectF pageDirty) {
         Bitmap bitmap = getRenderContext().bitmap;
         if (bitmap == null) {
             return null;
         }
-        RectF screenFill = pageRectToScreen(pageDirty);
-        if (screenFill == null || !screenFill.intersect(0f, 0f, bitmap.getWidth(), bitmap.getHeight()) || screenFill.isEmpty()) {
+        Rect paneRect = splitModeEnabled ? getPaneRect(topPane) : new Rect(0, 0, bitmap.getWidth(), bitmap.getHeight());
+        RectF screenFill = panePageRectToScreen(pageDirty, topPane);
+        if (screenFill == null
+                || !screenFill.intersect(paneRect.left, paneRect.top, paneRect.right, paneRect.bottom)
+                || screenFill.isEmpty()) {
             return null;
         }
-        drawPageBackgroundAndImages(getCanvas(), bitmap.getWidth(), bitmap.getHeight(), screenFill);
+        drawPaneBackgroundAndImages(getCanvas(), topPane, bitmap.getWidth(), bitmap.getHeight(), screenFill, getPaneImagesSnapshot(topPane));
+        List<Shape> sourceShapes = (splitModeEnabled && topPane) ? splitDrawShape : drawShape;
         List<Shape> intersecting = new ArrayList<>();
-        for (Shape s : drawShape) {
+        for (Shape s : sourceShapes) {
             if (s == null || s.getBoundingRect() == null) {
                 continue;
             }
@@ -1119,7 +1531,10 @@ public class PenManager {
             Canvas c = getCanvas();
             int save = c.save();
             c.clipRect(screenFill);
-            ViewportState vp = viewportState;
+            ViewportState vp = getViewportState(topPane);
+            if (paneRect.top != 0) {
+                c.translate(0f, paneRect.top);
+            }
             if (vp.isZoomed()) {
                 c.translate(vp.getOffsetX(), vp.getOffsetY());
                 c.scale(vp.getScale(), vp.getScale());
@@ -1172,6 +1587,18 @@ public class PenManager {
         synchronized (pageImages) {
             pageImages.clear();
         }
+        splitModeEnabled = false;
+        splitTopBarHeightPx = 0;
+        activeInputOnTopPane = false;
+        splitDrawShape.clear();
+        splitPageHistory.clear();
+        synchronized (splitPageImages) {
+            splitPageImages.clear();
+        }
+        splitViewportState = ViewportState.Companion.getIDENTITY();
+        splitPdfPath = null;
+        splitPdfPageIndex = -1;
+        splitPageStateListener = null;
         clearImageBitmapCache();
         recycleLassoDragBitmaps();
         viewportState = ViewportState.Companion.getIDENTITY();
@@ -1397,7 +1824,7 @@ public class PenManager {
     }
 
     public List<Shape> getDrawShape() {
-        return drawShape;
+        return isActiveInputOnTopPane() ? splitDrawShape : drawShape;
     }
 
     @WorkerThread
@@ -1426,8 +1853,8 @@ public class PenManager {
         if (getTouchHelper() == null) {
             return;
         }
-        // Convert mm to px and scale by current viewport zoom so live Onyx ink matches zoomed vector ink
-        float penWidthPx = mmToPx(penWidth) * viewportState.getScale();
+        // Convert mm to px and scale by active pane's viewport zoom so live Onyx ink matches zoomed vector ink
+        float penWidthPx = mmToPx(penWidth) * getActiveViewportState().getScale();
         getTouchHelper().setStrokeWidth(penWidthPx);
     }
 
@@ -1595,9 +2022,22 @@ public class PenManager {
             return;
         }
         activeRenderMode(InteractiveMode.SCRIBBLE);
-        drawPageBackgroundAndImages(getCanvas(), bitmap.getWidth(), bitmap.getHeight(), null);
-        if (!drawShape.isEmpty()) {
-            renderShapesWithViewport(new ArrayList<>(drawShape));
+        Canvas c = getCanvas();
+        if (splitModeEnabled) {
+            drawPaneBackgroundAndImages(c, true, bitmap.getWidth(), bitmap.getHeight(), null, getSplitPageImagesSnapshot());
+            if (!splitDrawShape.isEmpty()) {
+                renderShapesInPaneWithViewport(true, new ArrayList<>(splitDrawShape));
+            }
+            drawPaneBackgroundAndImages(c, false, bitmap.getWidth(), bitmap.getHeight(), null, getPageImagesSnapshot());
+            if (!drawShape.isEmpty()) {
+                renderShapesInPaneWithViewport(false, new ArrayList<>(drawShape));
+            }
+            drawSplitDividerLine(c, bitmap.getWidth());
+        } else {
+            drawPaneBackgroundAndImages(c, false, bitmap.getWidth(), bitmap.getHeight(), null, getPageImagesSnapshot());
+            if (!drawShape.isEmpty()) {
+                renderShapesInPaneWithViewport(false, new ArrayList<>(drawShape));
+            }
         }
     }
 
