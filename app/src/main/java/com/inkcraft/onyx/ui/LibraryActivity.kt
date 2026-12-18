@@ -106,15 +106,10 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private val booxNotePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val name = queryDisplayName(uri) ?: "Boox Note"
-            if (name.lowercase(Locale.US).endsWith(".pdf")) {
-                importPdfUri(uri, name)
-            } else {
-                importBooxNoteUri(uri, name.removeSuffix(".note").removeSuffix(".zip"))
-            }
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            importMultipleBooxUris(uris)
         }
     }
 
@@ -686,15 +681,15 @@ class LibraryActivity : AppCompatActivity() {
         EditorialSheetHelper.buildActionSheetDialog(
             activity = this,
             title = "Import Existing Boox Notes",
-            subtitle = "Bring editable strokes from Boox Notes into InkCraft",
+            subtitle = "Bring editable strokes from Boox Notes into Notes Alternative",
             actions = listOf(
                 EditorialSheetHelper.SheetAction(
                     title = "Scan Device Boox Folder",
                     subtitle = "Searches /note & /note/backup/local automatically",
                 ) { requestScanDeviceBooxFolder() },
                 EditorialSheetHelper.SheetAction(
-                    title = "Pick Boox .note or PDF File",
-                    subtitle = "Choose a file manually using the Android file picker",
+                    title = "Pick Boox .note or PDF File(s)",
+                    subtitle = "Select one Local Backup .note or multiple exported files at once",
                 ) { booxNotePickerLauncher.launch(arrayOf("*/*")) },
                 EditorialSheetHelper.SheetAction(
                     title = "How to Export from Boox Notes App",
@@ -800,6 +795,80 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
+    private fun importMultipleBooxUris(uris: List<Uri>) {
+        if (uris.size == 1) {
+            val uri = uris.first()
+            val name = queryDisplayName(uri) ?: "Boox Note"
+            if (name.lowercase(Locale.US).endsWith(".pdf")) {
+                importPdfUri(uri, name)
+            } else {
+                importBooxNoteUri(uri, name.removeSuffix(".note").removeSuffix(".zip"))
+            }
+            return
+        }
+        setStatusBanner("Importing ${uris.size} Boox file(s)...")
+        ioExecutor.execute {
+            var importedCount = 0
+            var failedCount = 0
+            val defaultBatchFolderId = activeFolder?.id
+            for ((index, uri) in uris.withIndex()) {
+                val name = queryDisplayName(uri) ?: "Boox Note ${index + 1}"
+                mainHandler.post {
+                    setStatusBanner("Importing ${index + 1} / ${uris.size}: $name...")
+                }
+                try {
+                    if (name.lowercase(Locale.US).endsWith(".pdf")) {
+                        repository.importPdfNotebook(uri, null, name, defaultBatchFolderId)
+                        importedCount++
+                    } else {
+                        val parsed = BooxNoteImporter.parseFromUri(
+                            this,
+                            uri,
+                            name.removeSuffix(".note").removeSuffix(".zip"),
+                        )
+                        for (bn in parsed) {
+                            val folderId = resolveImportedBooxFolderId(bn, isMultiBatch = true)
+                            val pageData = bn.pages.map { p -> p.shapes to (p.width to p.height) }
+                            repository.createNotebookWithPages(
+                                title = bn.title,
+                                folderId = folderId,
+                                template = PageTemplate.BLANK,
+                                pagesShapes = pageData,
+                            )
+                            importedCount++
+                        }
+                    }
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    failedCount++
+                }
+            }
+            mainHandler.post {
+                setStatusBanner(null)
+                reloadData()
+                val msg = if (failedCount > 0) {
+                    "Imported $importedCount notebook(s) ($failedCount skipped)"
+                } else {
+                    "Imported $importedCount Boox notebook(s)!"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun resolveImportedBooxFolderId(
+        bn: BooxNoteImporter.ParsedBooxNotebook,
+        isMultiBatch: Boolean,
+    ): String? {
+        val currentFolder = activeFolder?.id
+        if (currentFolder != null) return currentFolder
+        val booxFolder = bn.folderName?.trim()?.takeIf { it.isNotEmpty() }
+        if (booxFolder != null) {
+            return repository.findOrCreateFolder(booxFolder).id
+        }
+        return if (isMultiBatch) repository.findOrCreateFolder("Boox Notes").id else null
+    }
+
     private fun importBooxNoteUri(uri: Uri, fallbackName: String) {
         setStatusBanner("Parsing Boox .note archive...")
         ioExecutor.execute {
@@ -831,13 +900,10 @@ class LibraryActivity : AppCompatActivity() {
             }
             return
         }
-        val targetFolderId = activeFolder?.id ?: if (parsed.size > 1) {
-            repository.findOrCreateFolder("Boox Notes").id
-        } else {
-            null
-        }
+        val isBatch = parsed.size > 1
         val createdList = mutableListOf<NotebookRecord>()
         for (bn in parsed) {
+            val targetFolderId = resolveImportedBooxFolderId(bn, isMultiBatch = isBatch)
             val pageData = bn.pages.map { p -> p.shapes to (p.width to p.height) }
             createdList += repository.createNotebookWithPages(
                 title = bn.title,
@@ -1112,7 +1178,7 @@ class LibraryActivity : AppCompatActivity() {
         sheetBinding.btnExportZipBackup.setOnClickListener {
             dialog.dismiss()
             val stamp = backupDateFormat.format(Date())
-            exportZipBackupLauncher.launch("InkCraft-Backup-$stamp.zip")
+            exportZipBackupLauncher.launch("NotesAlternative-Backup-$stamp.zip")
         }
         sheetBinding.btnRestoreZipBackup.setOnClickListener {
             dialog.dismiss()
@@ -1192,7 +1258,7 @@ class LibraryActivity : AppCompatActivity() {
                     if (isFinishing || isDestroyed) return@post
                     availableUpdate = result.release
                     binding.txtUpdateBanner.text =
-                        "InkCraft v${result.release.versionName} is available on GitHub (installed: v${BuildConfig.VERSION_NAME})"
+                        "Notes Alternative v${result.release.versionName} is available on GitHub (installed: v${BuildConfig.VERSION_NAME})"
                     binding.updateBanner.visibility = View.VISIBLE
                     runCatching { EpdController.invalidate(binding.updateBanner, UpdateMode.DU) }
                 }
@@ -1212,14 +1278,14 @@ class LibraryActivity : AppCompatActivity() {
                     is AppUpdateManager.CheckResult.UpdateAvailable -> {
                         availableUpdate = result.release
                         binding.txtUpdateBanner.text =
-                            "InkCraft v${result.release.versionName} is available on GitHub"
+                            "Notes Alternative v${result.release.versionName} is available on GitHub"
                         binding.updateBanner.visibility = View.VISIBLE
                         showUpdateAvailableDialog(result.release)
                     }
                     is AppUpdateManager.CheckResult.UpToDate -> {
                         Toast.makeText(
                             this,
-                            "InkCraft v${result.currentVersion} is up to date",
+                            "Notes Alternative v${result.currentVersion} is up to date",
                             Toast.LENGTH_LONG,
                         ).show()
                     }
@@ -1250,13 +1316,13 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun downloadAndInstallUpdate(release: AppUpdateManager.ReleaseInfo) {
-        setStatusBanner("Downloading InkCraft v${release.versionName}...")
+        setStatusBanner("Downloading Notes Alternative v${release.versionName}...")
         updateExecutor.execute {
             try {
                 val apkFile = AppUpdateManager.downloadReleaseApk(this, release) { pct ->
                     mainHandler.post {
                         if (!isFinishing && !isDestroyed) {
-                            setStatusBanner("Downloading InkCraft v${release.versionName}... $pct%")
+                            setStatusBanner("Downloading Notes Alternative v${release.versionName}... $pct%")
                         }
                     }
                 }
@@ -1268,7 +1334,7 @@ class LibraryActivity : AppCompatActivity() {
                         pendingDownloadedApk = apkFile
                         Toast.makeText(
                             this,
-                            "Enable 'Allow from this source' for InkCraft to install updates directly",
+                            "Enable 'Allow from this source' for Notes Alternative to install updates directly",
                             Toast.LENGTH_LONG,
                         ).show()
                     }
@@ -1312,7 +1378,7 @@ class LibraryActivity : AppCompatActivity() {
                     EditorialSheetHelper.buildActionSheetDialog(
                         activity = this,
                         title = "Existing Backups Found",
-                        subtitle = "Found $existingCount InkCraft notebook file(s) in $label",
+                        subtitle = "Found $existingCount Notes Alternative notebook file(s) in $label",
                         actions = listOf(
                             EditorialSheetHelper.SheetAction(
                                 title = "Restore & Sync All",

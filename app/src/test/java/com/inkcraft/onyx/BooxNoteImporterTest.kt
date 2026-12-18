@@ -74,6 +74,41 @@ class BooxNoteImporterTest {
         assertTrue(shape.touchPointList.get(2).pressure > 0.95f)
     }
 
+    @Test
+    fun parsesMultiNoteBackupSkippingFolderEntriesAndPreservingFolderName() {
+        val folderId = "11111111111111111111111111111111"
+        val noteId = "22222222222222222222222222222222"
+        val pageId = "33333333333333333333333333333333"
+
+        val folderMeta = ByteArrayOutputStream().apply {
+            writeProtoString(this, 1, folderId)
+            writeProtoString(this, 6, "Electrical Engineering")
+        }.toByteArray()
+        val noteMeta = ByteArrayOutputStream().apply {
+            writeProtoString(this, 1, noteId)
+            writeProtoString(this, 2, folderId)
+            writeProtoString(this, 6, "Circuits 1")
+            writeProtoString(this, 20, """{"pageNameList":["$pageId"]}""")
+            writeProtoFloat(this, 22, 1860f)
+            writeProtoFloat(this, 23, 2480f)
+        }.toByteArray()
+        val noteTree = ByteArrayOutputStream().apply {
+            writeProtoBytes(this, 1, folderMeta)
+            writeProtoBytes(this, 1, noteMeta)
+        }.toByteArray()
+
+        val archiveBytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                putEntry(zos, "note_tree", noteTree)
+            }
+        }.toByteArray()
+
+        val parsed = BooxNoteImporter.parseNoteArchive(archiveBytes, "Backup")
+        assertEquals(1, parsed.size)
+        assertEquals("Circuits 1", parsed[0].title)
+        assertEquals("Electrical Engineering", parsed[0].folderName)
+    }
+
     private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
         zos.putNextEntry(ZipEntry(name))
         zos.write(data)

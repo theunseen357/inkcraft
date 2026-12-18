@@ -224,6 +224,6 @@ object NoteExporter {
 
     private fun sanitizeFilename(raw: String): String {
         val cleaned = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_')
-        return cleaned.ifEmpty { "InkCraft_Note" }
+        return cleaned.ifEmpty { "Notes_Alternative" }
     }
 }

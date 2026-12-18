@@ -198,7 +198,7 @@ class LocalQrPdfServer(
             val base = raw.removeSuffix(".pdf").removeSuffix(".PDF")
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 .trim('_')
-                .ifEmpty { "InkCraft_Note" }
+                .ifEmpty { "Notes_Alternative" }
             return "$base.pdf"
         }
 

@@ -47,6 +47,7 @@ object BooxNoteImporter {
         val canvasWidth: Int,
         val canvasHeight: Int,
         val pages: List<ParsedBooxPage>,
+        val folderName: String? = null,
     )
 
     data class DeviceBooxFile(
@@ -141,16 +142,40 @@ object BooxNoteImporter {
             else -> return emptyList()
         }
 
+        // In multi-note Boox backups (`note_tree`), folders are also stored as entries without shape/point data.
+        // Map folder UUID -> folder name so we skip creating empty notebooks for folders and preserve folder hierarchy!
+        val folderNamesById = HashMap<String, String>()
+        if (isMultiNote) {
+            for (meta in metaList) {
+                val simpleId = normalizeSimpleUuid(meta.noteId)
+                val notePrefix = rootPrefix + simpleId + "/"
+                val hasActivePages = parsePageNameList(meta.activePagesJson).isNotEmpty()
+                val hasDataEntries = entries.keys.any { path ->
+                    if (!path.startsWith(notePrefix)) return@any false
+                    val rel = path.removePrefix(notePrefix)
+                    rel.startsWith("point/") || rel.startsWith("shape/")
+                }
+                if (simpleId.isNotEmpty() && !hasActivePages && !hasDataEntries && meta.name.isNotBlank()) {
+                    folderNamesById[simpleId] = meta.name.trim()
+                }
+            }
+        }
+
         val parsedNotebooks = mutableListOf<ParsedBooxNotebook>()
         for (meta in metaList) {
+            val simpleNoteId = normalizeSimpleUuid(meta.noteId)
+            if (isMultiNote && simpleNoteId in folderNamesById) {
+                continue
+            }
             val notePrefix = if (isMultiNote) {
-                rootPrefix + normalizeSimpleUuid(meta.noteId) + "/"
+                rootPrefix + simpleNoteId + "/"
             } else {
                 rootPrefix
             }
             val title = meta.name.ifBlank { fallbackTitle }
             val pageW = meta.canvasWidth.toInt().takeIf { it > 100 } ?: 1860
             val pageH = meta.canvasHeight.toInt().takeIf { it > 100 } ?: 2480
+            val folderName = folderNamesById[normalizeSimpleUuid(meta.parentId)]
 
             // Discover ordered page IDs from activePagesJson, falling back to shape/point paths
             val orderedPageIds = parsePageNameList(meta.activePagesJson).toMutableList()
@@ -164,6 +189,7 @@ object BooxNoteImporter {
                     canvasWidth = pageW,
                     canvasHeight = pageH,
                     pages = listOf(ParsedBooxPage("page-1", pageW, pageH, emptyList())),
+                    folderName = folderName,
                 )
                 continue
             }
@@ -178,6 +204,7 @@ object BooxNoteImporter {
                 canvasWidth = pageW,
                 canvasHeight = pageH,
                 pages = parsedPages,
+                folderName = folderName,
             )
         }
         return parsedNotebooks
@@ -348,6 +375,7 @@ object BooxNoteImporter {
 
     private data class RawNoteMeta(
         var noteId: String = "",
+        var parentId: String = "",
         var name: String = "",
         var defaultPenWidth: Float = 0.5f,
         var activePagesJson: String = "",
@@ -389,6 +417,7 @@ object BooxNoteImporter {
             val wireType = (tag and 0x7).toInt()
             when {
                 fieldNum == 1 && wireType == 2 -> meta.noteId = r.readString()
+                fieldNum == 2 && wireType == 2 -> meta.parentId = r.readString()
                 fieldNum == 6 && wireType == 2 -> meta.name = r.readString()
                 fieldNum == 9 && wireType == 5 -> meta.defaultPenWidth = r.readFloat()
                 fieldNum == 20 && wireType == 2 -> meta.activePagesJson = r.readString()
@@ -492,7 +521,7 @@ object BooxNoteImporter {
 
     private fun parsePageNameList(jsonStr: String): List<String> {
         if (jsonStr.isBlank()) return emptyList()
-        return runCatching {
+        val fromJson = runCatching {
             val obj = JSONObject(jsonStr)
             val arr = obj.optJSONArray("pageNameList") ?: return@runCatching emptyList()
             val list = mutableListOf<String>()
@@ -502,6 +531,16 @@ object BooxNoteImporter {
             }
             list
         }.getOrDefault(emptyList())
+        if (fromJson.isNotEmpty()) return fromJson
+
+        // Pure-Kotlin fallback (also works cleanly in JVM unit tests where org.json is stubbed)
+        val arrayMatch = Regex("\"pageNameList\"\\s*:\\s*\\[(.*?)]", RegexOption.DOT_MATCHES_ALL)
+            .find(jsonStr) ?: return emptyList()
+        return Regex("\"([^\"]+)\"")
+            .findAll(arrayMatch.groupValues[1])
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
     }
 
     private fun discoverPageIdsFromEntries(paths: Set<String>, notePrefix: String): List<String> {

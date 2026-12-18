@@ -148,7 +148,7 @@ object AppUpdateManager {
 
         val assets = obj.optJSONArray("assets")
         var apkUrl = ""
-        var apkName = "InkCraft-$remoteVersion.apk"
+        var apkName = "NotesAlternative-$remoteVersion.apk"
         var apkSize = 0L
         if (assets != null) {
             for (i in 0 until assets.length()) {
@@ -169,7 +169,7 @@ object AppUpdateManager {
         val release = ReleaseInfo(
             versionName = remoteVersion,
             tagName = tagName,
-            title = obj.optString("name", "InkCraft v$remoteVersion").ifBlank { "InkCraft v$remoteVersion" },
+            title = obj.optString("name", "Notes Alternative v$remoteVersion").ifBlank { "Notes Alternative v$remoteVersion" },
             releaseNotes = obj.optString("body", "").trim(),
             apkDownloadUrl = apkUrl,
             apkFileName = apkName,
@@ -270,7 +270,7 @@ object AppUpdateManager {
                 readTimeout = 20_000
                 instanceFollowRedirects = false
                 setRequestProperty("Accept", accept)
-                setRequestProperty("User-Agent", "InkCraft-Android/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("User-Agent", "NotesAlternative-Android/${BuildConfig.VERSION_NAME}")
             }
             val code = conn.responseCode
             if (code == HttpURLConnection.HTTP_MOVED_PERM ||

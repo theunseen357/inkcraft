@@ -448,7 +448,7 @@
             android:layout_height="wrap_content"
             android:layout_marginEnd="12dp"
             android:layout_weight="1"
-            android:text="InkCraft v0.2 is available on GitHub"
+            android:text="Notes Alternative v0.12 is available on GitHub"
             android:textColor="@color/black"
             android:textSize="13sp"
             android:textStyle="bold" />
