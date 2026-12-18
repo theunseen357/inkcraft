@@ -14,13 +14,18 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -48,6 +53,7 @@ import com.inkcraft.onyx.databinding.ItemFolderRowBinding
 import com.inkcraft.onyx.databinding.ItemNotebookCardBinding
 import com.inkcraft.onyx.databinding.ItemNotebookCardCompactBinding
 import com.inkcraft.onyx.databinding.ItemNotebookRowBinding
+import com.inkcraft.onyx.model.A4RailGeometry
 import com.inkcraft.onyx.model.FolderRecord
 import com.inkcraft.onyx.model.LibrarySortOrder
 import com.inkcraft.onyx.model.LibrarySorter
@@ -239,6 +245,334 @@ class LibraryActivity : AppCompatActivity() {
         syncFilterTabsUi()
         syncOrderAndViewControlsUi()
         autoCheckGitHubUpdates()
+        handleIncomingExternalIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingExternalIntent(intent)
+    }
+
+    private fun handleIncomingExternalIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val action = incoming.action ?: return
+        val uri: Uri? = when (action) {
+            Intent.ACTION_VIEW -> incoming.data
+            Intent.ACTION_SEND -> {
+                val streamUri = if (Build.VERSION.SDK_INT >= 33) {
+                    incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    incoming.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                streamUri ?: incoming.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            else -> null
+        }
+        if (uri == null) return
+        // Consume once so recreating the Activity (e.g. UI scale change) does not re-open the sheet
+        incoming.action = null
+        val displayName = queryDisplayName(uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "PDF Document"
+        val cleanTitle = displayName.removeSuffix(".pdf").removeSuffix(".PDF").trim().ifEmpty { "PDF Document" }
+        binding.root.post {
+            if (!isFinishing && !isDestroyed) {
+                showIncomingPdfSaveSheet(uri, cleanTitle)
+            }
+        }
+    }
+
+    /**
+     * Paper Editorial Save Sheet shown when opening a PDF from Moodle, browser, or file manager:
+     * lets the user edit the notebook title, pick Paged vs Infinite Scroll A4, and select (or create)
+     * any folder in Notes Alternative before importing and opening it.
+     */
+    private fun showIncomingPdfSaveSheet(pdfUri: Uri, defaultTitle: String) {
+        val dp = resources.displayMetrics.density
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+
+        var selectedFolderId: String? = activeFolder?.id
+        var selectedScrollMode: NotebookScrollMode = NotebookScrollMode.PAGED
+        var currentFolders: List<FolderRecord> = repository.listFolders()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_sheet)
+        }
+
+        // Sticky Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((20 * dp).toInt(), (16 * dp).toInt(), (20 * dp).toInt(), (12 * dp).toInt())
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * dp).toInt()
+            }
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "Import PDF"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "Choose where to save inside Notes Alternative"
+            textSize = 12f
+            setTextColor(muted)
+        })
+        header.addView(titleCol)
+
+        val btnCancel = TextView(this).apply {
+            text = "Cancel"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            gravity = Gravity.CENTER
+            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
+        }
+        header.addView(btnCancel)
+        root.addView(header)
+
+        root.addView(View(this).apply {
+            setBackgroundColor(0xFFD4D4D4.toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+        })
+
+        // Scrollable Body
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (14 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
+        }
+
+        // 1. Title input
+        body.addView(TextView(this).apply {
+            text = "NOTEBOOK TITLE"
+            textSize = 11f
+            letterSpacing = 0.06f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+        })
+        val editTitle = EditText(this).apply {
+            setText(defaultTitle)
+            setSelection(defaultTitle.length)
+            hint = "PDF Title"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setSingleLine(true)
+            textSize = 14.5f
+            setTextColor(black)
+            setHintTextColor(muted)
+            setBackgroundResource(R.drawable.bg_editorial_tile)
+            setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        body.addView(editTitle)
+
+        // 2. Page Flow Picker (Paged A4 vs Infinite Scroll A4)
+        body.addView(TextView(this).apply {
+            text = "PAGE FLOW"
+            textSize = 11f
+            letterSpacing = 0.06f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (14 * dp).toInt() }
+        })
+        val flowRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        val segPaged = TextView(this).apply {
+            text = "Paged A4"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f).apply {
+                marginEnd = (6 * dp).toInt()
+            }
+        }
+        val segContinuous = TextView(this).apply {
+            text = "Infinite Scroll A4"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f)
+        }
+        fun syncFlowUi() {
+            EditorialSheetHelper.styleSegment(segPaged, selectedScrollMode == NotebookScrollMode.PAGED)
+            EditorialSheetHelper.styleSegment(segContinuous, selectedScrollMode == NotebookScrollMode.CONTINUOUS)
+            EditorialSheetHelper.invalidateSheetOnEink(root)
+        }
+        segPaged.setOnClickListener { selectedScrollMode = NotebookScrollMode.PAGED; syncFlowUi() }
+        segContinuous.setOnClickListener { selectedScrollMode = NotebookScrollMode.CONTINUOUS; syncFlowUi() }
+        flowRow.addView(segPaged)
+        flowRow.addView(segContinuous)
+        body.addView(flowRow)
+
+        // 3. Folder Picker (+ inline "+ New Folder")
+        body.addView(TextView(this).apply {
+            text = "SAVE TO FOLDER"
+            textSize = 11f
+            letterSpacing = 0.06f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (14 * dp).toInt() }
+        })
+        val folderListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        body.addView(folderListContainer)
+
+        fun rebuildFolderRows() {
+            folderListContainer.removeAllViews()
+            fun addFolderRow(label: String, sub: String?, folderId: String?, isNewAction: Boolean = false) {
+                val isSelected = !isNewAction && selectedFolderId == folderId
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(
+                        if (isSelected) R.drawable.bg_island_active else R.drawable.bg_editorial_tile,
+                    )
+                    setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        if (folderListContainer.childCount > 0) topMargin = (7 * dp).toInt()
+                    }
+                }
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(this).apply {
+                    text = label
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(if (isSelected) white else black)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (!sub.isNullOrBlank()) {
+                    col.addView(TextView(this).apply {
+                        text = sub
+                        textSize = 11f
+                        setTextColor(if (isSelected) 0xFFDDDDDD.toInt() else muted)
+                    })
+                }
+                row.addView(col)
+                if (isSelected) {
+                    row.addView(TextView(this).apply {
+                        text = "SELECTED"
+                        textSize = 10f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(black)
+                        setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                        setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+                    })
+                }
+                row.setOnClickListener {
+                    if (isNewAction) {
+                        EditorialSheetHelper.buildInputSheetDialog(
+                            activity = this,
+                            title = "New Folder",
+                            subtitle = "Create a folder and save this PDF inside it",
+                            hint = "Folder name (e.g. Signals & Systems)",
+                            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS,
+                            confirmText = "Create",
+                        ) { raw ->
+                            val clean = raw.trim()
+                            if (clean.isNotEmpty()) {
+                                val created = repository.createFolder(clean)
+                                currentFolders = repository.listFolders()
+                                selectedFolderId = created.id
+                                rebuildFolderRows()
+                            }
+                        }.show()
+                    } else {
+                        selectedFolderId = folderId
+                        rebuildFolderRows()
+                    }
+                }
+                folderListContainer.addView(row)
+            }
+
+            addFolderRow("Library (Root)", "Top-level main screen", null)
+            for (f in currentFolders) {
+                val word = if (f.notebookCount == 1) "1 note" else "${f.notebookCount} notes"
+                addFolderRow(f.name, word, f.id)
+            }
+            addFolderRow("+ Create New Folder...", "Add a new subject or course folder", null, isNewAction = true)
+            EditorialSheetHelper.invalidateSheetOnEink(root)
+        }
+
+        scroll.addView(body)
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        root.addView(View(this).apply {
+            setBackgroundColor(0xFFD4D4D4.toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+        })
+
+        // Sticky Footer CTA
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
+        }
+        val btnImport = TextView(this).apply {
+            text = "Save & Open PDF"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(white)
+            setBackgroundResource(R.drawable.bg_island_active)
+            gravity = Gravity.CENTER
+            setPadding((22 * dp).toInt(), (11 * dp).toInt(), (22 * dp).toInt(), (11 * dp).toInt())
+        }
+        footer.addView(btnImport)
+        root.addView(footer)
+
+        val dialog = EditorialSheetHelper.createSheetDialog(this, root, maxWidthDp = 540, widthFraction = 0.88f)
+        btnCancel.setOnClickListener { dialog.dismiss() }
+        btnImport.setOnClickListener {
+            val chosenTitle = editTitle.text?.toString()?.trim().orEmpty().ifEmpty { defaultTitle }
+            dialog.dismiss()
+            importPdfUri(pdfUri, chosenTitle, selectedFolderId, selectedScrollMode)
+        }
+
+        syncFlowUi()
+        rebuildFolderRows()
+        dialog.show()
     }
 
     override fun onResume() {
@@ -655,11 +989,16 @@ class LibraryActivity : AppCompatActivity() {
 
     // ---- PDF Import ----
 
-    private fun importPdfUri(uri: Uri, title: String) {
+    private fun importPdfUri(
+        uri: Uri,
+        title: String,
+        targetFolderId: String? = activeFolder?.id,
+        scrollMode: NotebookScrollMode = NotebookScrollMode.PAGED,
+    ) {
         setStatusBanner("Importing PDF \"$title\"...")
         ioExecutor.execute {
             try {
-                val nb = repository.importPdfNotebook(uri, null, title, activeFolder?.id)
+                val nb = repository.importPdfNotebook(uri, null, title, targetFolderId, scrollMode)
                 mainHandler.post {
                     setStatusBanner(null)
                     reloadData()
@@ -779,11 +1118,26 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
+    private fun computeTargetA4CanvasSizePx(): Pair<Int, Int> {
+        val (rawW, rawH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.currentWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val dm = applicationContext.resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+        val portraitW = minOf(rawW, rawH)
+        val portraitH = maxOf(rawW, rawH)
+        val metrics = A4RailGeometry.computeMetrics(portraitW, portraitH)
+        return metrics.pageWidthPx to metrics.pageHeightPx
+    }
+
     private fun importBooxNoteFile(file: File) {
+        val (targetW, targetH) = computeTargetA4CanvasSizePx()
         setStatusBanner("Parsing Boox .note archive \"${file.name}\"...")
         ioExecutor.execute {
             try {
-                val parsed = BooxNoteImporter.parseFromFile(file)
+                val parsed = BooxNoteImporter.parseFromFile(file, targetW, targetH)
                 persistParsedBooxNotebooks(parsed, file.name)
             } catch (t: Throwable) {
                 t.printStackTrace()
@@ -806,6 +1160,7 @@ class LibraryActivity : AppCompatActivity() {
             }
             return
         }
+        val (targetW, targetH) = computeTargetA4CanvasSizePx()
         setStatusBanner("Importing ${uris.size} Boox file(s)...")
         ioExecutor.execute {
             var importedCount = 0
@@ -822,9 +1177,11 @@ class LibraryActivity : AppCompatActivity() {
                         importedCount++
                     } else {
                         val parsed = BooxNoteImporter.parseFromUri(
-                            this,
-                            uri,
-                            name.removeSuffix(".note").removeSuffix(".zip"),
+                            context = this,
+                            uri = uri,
+                            fallbackName = name.removeSuffix(".note").removeSuffix(".zip"),
+                            targetWidthPx = targetW,
+                            targetHeightPx = targetH,
                         )
                         for (bn in parsed) {
                             val folderId = resolveImportedBooxFolderId(bn, isMultiBatch = true)
@@ -870,10 +1227,11 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun importBooxNoteUri(uri: Uri, fallbackName: String) {
+        val (targetW, targetH) = computeTargetA4CanvasSizePx()
         setStatusBanner("Parsing Boox .note archive...")
         ioExecutor.execute {
             try {
-                val parsed = BooxNoteImporter.parseFromUri(this, uri, fallbackName)
+                val parsed = BooxNoteImporter.parseFromUri(this, uri, fallbackName, targetW, targetH)
                 persistParsedBooxNotebooks(parsed, fallbackName)
             } catch (t: Throwable) {
                 t.printStackTrace()
@@ -1357,7 +1715,7 @@ class LibraryActivity : AppCompatActivity() {
             title = "GitHub Update Repository",
             subtitle = "Format: owner/repo",
             initialText = current,
-            hint = "theunseen357/inkcraft",
+            hint = "theunseen357/notes-alternative",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
             confirmText = "Save",
         ) { raw ->

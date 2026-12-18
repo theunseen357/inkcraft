@@ -413,7 +413,7 @@
                         android:layout_marginTop="4dp"
                         android:ellipsize="middle"
                         android:maxLines="1"
-                        android:text="theunseen357/inkcraft"
+                        android:text="theunseen357/notes-alternative"
                         android:textColor="@color/black"
                         android:textSize="13sp"
                         android:textStyle="bold" />

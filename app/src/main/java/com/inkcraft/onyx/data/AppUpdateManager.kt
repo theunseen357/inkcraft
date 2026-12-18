@@ -17,7 +17,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Battery-friendly GitHub Releases OTA updater for InkCraft:
+ * Battery-friendly GitHub Releases OTA updater for Notes Alternative:
  *  - Zero background services or wake locks.
  *  - Checks at most once every 12 hours when opening Library on an active network, or on manual tap.
  *  - Compares 0.X versions numerically (0.1 < 0.4 < 0.11 < 0.103).
@@ -30,7 +30,8 @@ object AppUpdateManager {
     private const val KEY_LAST_CHECK_MS = "last_auto_check_ms"
     private const val AUTO_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
 
-    const val DEFAULT_GITHUB_REPO = "theunseen357/inkcraft"
+    private const val LEGACY_GITHUB_REPO = "theunseen357/inkcraft"
+    const val DEFAULT_GITHUB_REPO = "theunseen357/notes-alternative"
 
     data class ReleaseInfo(
         val versionName: String,
@@ -49,10 +50,23 @@ object AppUpdateManager {
         data class Error(val message: String) : CheckResult()
     }
 
+    internal fun resolveMigratedRepo(raw: String?): String {
+        val clean = sanitizeRepoSlug(raw) ?: return DEFAULT_GITHUB_REPO
+        return if (clean.equals(LEGACY_GITHUB_REPO, ignoreCase = true)) {
+            DEFAULT_GITHUB_REPO
+        } else {
+            clean
+        }
+    }
+
     fun getConfiguredRepo(context: Context): String {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_GITHUB_REPO, DEFAULT_GITHUB_REPO)
-        return sanitizeRepoSlug(raw) ?: DEFAULT_GITHUB_REPO
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_GITHUB_REPO, DEFAULT_GITHUB_REPO)
+        val resolved = resolveMigratedRepo(raw)
+        if (raw != null && resolved != raw) {
+            prefs.edit().putString(KEY_GITHUB_REPO, resolved).apply()
+        }
+        return resolved
     }
 
     fun setConfiguredRepo(context: Context, input: String): String {
@@ -189,8 +203,8 @@ object AppUpdateManager {
         dir.listFiles()?.forEach { it.delete() }
 
         val safeTag = release.versionName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val destFile = File(dir, "inkcraft-$safeTag.apk")
-        val tmpFile = File(dir, "inkcraft-$safeTag.apk.part")
+        val destFile = File(dir, "notes-alternative-$safeTag.apk")
+        val tmpFile = File(dir, "notes-alternative-$safeTag.apk.part")
 
         val conn = openConnectionWithRedirects(release.apkDownloadUrl, accept = "application/octet-stream")
         try {

@@ -109,6 +109,83 @@ class BooxNoteImporterTest {
         assertEquals("Electrical Engineering", parsed[0].folderName)
     }
 
+    @Test
+    fun scalesBooxGo103CanvasUniformlyIntoExactIsoA4WithoutClipping() {
+        val noteId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val pageId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val pointsId = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        val strokeId = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+        val noteInfoPb = encodeNoteTree(
+            noteId = noteId,
+            name = "Signals Notes",
+            activePagesJson = """{"pageNameList":["$pageId"]}""",
+            canvasW = 1860f,
+            canvasH = 2480f,
+        )
+        val shapeContainerPb = encodeShapeContainer(
+            strokeUuid = strokeId,
+            colorArgb = 0xFF000000L,
+            strokeWidth = 0.8f,
+            penType = 0L,
+            pointsUuid = pointsId,
+        )
+        val shapeZipBytes = zipSingleEntry("shapes.pb", shapeContainerPb)
+        val pointsBinBytes = encodePointsFile(
+            pageId = pageId,
+            pointsId = pointsId,
+            strokeId = strokeId,
+            points = listOf(
+                Triple(0f, 0f, 2048),
+                Triple(1840f, 1240f, 3072),
+                Triple(1860f, 2480f, 4095),
+            ),
+        )
+
+        val archiveBytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                putEntry(zos, "$noteId/note/pb/note_info", noteInfoPb)
+                putEntry(zos, "$noteId/shape/$pageId#group1#1000.zip", shapeZipBytes)
+                putEntry(zos, "$noteId/point/$pageId/$pageId#$pointsId#points", pointsBinBytes)
+            }
+        }.toByteArray()
+
+        val parsed = BooxNoteImporter.parseNoteArchive(
+            zipBytes = archiveBytes,
+            fallbackTitle = "Fallback",
+            targetWidthPx = 1754,
+            targetHeightPx = 2480,
+        )
+        assertEquals(1, parsed.size)
+        val nb = parsed[0]
+        assertEquals(1754, nb.canvasWidth)
+        assertEquals(2480, nb.canvasHeight)
+        val page = nb.pages[0]
+        assertEquals(1754, page.width)
+        assertEquals(2480, page.height)
+
+        val expectedScale = 1754f / 1860f
+        val expectedOffsetY = (2480f - 2480f * expectedScale) * 0.5f
+
+        val shape = page.shapes[0]
+        assertEquals(0.8f * expectedScale, shape.strokeWidth, 0.001f)
+        val p0 = shape.touchPointList.get(0)
+        val p1 = shape.touchPointList.get(1)
+        val p2 = shape.touchPointList.get(2)
+
+        assertEquals(0f, p0.x, 0.01f)
+        assertEquals(expectedOffsetY, p0.y, 0.01f)
+
+        // Stroke near right edge (x = 1840 in Boox) must fit strictly inside 1754px A4 width and remain centered vertically
+        assertEquals(1840f * expectedScale, p1.x, 0.01f)
+        assertTrue(p1.x <= 1754f)
+        assertEquals(1240f, p1.y, 0.01f)
+
+        // Bottom-right corner of Boox page maps cleanly inside A4 bounds with symmetric vertical margins
+        assertEquals(1754f, p2.x, 0.01f)
+        assertEquals(2480f - expectedOffsetY, p2.y, 0.01f)
+    }
+
     private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
         zos.putNextEntry(ZipEntry(name))
         zos.write(data)

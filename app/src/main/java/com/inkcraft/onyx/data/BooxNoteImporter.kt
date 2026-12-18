@@ -102,21 +102,40 @@ object BooxNoteImporter {
         }
     }
 
-    fun parseFromUri(context: Context, uri: Uri, fallbackName: String): List<ParsedBooxNotebook> {
+    fun parseFromUri(
+        context: Context,
+        uri: Uri,
+        fallbackName: String,
+        targetWidthPx: Int = 0,
+        targetHeightPx: Int = 0,
+    ): List<ParsedBooxNotebook> {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalStateException("Cannot read selected .note file")
-        return parseNoteArchive(bytes, fallbackName)
+        return parseNoteArchive(bytes, fallbackName, targetWidthPx, targetHeightPx)
     }
 
-    fun parseFromFile(file: File): List<ParsedBooxNotebook> {
-        return parseNoteArchive(file.readBytes(), file.nameWithoutExtension)
+    fun parseFromFile(
+        file: File,
+        targetWidthPx: Int = 0,
+        targetHeightPx: Int = 0,
+    ): List<ParsedBooxNotebook> {
+        return parseNoteArchive(file.readBytes(), file.nameWithoutExtension, targetWidthPx, targetHeightPx)
     }
 
     /**
      * Parses a Boox `.note` ZIP byte array into one or more editable [ParsedBooxNotebook] objects.
+     * When [targetWidthPx] and [targetHeightPx] are positive and differ from the Boox canvas size
+     * (e.g. Boox Go 10.3 `1860×2480` -> Notes Alternative exact ISO A4 `1754×2480`), all vector
+     * stroke coordinates and stroke widths are scaled uniformly (aspect-preserving, centered) so
+     * zero handwriting near the edges gets clipped and proportions stay identical at native 300 PPI.
      * Pure JVM-compatible (no Android Context required) for full unit-test coverage.
      */
-    fun parseNoteArchive(zipBytes: ByteArray, fallbackTitle: String = "Boox Note"): List<ParsedBooxNotebook> {
+    fun parseNoteArchive(
+        zipBytes: ByteArray,
+        fallbackTitle: String = "Boox Note",
+        targetWidthPx: Int = 0,
+        targetHeightPx: Int = 0,
+    ): List<ParsedBooxNotebook> {
         val entries = readAllZipEntries(ByteArrayInputStream(zipBytes))
         if (entries.isEmpty()) return emptyList()
 
@@ -173,8 +192,19 @@ object BooxNoteImporter {
                 rootPrefix
             }
             val title = meta.name.ifBlank { fallbackTitle }
-            val pageW = meta.canvasWidth.toInt().takeIf { it > 100 } ?: 1860
-            val pageH = meta.canvasHeight.toInt().takeIf { it > 100 } ?: 2480
+            val srcW = meta.canvasWidth.toInt().takeIf { it > 100 } ?: 1860
+            val srcH = meta.canvasHeight.toInt().takeIf { it > 100 } ?: 2480
+            val fitToTarget = targetWidthPx > 0 && targetHeightPx > 0 &&
+                (srcW != targetWidthPx || srcH != targetHeightPx)
+            val fitScale = if (fitToTarget) {
+                minOf(targetWidthPx.toFloat() / srcW.toFloat(), targetHeightPx.toFloat() / srcH.toFloat())
+            } else {
+                1f
+            }
+            val fitOffsetX = if (fitToTarget) (targetWidthPx.toFloat() - srcW.toFloat() * fitScale) * 0.5f else 0f
+            val fitOffsetY = if (fitToTarget) (targetHeightPx.toFloat() - srcH.toFloat() * fitScale) * 0.5f else 0f
+            val pageW = if (fitToTarget) targetWidthPx else srcW
+            val pageH = if (fitToTarget) targetHeightPx else srcH
             val folderName = folderNamesById[normalizeSimpleUuid(meta.parentId)]
 
             // Discover ordered page IDs from activePagesJson, falling back to shape/point paths
@@ -195,7 +225,15 @@ object BooxNoteImporter {
             }
 
             val parsedPages = orderedPageIds.map { pageId ->
-                val shapes = parseShapesForPage(entries, notePrefix, pageId, meta.defaultPenWidth)
+                val shapes = parseShapesForPage(
+                    entries = entries,
+                    notePrefix = notePrefix,
+                    pageId = pageId,
+                    defaultWidthMm = meta.defaultPenWidth,
+                    coordScale = fitScale,
+                    coordOffsetX = fitOffsetX,
+                    coordOffsetY = fitOffsetY,
+                )
                 ParsedBooxPage(pageId, pageW, pageH, shapes)
             }
             parsedNotebooks += ParsedBooxNotebook(
@@ -215,6 +253,9 @@ object BooxNoteImporter {
         notePrefix: String,
         pageId: String,
         defaultWidthMm: Float,
+        coordScale: Float = 1f,
+        coordOffsetX: Float = 0f,
+        coordOffsetY: Float = 0f,
     ): List<Shape> {
         val simpleId = normalizeSimpleUuid(pageId)
         val hyphenId = normalizeHyphenUuid(pageId)
@@ -260,13 +301,13 @@ object BooxNoteImporter {
             val pts = strokePointsById[strokeKey] ?: continue
             if (pts.isEmpty()) continue
             usedStrokeIds.add(strokeKey)
-            out += buildOnyxShape(rawMeta, pts, defaultWidthMm)
+            out += buildOnyxShape(rawMeta, pts, defaultWidthMm, coordScale, coordOffsetX, coordOffsetY)
         }
 
         // Fallback: any raw points strokes that had no shape metadata entry
         for ((strokeKey, pts) in strokePointsById) {
             if (strokeKey in usedStrokeIds || pts.isEmpty()) continue
-            out += buildOnyxShape(null, pts, defaultWidthMm)
+            out += buildOnyxShape(null, pts, defaultWidthMm, coordScale, coordOffsetX, coordOffsetY)
         }
         return out
     }
@@ -275,12 +316,15 @@ object BooxNoteImporter {
         rawMeta: RawShapeMeta?,
         points: List<TouchPoint>,
         defaultWidthMm: Float,
+        coordScale: Float = 1f,
+        coordOffsetX: Float = 0f,
+        coordOffsetY: Float = 0f,
     ): Shape {
         val booxPenType = rawMeta?.penType ?: 0L
         val shapeType = mapBooxPenType(booxPenType)
         val rawColor = rawMeta?.colorArgb?.toInt() ?: Color.BLACK
         val color = if (rawColor == 0) Color.BLACK else (rawColor or (0xFF shl 24))
-        val widthMm = when {
+        val baseWidthMm = when {
             rawMeta != null && rawMeta.strokeWidth.isFinite() && rawMeta.strokeWidth > 0f -> {
                 // Boox stores widths in px-like/scaled units (typically 1..15) or mm; clamp sensibly to mm range
                 if (rawMeta.strokeWidth > 8f && shapeType != ShapeFactory.SHAPE_MARKER_SCRIBBLE) {
@@ -292,10 +336,29 @@ object BooxNoteImporter {
             defaultWidthMm.isFinite() && defaultWidthMm > 0f -> defaultWidthMm.coerceIn(0.2f, 4.0f)
             else -> 0.5f
         }
+        val needsTransform = coordScale != 1f || coordOffsetX != 0f || coordOffsetY != 0f
+        val widthMm = if (needsTransform) {
+            (baseWidthMm * coordScale).coerceAtLeast(0.2f)
+        } else {
+            baseWidthMm
+        }
 
         val list = TouchPointList()
         for (p in points) {
-            list.add(p)
+            if (needsTransform) {
+                val tp = TouchPoint(
+                    p.x * coordScale + coordOffsetX,
+                    p.y * coordScale + coordOffsetY,
+                    p.pressure,
+                    p.size,
+                    p.timestamp,
+                )
+                tp.tiltX = p.tiltX
+                tp.tiltY = p.tiltY
+                list.add(tp)
+            } else {
+                list.add(p)
+            }
         }
         return ShapeFactory.createShape(shapeType)
             .setShapeType(shapeType)

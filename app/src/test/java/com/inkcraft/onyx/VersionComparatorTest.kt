@@ -23,15 +23,38 @@ class VersionComparatorTest {
 
     @Test
     fun sanitizesGitHubRepoSlugs() {
-        assertEquals("theunseen357/inkcraft", AppUpdateManager.sanitizeRepoSlug("theunseen357/inkcraft"))
         assertEquals(
-            "theunseen357/inkcraft",
-            AppUpdateManager.sanitizeRepoSlug("https://github.com/theunseen357/inkcraft.git"),
+            "theunseen357/notes-alternative",
+            AppUpdateManager.sanitizeRepoSlug("theunseen357/notes-alternative"),
         )
         assertEquals(
-            "theunseen357/inkcraft",
-            AppUpdateManager.sanitizeRepoSlug("github.com/theunseen357/inkcraft/"),
+            "theunseen357/notes-alternative",
+            AppUpdateManager.sanitizeRepoSlug("https://github.com/theunseen357/notes-alternative.git"),
+        )
+        assertEquals(
+            "theunseen357/notes-alternative",
+            AppUpdateManager.sanitizeRepoSlug("github.com/theunseen357/notes-alternative/"),
         )
         assertEquals(null, AppUpdateManager.sanitizeRepoSlug("invalid-only-one-part"))
+    }
+
+    @Test
+    fun migratesLegacyInkcraftRepoToNotesAlternative() {
+        assertEquals(
+            "theunseen357/notes-alternative",
+            AppUpdateManager.resolveMigratedRepo("theunseen357/inkcraft"),
+        )
+        assertEquals(
+            "theunseen357/notes-alternative",
+            AppUpdateManager.resolveMigratedRepo("https://github.com/theunseen357/inkcraft.git"),
+        )
+        assertEquals(
+            "theunseen357/notes-alternative",
+            AppUpdateManager.resolveMigratedRepo(null),
+        )
+        assertEquals(
+            "someone/custom-fork",
+            AppUpdateManager.resolveMigratedRepo("someone/custom-fork"),
+        )
     }
 }

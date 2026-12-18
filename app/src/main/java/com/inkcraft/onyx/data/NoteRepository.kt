@@ -459,6 +459,7 @@ class NoteRepository private constructor(private val appContext: Context) {
         sourceFile: File?,
         title: String,
         folderId: String?,
+        scrollMode: NotebookScrollMode = NotebookScrollMode.PAGED,
     ): NotebookRecord {
         val nbId = UUID.randomUUID().toString()
         val destFile = File(pdfStorageDir, "$nbId.pdf")
@@ -484,6 +485,7 @@ class NoteRepository private constructor(private val appContext: Context) {
                 put("title", trimmed)
                 put("default_template", PageTemplate.BLANK.id)
                 put("pdf_path", destFile.absolutePath)
+                put("scroll_mode", scrollMode.id)
                 put("created_at", now)
                 put("updated_at", now)
             })
@@ -505,7 +507,7 @@ class NoteRepository private constructor(private val appContext: Context) {
             db.endTransaction()
         }
         syncNotebookToCustomFolderAsync(nbId)
-        return NotebookRecord(nbId, folderId, trimmed, PageTemplate.BLANK, now, now, pageCount, destFile.absolutePath)
+        return NotebookRecord(nbId, folderId, trimmed, PageTemplate.BLANK, now, now, pageCount, destFile.absolutePath, scrollMode)
     }
 
     /**
