@@ -189,6 +189,7 @@ class NoteRepository private constructor(private val appContext: Context) {
         val now = System.currentTimeMillis()
         val nbId = UUID.randomUUID().toString()
         val pageId = UUID.randomUUID().toString()
+        val initialPageCount = if (scrollMode == NotebookScrollMode.CONTINUOUS) 2 else 1
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -202,23 +203,25 @@ class NoteRepository private constructor(private val appContext: Context) {
                 put("created_at", now)
                 put("updated_at", now)
             })
-            db.insertOrThrow("pages", null, ContentValues().apply {
-                put("id", pageId)
-                put("notebook_id", nbId)
-                put("page_index", 0)
-                put("template", template.id)
-                put("pdf_page_index", -1)
-                put("width_px", 0)
-                put("height_px", 0)
-                put("shapes_blob", ByteArray(0))
-                put("updated_at", now)
-            })
+            for (idx in 0 until initialPageCount) {
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", if (idx == 0) pageId else UUID.randomUUID().toString())
+                    put("notebook_id", nbId)
+                    put("page_index", idx)
+                    put("template", template.id)
+                    put("pdf_page_index", -1)
+                    put("width_px", 0)
+                    put("height_px", 0)
+                    put("shapes_blob", ByteArray(0))
+                    put("updated_at", now)
+                })
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
         syncNotebookToCustomFolderAsync(nbId)
-        return NotebookRecord(nbId, folderId, trimmed, template, now, now, 1, null, scrollMode)
+        return NotebookRecord(nbId, folderId, trimmed, template, now, now, initialPageCount, null, scrollMode)
     }
 
     @Synchronized

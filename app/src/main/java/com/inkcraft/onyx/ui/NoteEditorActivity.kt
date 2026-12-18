@@ -46,6 +46,7 @@ import com.inkcraft.onyx.databinding.DialogNewNotebookBinding
 import com.inkcraft.onyx.databinding.DialogStorageSettingsBinding
 import com.inkcraft.onyx.databinding.ItemSidebarEntryBinding
 import com.inkcraft.onyx.databinding.ItemTopBarPenSlotBinding
+import com.inkcraft.onyx.model.A4RailGeometry
 import com.inkcraft.onyx.model.AutoShapeRecognizer
 import com.inkcraft.onyx.model.ContinuousPageMapper
 import com.inkcraft.onyx.model.FolderRecord
@@ -181,6 +182,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var notebookModifiedThisSession: Boolean = false
     private var initialPageLoaded: Boolean = false
     private var snipAskDestination: Boolean = false
+    private var autoAppendInFlight: Boolean = false
     private val isContinuousNotebook: Boolean
         get() = notebook?.isContinuousScroll == true
 
@@ -206,6 +208,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private var penProximityState = PenProximityState.AWAY
     private var showPenProximityIndicator = true
     private var fullRefreshAfterMotion = false
+    private var sideRailOnRight = false
     private var sideButtonDoubleClickAction: SideButtonAction = SideButtonAction.NONE
     private val sideButtonDetector = SideButtonDoubleClickDetector()
 
@@ -349,17 +352,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         super.onCreate(savedInstanceState)
         binding = ActivityNoteEditorBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        binding.topBar.bringToFront()
-        binding.topBar.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
-            if (bottom != oldBottom) {
-                syncFloatingOverlayPositions()
-                val excludes = collectOverlayExcludeViews()
-                runOnPenThread { pm -> pm.setExcludeRectViews(excludes) }
-            }
-        }
         FullscreenHelper.applyFullscreen(this)
 
         loadUserPrefs()
+        applySideRailLayout(reattachSurface = false)
 
         repository = NoteRepository.getInstance(this)
         val notebookId = intent.getStringExtra(EXTRA_NOTEBOOK_ID)
@@ -427,6 +423,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         penBundle.isEnableScribbleToErase = prefs.getBoolean(KEY_SCRIBBLE_TO_ERASE, true)
         showPenProximityIndicator = prefs.getBoolean(KEY_SHOW_PEN_PROXIMITY, true)
         fullRefreshAfterMotion = prefs.getBoolean(KEY_FULL_REFRESH_AFTER_MOTION, false)
+        sideRailOnRight = prefs.getBoolean(KEY_SIDE_RAIL_ON_RIGHT, false)
         sideButtonDoubleClickAction = SideButtonAction.fromId(
             prefs.getString(KEY_SIDE_BUTTON_DOUBLE_CLICK, SideButtonAction.NONE.id),
         )
@@ -446,6 +443,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             .putBoolean(KEY_SCRIBBLE_TO_ERASE, penBundle.isEnableScribbleToErase)
             .putBoolean(KEY_SHOW_PEN_PROXIMITY, showPenProximityIndicator)
             .putBoolean(KEY_FULL_REFRESH_AFTER_MOTION, fullRefreshAfterMotion)
+            .putBoolean(KEY_SIDE_RAIL_ON_RIGHT, sideRailOnRight)
             .putString(KEY_SIDE_BUTTON_DOUBLE_CLICK, sideButtonDoubleClickAction.id)
             .putString(KEY_TOOLBAR_CONFIG, toolbarConfig.serialize())
             .putString(KEY_ACTIVE_PEN_SLOT, activePenSlotId)
@@ -667,7 +665,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             SideButtonAction.TOGGLE_ERASER -> {
                 if (penBundle.isErasing && !lassoMode) {
                     val slot = toolbarConfig.findSlot(activePenSlotId)
-                    val anchor = penSlotViews[slot.id]?.root ?: binding.topBar
+                    val anchor = penSlotViews[slot.id]?.root ?: binding.sideRail
                     selectPenSlot(slot, anchor)
                     showQuickTopBarBadge("Pen")
                 } else {
@@ -682,7 +680,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     ?.let { prevId -> slots.firstOrNull { it.id == prevId } }
                     ?: slots.firstOrNull { it.id != activePenSlotId }
                 if (target != null) {
-                    val anchor = penSlotViews[target.id]?.root ?: binding.topBar
+                    val anchor = penSlotViews[target.id]?.root ?: binding.sideRail
                     selectPenSlot(target, anchor)
                     showQuickTopBarBadge(getString(ShapeType.find(target.shapeType).textResId))
                 }
@@ -999,6 +997,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
 
         binding.btnBack.setOnClickListener { finish() }
+        binding.txtVerticalNotebookTitle.setOnClickListener { showRenameCurrentNotebookDialog() }
         binding.btnNotebooksSidebar.setOnClickListener {
             if (sidebarOpen) {
                 closeNotebooksSidebar(resumeDrawing = true)
@@ -1346,10 +1345,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             "Edit Pen Style & Width...",
             "Duplicate This Pen Slot",
         )
-        if (idx > 0) options += "Move Left"
-        if (idx >= 0 && idx < toolbarConfig.penSlots.lastIndex) options += "Move Right"
-        if (toolbarConfig.penSlots.size > 1) options += "Remove from Top Bar"
-        options += "Customize Top Bar..."
+        if (idx > 0) options += "Move Up"
+        if (idx >= 0 && idx < toolbarConfig.penSlots.lastIndex) options += "Move Down"
+        if (toolbarConfig.penSlots.size > 1) options += "Remove from Side Rail"
+        options += "Customize Side Rail..."
 
         showDialogPausingRawDrawing(
             AlertDialog.Builder(this)
@@ -1380,17 +1379,17 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                                 Toast.makeText(this, "Maximum ${ToolbarConfig.MAX_PEN_SLOTS} pen slots reached", Toast.LENGTH_SHORT).show()
                             }
                         }
-                        "Move Left" -> {
+                        "Move Up" -> {
                             toolbarConfig = toolbarConfig.movePenSlot(slot.id, -1)
                             saveUserPrefs()
                             rebuildPenSlotsUi()
                         }
-                        "Move Right" -> {
+                        "Move Down" -> {
                             toolbarConfig = toolbarConfig.movePenSlot(slot.id, 1)
                             saveUserPrefs()
                             rebuildPenSlotsUi()
                         }
-                        "Remove from Top Bar" -> {
+                        "Remove from Side Rail" -> {
                             toolbarConfig = toolbarConfig.removePenSlot(slot.id)
                             val active = toolbarConfig.findSlot(activePenSlotId)
                             activePenSlotId = active.id
@@ -1399,7 +1398,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                             rebuildPenSlotsUi()
                             runOnPenThread { it.applyErasePenParams() }
                         }
-                        "Customize Top Bar..." -> showCustomizeTopBarDialog()
+                        "Customize Side Rail..." -> showCustomizeTopBarDialog()
                     }
                 }
                 .setNegativeButton("Cancel", null),
@@ -1410,12 +1409,12 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val options = arrayOf(
             "+ Add Pen Slot (Allows Multiple of Same Type)...",
             "Manage / Reorder / Remove Pens (${toolbarConfig.penSlots.size})...",
-            "Show / Hide Top Bar Buttons...",
-            "Reset Top Bar to Default",
+            "Show / Hide Side Rail Buttons...",
+            "Reset Side Rail to Default",
         )
         showDialogPausingRawDrawing(
             AlertDialog.Builder(this)
-                .setTitle("Customize Top Bar")
+                .setTitle("Customize Side Rail")
                 .setItems(options) { _, which ->
                     when (which) {
                         0 -> showAddPenSlotDialog()
@@ -1430,7 +1429,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                             saveUserPrefs()
                             rebuildPenSlotsUi()
                             runOnPenThread { it.applyErasePenParams() }
-                            Toast.makeText(this, "Top Bar reset to default", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Side Rail reset to default", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -1447,7 +1446,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val labels = types.map { getString(it.textResId) }.toTypedArray()
         showDialogPausingRawDrawing(
             AlertDialog.Builder(this)
-                .setTitle("Add Pen to Top Bar")
+                .setTitle("Add Pen to Side Rail")
                 .setItems(labels) { _, which ->
                     val chosen = types[which]
                     val (updated, created) = toolbarConfig.addPenSlot(chosen.value)
@@ -1473,7 +1472,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }.toTypedArray()
         showDialogPausingRawDrawing(
             AlertDialog.Builder(this)
-                .setTitle("Top Bar Pen Slots (Tap to Edit or Remove)")
+                .setTitle("Side Rail Pen Slots (Tap to Edit or Remove)")
                 .setItems(labels) { _, which ->
                     val slot = slots[which]
                     val anchor = penSlotViews[slot.id]?.root ?: binding.btnCustomizeToolbar
@@ -1503,7 +1502,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         )
         showDialogPausingRawDrawing(
             AlertDialog.Builder(this)
-                .setTitle("Top Bar Utility Buttons")
+                .setTitle("Side Rail Utility Buttons")
                 .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                     checked[which] = isChecked
                 }
@@ -1523,19 +1522,103 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         )
     }
 
+    private fun computePhysicalDisplaySizePx(): Pair<Int, Int> {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val b = windowManager.currentWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val dm = applicationContext.resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    /**
+     * Option 4: Exact ISO 216 A4 Page (1754x2480 on Go 10.3) + fixed physical-width vertical Side Rail.
+     * Width is derived from physical display pixels so UI Scale and Zen Fullscreen NEVER resize or shift the page!
+     */
+    private fun applySideRailLayout(reattachSurface: Boolean) {
+        val (physW, physH) = computePhysicalDisplaySizePx()
+        val metrics = A4RailGeometry.computeMetrics(physW, physH)
+        val railLp = (binding.sideRail.layoutParams as? LinearLayout.LayoutParams)
+            ?: LinearLayout.LayoutParams(metrics.railWidthPx, LinearLayout.LayoutParams.MATCH_PARENT)
+        if (railLp.width != metrics.railWidthPx) {
+            railLp.width = metrics.railWidthPx
+            binding.sideRail.layoutParams = railLp
+        }
+
+        val targetIndex = if (sideRailOnRight) 1 else 0
+        if (binding.editorRoot.indexOfChild(binding.sideRail) != targetIndex) {
+            binding.editorRoot.removeView(binding.sideRail)
+            binding.editorRoot.addView(binding.sideRail, targetIndex)
+        }
+
+        binding.sideRailDividerLeft.visibility = if (sideRailOnRight) View.VISIBLE else View.GONE
+        binding.sideRailDividerRight.visibility = if (sideRailOnRight) View.GONE else View.VISIBLE
+
+        (binding.topStatusCluster.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val targetGravity = Gravity.TOP or if (sideRailOnRight) Gravity.START else Gravity.END
+            if (lp.gravity != targetGravity) {
+                lp.gravity = targetGravity
+                binding.topStatusCluster.layoutParams = lp
+            }
+        }
+        (binding.btnExitZen.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val targetGravity = Gravity.TOP or if (sideRailOnRight) Gravity.END else Gravity.START
+            if (lp.gravity != targetGravity) {
+                lp.gravity = targetGravity
+                binding.btnExitZen.layoutParams = lp
+            }
+        }
+
+        if (reattachSurface) {
+            binding.surfaceView.post {
+                syncFloatingOverlayPositions()
+                requestAttachNoteView()
+                refreshTopBarOnEink()
+            }
+        }
+    }
+
+    private fun showRenameCurrentNotebookDialog() {
+        val nb = notebook ?: return
+        val input = EditText(this).apply {
+            setText(nb.title)
+            setSelection(nb.title.length)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setSingleLine(true)
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val container = FrameLayout(this).apply {
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Rename Notebook")
+                .setView(container)
+                .setPositiveButton("Save") { _, _ ->
+                    val newTitle = input.text.toString().trim()
+                    if (newTitle.isNotEmpty() && newTitle != nb.title) {
+                        repository.renameNotebook(nb.id, newTitle)
+                        notebook = nb.copy(title = newTitle)
+                        syncPageHeaderUi()
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
     private fun getTopDockBottomPx(): Int {
-        if (zenFullscreen || binding.topBar.visibility != View.VISIBLE) return 0
-        return binding.topBar.height.takeIf { it > 0 }
-            ?: (56 * resources.displayMetrics.density).toInt()
+        // Side Rail sits alongside the A4 page (never overlaps the top of the sheet).
+        return 0
     }
 
     private fun syncFloatingOverlayPositions() {
         val dp = resources.displayMetrics.density
-        val dockBottom = getTopDockBottomPx()
         val splitVisible = binding.splitTopPane.visibility == View.VISIBLE
         (binding.splitTopPane.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.topMargin != dockBottom) {
-                lp.topMargin = dockBottom
+            if (lp.topMargin != 0) {
+                lp.topMargin = 0
                 binding.splitTopPane.layoutParams = lp
             }
         }
@@ -1544,7 +1627,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         } else {
             0
         }
-        val actionBarTop = dockBottom + splitStripH + (8 * dp).toInt()
+        val actionBarTop = splitStripH + (8 * dp).toInt()
         (binding.lassoActionBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
             if (lp.topMargin != actionBarTop) {
                 lp.topMargin = actionBarTop
@@ -1557,18 +1640,24 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 binding.studyTapeBar.layoutParams = lp
             }
         }
+        (binding.topStatusCluster.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.topMargin != actionBarTop) {
+                lp.topMargin = actionBarTop
+                binding.topStatusCluster.layoutParams = lp
+            }
+        }
     }
 
     private fun collectOverlayExcludeViews(): List<View> {
         val list = mutableListOf<View>()
-        if (!zenFullscreen && binding.topBar.visibility == View.VISIBLE) {
-            list += binding.topBar
-        }
         if (binding.splitTopPane.visibility == View.VISIBLE) {
             list += binding.splitTopPane
         }
         if (binding.studyTapeBar.visibility == View.VISIBLE) {
             list += binding.studyTapeBar
+        }
+        if (binding.btnZoomReset.visibility == View.VISIBLE) {
+            list += binding.btnZoomReset
         }
         if (zenFullscreen && binding.btnExitZen.visibility == View.VISIBLE) {
             list += binding.btnExitZen
@@ -1600,8 +1689,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun setZenFullscreen(enabled: Boolean) {
         if (zenFullscreen == enabled) return
         zenFullscreen = enabled
-        val barsVis = if (enabled) View.GONE else View.VISIBLE
-        binding.topBar.visibility = barsVis
+        // Keep Side Rail INVISIBLE (not GONE) so the exact ISO A4 SurfaceView (1754x2480) NEVER resizes or shifts!
+        binding.sideRail.visibility = if (enabled) View.INVISIBLE else View.VISIBLE
         binding.btnExitZen.visibility = if (enabled) View.VISIBLE else View.GONE
         syncFloatingOverlayPositions()
         FullscreenHelper.applyFullscreen(this)
@@ -1626,6 +1715,37 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         applyToolSwitch()
     }
 
+    private fun showPopupBesideSideRail(popup: BasePopup, anchor: View) {
+        val (screenW, screenH) = computePhysicalDisplaySizePx()
+        val gapPx = (10 * resources.displayMetrics.density).toInt()
+        val edgePadPx = (14 * resources.displayMetrics.density).toInt()
+
+        val desiredW = popup.width.takeIf { it > 0 }
+            ?: resources.getDimensionPixelSize(R.dimen.pen_popup_size)
+        val content = popup.contentView
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(desiredW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(screenH - edgePadPx * 2, View.MeasureSpec.AT_MOST),
+        )
+        val popW = content.measuredWidth.takeIf { it > 0 } ?: desiredW
+        val popH = content.measuredHeight.takeIf { it > 0 } ?: (420 * resources.displayMetrics.density).toInt()
+
+        val railLoc = IntArray(2)
+        binding.sideRail.getLocationInWindow(railLoc)
+        val anchorLoc = IntArray(2)
+        anchor.getLocationInWindow(anchorLoc)
+
+        val rawX = if (sideRailOnRight) {
+            railLoc[0] - popW - gapPx
+        } else {
+            railLoc[0] + binding.sideRail.width + gapPx
+        }
+        val x = rawX.coerceIn(edgePadPx, (screenW - popW - edgePadPx).coerceAtLeast(edgePadPx))
+        val anchorCenterY = anchorLoc[1] + anchor.height / 2
+        val y = (anchorCenterY - popH / 2).coerceIn(edgePadPx, (screenH - popH - edgePadPx).coerceAtLeast(edgePadPx))
+        popup.showAtLocation(binding.editorFrameRoot, Gravity.TOP or Gravity.START, x, y)
+    }
+
     private fun showPenSettingPopup(anchor: View) {
         val canDelete = toolbarConfig.penSlots.size > 1
         val popup = PenSettingPopup(this)
@@ -1643,7 +1763,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             .setOnDeletePen(canDelete) {
                 deleteActivePenSlot()
             }
-        popup.showAsDropDown(anchor, 0, 6, Gravity.NO_GRAVITY)
+        showPopupBesideSideRail(popup, anchor)
     }
 
     private fun deleteActivePenSlot() {
@@ -1657,7 +1777,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         saveUserPrefs()
         rebuildPenSlotsUi()
         applyToolSwitch()
-        Toast.makeText(this, "Pen removed from Top Bar", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Pen removed from Side Rail", Toast.LENGTH_SHORT).show()
     }
 
     private fun showEraseSettingPopup(anchor: View) {
@@ -1671,7 +1791,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     refreshScreen()
                 }
             }
-        popup.showAsDropDown(anchor, 0, 6, Gravity.NO_GRAVITY)
+        showPopupBesideSideRail(popup, anchor)
     }
 
     // ---- Unified Hardware-Speed Lasso Mode (Strokes + Images: Move, Resize, Crop, Recolor, Duplicate, Copy/Paste, Delete) ----
@@ -2597,13 +2717,24 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun loadContinuousNotebookIntoCanvas(scrollToPageIdx: Int, onLoadedMainThread: (() -> Unit)?) {
         val nb = notebook ?: return
-        val pagesSnapshot = pages.toList()
-        if (pagesSnapshot.isEmpty()) return
+        autoAppendInFlight = false
+        val initialSnapshot = pages.toList()
+        if (initialSnapshot.isEmpty()) return
         val a4H = surfaceView.height.takeIf { it > 0 }
             ?: fullScreenCanvasHeightPx.takeIf { it > 0 }
             ?: 2480
         val pdfPath = nb.pdfPath
         ioExecutor.execute {
+            val pagesSnapshot = initialSnapshot.toMutableList()
+            var appendedPage: PageRecord? = null
+            // Ensure non-PDF Continuous A4 notebooks always have >= 2 pages so users can
+            // scroll smoothly down past Page 1 immediately without hitting minOy = 0.
+            if (!nb.isPdfNotebook && pagesSnapshot.size == 1) {
+                val tpl = pagesSnapshot.last().template
+                val extra = repository.addPage(nb.id, tpl)
+                pagesSnapshot += extra
+                appendedPage = extra
+            }
             val metas = ArrayList<PenManager.ContinuousPageMeta>(pagesSnapshot.size)
             val allVirtualShapes = ArrayList<com.inkcraft.onyx.pen.shape.Shape>()
             val allVirtualImages = ArrayList<PageImage>()
@@ -2640,6 +2771,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                 }
                 .subscribe({
                     mainHandler.post {
+                        if (appendedPage != null && pages.none { it.id == appendedPage.id }) {
+                            pages += appendedPage
+                        }
                         currentPageIdx = clampedIdx
                         currentPageImages = allVirtualImages.toMutableList()
                         currentPageTapes = allVirtualTapes.toMutableList()
@@ -2682,19 +2816,43 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
 
     private fun autoAppendContinuousA4Page() {
         val nb = notebook ?: return
-        if (!nb.isContinuousScroll || nb.isPdfNotebook) return
+        if (!nb.isContinuousScroll || nb.isPdfNotebook || autoAppendInFlight) return
+        autoAppendInFlight = true
         val template = pages.lastOrNull()?.template ?: nb.defaultTemplate
         ioExecutor.execute {
             val created = repository.addPage(nb.id, template)
             mainHandler.post {
-                if (notebook?.id != nb.id || !isContinuousNotebook) return@post
+                if (notebook?.id != nb.id || !isContinuousNotebook) {
+                    autoAppendInFlight = false
+                    return@post
+                }
                 val newIdx = pages.size
                 pages += created
                 val meta = PenManager.ContinuousPageMeta(created.id, newIdx, created.template, nb.pdfPath, created.pdfPageIndex)
                 syncPageHeaderUi()
-                runOnPenThread { pm ->
-                    pm.appendContinuousPageMeta(meta)
-                }
+                penManager.createObservable()
+                    .map { pm ->
+                        pm.appendContinuousPageMeta(meta)
+                        pm
+                    }
+                    .subscribe({
+                        mainHandler.post {
+                            autoAppendInFlight = false
+                            if (studyTapeMode) {
+                                armStudyTapeDash()
+                            } else if (!lassoMode && !viewportGestureActive && isWindowClearForRawInput()) {
+                                resumeAfterToolSwitch()
+                            }
+                        }
+                    }, {
+                        it.printStackTrace()
+                        mainHandler.post {
+                            autoAppendInFlight = false
+                            if (!lassoMode && !studyTapeMode && !viewportGestureActive && isWindowClearForRawInput()) {
+                                resumeAfterToolSwitch()
+                            }
+                        }
+                    })
             }
         }
     }
@@ -3234,6 +3392,23 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             EditorialSheetHelper.styleTogglePill(sheetBinding.btnTogglePenProximity, showPenProximityIndicator)
             EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
         }
+
+        // Side Rail Position (Left / Right)
+        fun syncSideRailSegments() {
+            EditorialSheetHelper.styleSegment(sheetBinding.segRailLeft, !sideRailOnRight)
+            EditorialSheetHelper.styleSegment(sheetBinding.segRailRight, sideRailOnRight)
+        }
+        fun applyRailSide(onRight: Boolean) {
+            if (sideRailOnRight == onRight) return
+            sideRailOnRight = onRight
+            saveUserPrefs()
+            syncSideRailSegments()
+            applySideRailLayout(reattachSurface = true)
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+        }
+        sheetBinding.segRailLeft.setOnClickListener { applyRailSide(false) }
+        sheetBinding.segRailRight.setOnClickListener { applyRailSide(true) }
+        syncSideRailSegments()
 
         // UI Scale Segmented Picker
         val currentUiScale = AppUiPrefs.getUiScale(this)
@@ -4151,8 +4326,9 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun syncPageHeaderUi() {
         val total = pages.size.coerceAtLeast(1)
         val current = (currentPageIdx + 1).coerceIn(1, total)
-        binding.txtPageIndicator.text = if (isContinuousNotebook) "$current / $total ∞" else "$current / $total"
+        binding.txtPageIndicator.text = if (isContinuousNotebook) "$current/$total∞" else "$current/$total"
         notebook?.let { nb ->
+            binding.txtVerticalNotebookTitle.title = nb.title
             OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, total)
         }
         refreshTopBarOnEink()
@@ -4171,6 +4347,12 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             binding.btnZoomReset.text = nextLabel
         } else {
             binding.btnZoomReset.visibility = View.GONE
+        }
+        if (!viewportGestureActive && !lassoMode) {
+            binding.surfaceViewRoot.post {
+                val excludes = collectOverlayExcludeViews()
+                runOnPenThread { pm -> pm.setExcludeRectViews(excludes) }
+            }
         }
         refreshTopBarOnEink()
     }
@@ -4205,7 +4387,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val erasing = penBundle.isErasing
         val black = ContextCompat.getColor(this, R.color.black)
         val white = ContextCompat.getColor(this, R.color.white)
-        val padH = (8 * resources.displayMetrics.density).toInt()
+        val padV = (3 * resources.displayMetrics.density).toInt()
 
         for (slot in toolbarConfig.penSlots) {
             val viewBinding = penSlotViews[slot.id] ?: continue
@@ -4213,8 +4395,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             viewBinding.slotRoot.setBackgroundResource(
                 if (selected) R.drawable.bg_island_active else android.R.color.transparent,
             )
-            // Preserve horizontal padding after setBackgroundResource so pill width never jumps
-            viewBinding.slotRoot.setPadding(padH, 0, padH, 0)
+            // Preserve vertical padding after setBackgroundResource so vertical rail slot height never jumps
+            viewBinding.slotRoot.setPadding(0, padV, 0, padV)
             viewBinding.slotIcon.setColorFilter(if (selected) white else black)
             viewBinding.slotWidth.setTextColor(if (selected) white else black)
             val barColor = when (slot.color) {
@@ -4232,9 +4414,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun refreshTopBarOnEink() {
-        binding.topBar.invalidate()
+        binding.sideRail.invalidate()
         binding.penSlotsContainer.invalidate()
-        runCatching { EpdController.invalidate(binding.topBar, UpdateMode.DU) }
+        binding.topStatusCluster.invalidate()
+        runCatching { EpdController.invalidate(binding.sideRail, UpdateMode.DU) }
+        runCatching { EpdController.invalidate(binding.topStatusCluster, UpdateMode.DU) }
     }
 
     private fun showAutoShapeSnappedBadge(kind: AutoShapeRecognizer.RecognizedKind) {
@@ -4373,18 +4557,24 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             penManager.createObservable()
                 .map { pm ->
                     pm.isActiveInputOnTopPane = liveShapeAdjustTopPane
-                    pm.commitSnappedShapeAndRefresh(finalShape, combinedBounds, true)
+                    pm.commitSnappedShapeAndRefresh(finalShape, combinedBounds, false)
                     pm
                 }
                 .subscribe({
                     mainHandler.post {
-                        runPostMotionDeghostCleanup()
+                        runPostMotionDeghostCleanup {
+                            if (studyTapeMode) {
+                                armStudyTapeDash()
+                            } else {
+                                resumeAfterToolSwitch()
+                            }
+                        }
                     }
                 }, {
                     it.printStackTrace()
                     mainHandler.post {
                         runCatching { EpdController.clearTransientUpdate(true) }
-                        runOnPenThread { pm -> pm.setRawDrawingRenderEnabled(true) }
+                        resumeAfterToolSwitch()
                     }
                 })
         }
@@ -4398,10 +4588,20 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             if (recognized != null) {
                 val roughBounds = ShapeUtils.getBoundingRect(pagePoints)
                 val snappedShape = ShapeUtils.createShape(penBundle, currentShapeType, recognized.second)
-                runOnPenThread { pm ->
-                    pm.commitSnappedShapeAndRefresh(snappedShape, roughBounds, true)
-                }
-                mainHandler.post { showAutoShapeSnappedBadge(recognized.first) }
+                penManager.createObservable()
+                    .map { pm ->
+                        pm.commitSnappedShapeAndRefresh(snappedShape, roughBounds, false)
+                        pm
+                    }
+                    .subscribe({
+                        mainHandler.post {
+                            showAutoShapeSnappedBadge(recognized.first)
+                            resumeAfterToolSwitch()
+                        }
+                    }, {
+                        it.printStackTrace()
+                        mainHandler.post { resumeAfterToolSwitch() }
+                    })
                 return
             }
         }
@@ -4633,6 +4833,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         private const val KEY_SCRIBBLE_TO_ERASE = "scribble_to_erase_enabled"
         private const val KEY_SHOW_PEN_PROXIMITY = "show_pen_proximity_indicator"
         private const val KEY_FULL_REFRESH_AFTER_MOTION = "full_refresh_after_motion"
+        private const val KEY_SIDE_RAIL_ON_RIGHT = "side_rail_on_right"
         private const val KEY_SIDE_BUTTON_DOUBLE_CLICK = "side_button_double_click_action"
         private const val KEY_TOOLBAR_CONFIG = "toolbar_config"
         private const val KEY_ACTIVE_PEN_SLOT = "active_pen_slot"

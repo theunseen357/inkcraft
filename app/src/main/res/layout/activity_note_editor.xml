@@ -6,157 +6,142 @@
     android:layout_height="match_parent"
     android:background="@color/white">
 
-    <FrameLayout
+    <!-- Option 4: Exact ISO 216 A4 Page (1754x2480 on Go 10.3) + Dedicated Physical-Width Vertical Side Rail (106px) -->
+    <LinearLayout
         android:id="@+id/editor_root"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="@color/white">
+        android:background="@color/white"
+        android:baselineAligned="false"
+        android:orientation="horizontal">
 
-    <!-- Design 8: Floating Islands Top Dock (floats over full-screen paper so UI Scale & Zen NEVER shift or crop the page/grid!) -->
-    <LinearLayout
-        android:id="@+id/top_bar"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_gravity="top"
-        android:background="@android:color/transparent"
-        android:clickable="true"
-        android:elevation="6dp"
-        android:focusable="true"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingHorizontal="10dp"
-        android:paddingTop="6dp"
-        android:paddingBottom="4dp">
-
-        <!-- Island 1 (Left): Back + Open Notebooks Sidebar + Undo / Redo -->
+        <!-- Sleek Vertical Side Rail (width set dynamically in physical px from A4RailGeometry; UI Scale & Zen NEVER move the A4 sheet!) -->
         <LinearLayout
-            android:id="@+id/island_left"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:background="@drawable/bg_island"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="6dp"
-            android:paddingEnd="8dp"
-            android:paddingBottom="2dp">
+            android:id="@+id/side_rail"
+            android:layout_width="56dp"
+            android:layout_height="match_parent"
+            android:background="@color/white"
+            android:clickable="true"
+            android:focusable="true"
+            android:orientation="horizontal">
 
-            <ImageButton
-                android:id="@+id/btn_back"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Back to Library"
-                android:padding="4dp"
-                android:src="@drawable/ic_arrow_back"
-                app:tint="@color/black" />
-
-            <!-- Open Parallel Notebooks & Folders Sidebar Button -->
-            <FrameLayout
-                android:id="@+id/btn_notebooks_sidebar"
-                android:layout_width="34dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Open Notebooks &amp; Folders">
-
-                <ImageView
-                    android:layout_width="19dp"
-                    android:layout_height="19dp"
-                    android:layout_gravity="center"
-                    android:src="@drawable/ic_sidebar_books"
-                    app:tint="@color/black" />
-
-                <TextView
-                    android:id="@+id/txt_open_tabs_badge"
-                    android:layout_width="15dp"
-                    android:layout_height="15dp"
-                    android:layout_gravity="top|end"
-                    android:layout_marginTop="1dp"
-                    android:layout_marginEnd="1dp"
-                    android:background="@drawable/bg_island_active"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:text="2"
-                    android:textColor="@color/white"
-                    android:textSize="9sp"
-                    android:textStyle="bold"
-                    android:visibility="gone" />
-            </FrameLayout>
-
+            <!-- Crisp 1.5dp border on Left edge (shown when Side Rail is docked on the Right) -->
             <View
-                android:id="@+id/divider_undo"
-                android:layout_width="1dp"
-                android:layout_height="18dp"
-                android:layout_marginHorizontal="3dp"
-                android:background="#FFD0D0D0" />
-
-            <ImageButton
-                android:id="@+id/btn_undo"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Undo"
-                android:padding="4dp"
-                android:src="@drawable/ic_undo"
-                app:tint="@color/black" />
-
-            <ImageButton
-                android:id="@+id/btn_redo"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Redo"
-                android:padding="4dp"
-                android:src="@drawable/ic_redo"
-                app:tint="@color/black" />
-        </LinearLayout>
-
-        <!-- Island 2 (Center): Centered, Scroll-Safe Pen Dock + Eraser + Lasso + Image + Snip -->
-        <FrameLayout
-            android:layout_width="0dp"
-            android:layout_height="44dp"
-            android:layout_marginHorizontal="8dp"
-            android:layout_weight="1">
+                android:id="@+id/side_rail_divider_left"
+                android:layout_width="1.5dp"
+                android:layout_height="match_parent"
+                android:background="@color/black"
+                android:visibility="gone" />
 
             <LinearLayout
-                android:id="@+id/island_center"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_gravity="center"
-                android:background="@drawable/bg_island"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="8dp"
-                android:paddingEnd="10dp"
-                android:paddingBottom="2dp">
+                android:id="@+id/side_rail_content"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:paddingVertical="6dp">
 
-                <HorizontalScrollView
-                    android:layout_width="wrap_content"
-                    android:layout_height="match_parent"
+                <!-- Top Navigation: Back + Parallel Notebooks Sidebar -->
+                <ImageButton
+                    android:id="@+id/btn_back"
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Back to Library"
+                    android:padding="6dp"
+                    android:src="@drawable/ic_arrow_back"
+                    app:tint="@color/black" />
+
+                <FrameLayout
+                    android:id="@+id/btn_notebooks_sidebar"
+                    android:layout_width="match_parent"
+                    android:layout_height="34dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Open Notebooks &amp; Folders">
+
+                    <ImageView
+                        android:layout_width="19dp"
+                        android:layout_height="19dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_sidebar_books"
+                        app:tint="@color/black" />
+
+                    <TextView
+                        android:id="@+id/txt_open_tabs_badge"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:layout_gravity="top|end"
+                        android:layout_marginTop="2dp"
+                        android:layout_marginEnd="3dp"
+                        android:background="@drawable/bg_island_active"
+                        android:gravity="center"
+                        android:includeFontPadding="false"
+                        android:text="2"
+                        android:textColor="@color/white"
+                        android:textSize="8sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <View
+                    android:layout_width="24dp"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="#FFD0D0D0" />
+
+                <!-- Rotated -90° Book-Spine Notebook Title (tap to rename) -->
+                <com.inkcraft.onyx.ui.VerticalTitleView
+                    android:id="@+id/txt_vertical_notebook_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="136dp"
+                    android:background="@android:color/transparent"
+                    android:clickable="true"
+                    android:contentDescription="Notebook Title"
+                    android:focusable="true"
+                    android:paddingHorizontal="2dp"
+                    android:paddingVertical="6dp" />
+
+                <View
+                    android:layout_width="24dp"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="#FFD0D0D0" />
+
+                <!-- Middle Scroll-Safe Tool Zone: Pen Slots + Eraser + Lasso + Study Tape + Image + Snip + Undo/Redo -->
+                <ScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1"
                     android:overScrollMode="never"
                     android:scrollbars="none">
 
                     <LinearLayout
-                        android:layout_width="wrap_content"
-                        android:layout_height="match_parent"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical"
+                        android:paddingVertical="2dp">
 
                         <!-- Dynamically populated from ToolbarConfig.penSlots -->
                         <LinearLayout
                             android:id="@+id/pen_slots_container"
-                            android:layout_width="wrap_content"
-                            android:layout_height="match_parent"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal" />
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_horizontal"
+                            android:orientation="vertical" />
 
-                        <!-- Add Pen / Customize Dock (+) -->
+                        <!-- Add Pen / Customize Side Rail (+) -->
                         <FrameLayout
                             android:id="@+id/btn_customize_toolbar"
-                            android:layout_width="28dp"
-                            android:layout_height="30dp"
-                            android:layout_marginEnd="4dp"
+                            android:layout_width="match_parent"
+                            android:layout_height="28dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginTop="1dp"
                             android:background="@android:color/transparent"
-                            android:contentDescription="Customize Top Bar">
+                            android:contentDescription="Customize Side Rail">
 
                             <ImageView
                                 android:layout_width="16dp"
@@ -167,17 +152,18 @@
                         </FrameLayout>
 
                         <View
-                            android:layout_width="1dp"
-                            android:layout_height="18dp"
-                            android:layout_marginEnd="5dp"
+                            android:layout_width="24dp"
+                            android:layout_height="1dp"
+                            android:layout_marginVertical="4dp"
                             android:background="#FFD0D0D0" />
 
                         <!-- Eraser -->
                         <FrameLayout
                             android:id="@+id/tool_eraser"
-                            android:layout_width="34dp"
-                            android:layout_height="32dp"
-                            android:layout_marginEnd="3dp"
+                            android:layout_width="match_parent"
+                            android:layout_height="34dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginVertical="1.5dp"
                             android:background="@android:color/transparent"
                             android:contentDescription="Eraser">
 
@@ -193,9 +179,10 @@
                         <!-- Lasso Selection -->
                         <FrameLayout
                             android:id="@+id/tool_lasso"
-                            android:layout_width="34dp"
-                            android:layout_height="32dp"
-                            android:layout_marginEnd="3dp"
+                            android:layout_width="match_parent"
+                            android:layout_height="34dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginVertical="1.5dp"
                             android:background="@android:color/transparent"
                             android:contentDescription="Lasso Select">
 
@@ -211,9 +198,10 @@
                         <!-- Study Tape (Active-Recall Masking Strips) -->
                         <FrameLayout
                             android:id="@+id/tool_study_tape"
-                            android:layout_width="34dp"
-                            android:layout_height="32dp"
-                            android:layout_marginEnd="3dp"
+                            android:layout_width="match_parent"
+                            android:layout_height="34dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginVertical="1.5dp"
                             android:background="@android:color/transparent"
                             android:contentDescription="Study Tape">
 
@@ -229,15 +217,16 @@
                         <!-- Insert Image -->
                         <FrameLayout
                             android:id="@+id/btn_insert_image"
-                            android:layout_width="32dp"
+                            android:layout_width="match_parent"
                             android:layout_height="32dp"
-                            android:layout_marginEnd="2dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginVertical="1dp"
                             android:background="@android:color/transparent"
                             android:contentDescription="Insert Image">
 
                             <ImageView
-                                android:layout_width="19dp"
-                                android:layout_height="19dp"
+                                android:layout_width="18dp"
+                                android:layout_height="18dp"
                                 android:layout_gravity="center"
                                 android:src="@drawable/ic_image"
                                 app:tint="@color/black" />
@@ -246,639 +235,667 @@
                         <!-- Partial Screenshot / Snip -->
                         <FrameLayout
                             android:id="@+id/btn_pdf_snip"
-                            android:layout_width="32dp"
+                            android:layout_width="match_parent"
                             android:layout_height="32dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginVertical="1dp"
                             android:background="@android:color/transparent"
                             android:contentDescription="Snip Page or PDF">
 
                             <ImageView
-                                android:layout_width="19dp"
-                                android:layout_height="19dp"
+                                android:layout_width="18dp"
+                                android:layout_height="18dp"
                                 android:layout_gravity="center"
                                 android:src="@drawable/ic_crop"
                                 app:tint="@color/black" />
                         </FrameLayout>
 
+                        <View
+                            android:id="@+id/divider_undo"
+                            android:layout_width="24dp"
+                            android:layout_height="1dp"
+                            android:layout_marginVertical="4dp"
+                            android:background="#FFD0D0D0" />
+
+                        <ImageButton
+                            android:id="@+id/btn_undo"
+                            android:layout_width="match_parent"
+                            android:layout_height="32dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Undo"
+                            android:padding="5dp"
+                            android:src="@drawable/ic_undo"
+                            app:tint="@color/black" />
+
+                        <ImageButton
+                            android:id="@+id/btn_redo"
+                            android:layout_width="match_parent"
+                            android:layout_height="32dp"
+                            android:layout_marginHorizontal="3dp"
+                            android:background="@android:color/transparent"
+                            android:contentDescription="Redo"
+                            android:padding="5dp"
+                            android:src="@drawable/ic_redo"
+                            app:tint="@color/black" />
                     </LinearLayout>
-                </HorizontalScrollView>
-            </LinearLayout>
-        </FrameLayout>
+                </ScrollView>
 
-        <!-- Fixed-width zero-layout-pass Pen Proximity Indicator (NEVER shifts Top Bar or refreshes screen!) -->
-        <com.inkcraft.onyx.ui.PenProximityIndicatorView
-            android:id="@+id/txt_pen_proximity"
-            android:layout_width="76dp"
-            android:layout_height="28dp"
-            android:layout_marginEnd="5dp"
-            android:visibility="visible" />
+                <View
+                    android:layout_width="24dp"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="#FFD0D0D0" />
 
-        <TextView
-            android:id="@+id/txt_shape_snapped_badge"
-            android:layout_width="wrap_content"
-            android:layout_height="30dp"
-            android:layout_marginEnd="5dp"
-            android:background="@drawable/bg_island_active"
-            android:gravity="center"
-            android:paddingHorizontal="10dp"
-            android:text="Line ✓"
-            android:textColor="@color/white"
-            android:textSize="11sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/btn_zoom_reset"
-            android:layout_width="wrap_content"
-            android:layout_height="30dp"
-            android:layout_marginEnd="5dp"
-            android:background="@drawable/bg_island_active"
-            android:gravity="center"
-            android:paddingHorizontal="10dp"
-            android:text="150%"
-            android:textColor="@color/white"
-            android:textSize="11sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
-
-        <!-- Island 3 (Right): Page Counter + Palm + Refresh + Export + Settings + Zen -->
-        <LinearLayout
-            android:id="@+id/island_right"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:background="@drawable/bg_island"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="8dp"
-            android:paddingEnd="10dp"
-            android:paddingBottom="2dp">
-
-            <!-- Page Counter Pill (tap for Visual Page Manager) -->
-            <LinearLayout
-                android:id="@+id/btn_page_indicator_container"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:background="@drawable/bg_eink_subtle"
-                android:gravity="center"
-                android:orientation="horizontal"
-                android:paddingHorizontal="9dp">
-
-                <ImageView
-                    android:layout_width="13dp"
-                    android:layout_height="13dp"
-                    android:src="@drawable/ic_grid_view"
-                    app:tint="@color/black" />
-
-                <TextView
-                    android:id="@+id/txt_page_indicator"
-                    android:layout_width="wrap_content"
+                <!-- Bottom Fixed Controls: Page Counter + Insert Page + Palm + Refresh + Export + Settings + Zen -->
+                <LinearLayout
+                    android:id="@+id/btn_page_indicator_container"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="4dp"
-                    android:text="1 / 1"
-                    android:textColor="@color/black"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
+                    android:layout_marginHorizontal="3dp"
+                    android:layout_marginBottom="3dp"
+                    android:background="@drawable/bg_eink_subtle"
+                    android:gravity="center"
+                    android:minHeight="36dp"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="2dp"
+                    android:paddingVertical="4dp">
+
+                    <ImageView
+                        android:layout_width="12dp"
+                        android:layout_height="12dp"
+                        android:src="@drawable/ic_grid_view"
+                        app:tint="@color/black" />
+
+                    <TextView
+                        android:id="@+id/txt_page_indicator"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:includeFontPadding="false"
+                        android:maxLines="1"
+                        android:text="1/1"
+                        android:textColor="@color/black"
+                        android:textSize="9.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/btn_insert_page"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Insert Page Before or After"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_add_page"
+                    app:tint="@color/black" />
+
+                <FrameLayout
+                    android:id="@+id/btn_palm_lock"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Toggle Palm Lock">
+
+                    <ImageView
+                        android:id="@+id/icon_palm_lock"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_palm_off"
+                        app:tint="@color/black" />
+                </FrameLayout>
+
+                <ImageButton
+                    android:id="@+id/btn_refresh"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Full Refresh"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_refresh"
+                    app:tint="@color/black" />
+
+                <ImageButton
+                    android:id="@+id/btn_export"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Export PDF"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_export"
+                    app:tint="@color/black" />
+
+                <ImageButton
+                    android:id="@+id/btn_settings"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Settings"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_tune"
+                    app:tint="@color/black" />
+
+                <ImageButton
+                    android:id="@+id/btn_zen_fullscreen"
+                    android:layout_width="match_parent"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="3dp"
+                    android:background="@android:color/transparent"
+                    android:contentDescription="Hide Side Rail"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_fullscreen"
+                    app:tint="@color/black" />
             </LinearLayout>
 
-            <!-- Insert New Page Before / After Current -->
-            <ImageButton
-                android:id="@+id/btn_insert_page"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:layout_marginStart="3dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Insert Page Before or After"
-                android:padding="5dp"
-                android:src="@drawable/ic_add_page"
-                app:tint="@color/black" />
-
+            <!-- Crisp 1.5dp border on Right edge (shown when Side Rail is docked on the Left) -->
             <View
-                android:layout_width="1dp"
-                android:layout_height="18dp"
-                android:layout_marginHorizontal="5dp"
-                android:background="#FFD0D0D0" />
-
-            <!-- Palm Lock -->
-            <FrameLayout
-                android:id="@+id/btn_palm_lock"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
-                android:layout_marginEnd="1dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Toggle Palm Lock">
-
-                <ImageView
-                    android:id="@+id/icon_palm_lock"
-                    android:layout_width="18dp"
-                    android:layout_height="18dp"
-                    android:layout_gravity="center"
-                    android:src="@drawable/ic_palm_off"
-                    app:tint="@color/black" />
-            </FrameLayout>
-
-            <!-- Full E-Ink Refresh -->
-            <ImageButton
-                android:id="@+id/btn_refresh"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Full Refresh"
-                android:padding="5dp"
-                android:src="@drawable/ic_refresh"
-                app:tint="@color/black" />
-
-            <!-- Export PDF / PNG -->
-            <ImageButton
-                android:id="@+id/btn_export"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Export PDF"
-                android:padding="5dp"
-                android:src="@drawable/ic_export"
-                app:tint="@color/black" />
-
-            <!-- Paper Editorial Settings Sheet -->
-            <ImageButton
-                android:id="@+id/btn_settings"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Settings"
-                android:padding="5dp"
-                android:src="@drawable/ic_tune"
-                app:tint="@color/black" />
-
-            <!-- Zen Fullscreen -->
-            <ImageButton
-                android:id="@+id/btn_zen_fullscreen"
-                android:layout_width="30dp"
-                android:layout_height="32dp"
-                android:background="@android:color/transparent"
-                android:contentDescription="Hide Top Bar"
-                android:padding="5dp"
-                android:src="@drawable/ic_fullscreen"
-                app:tint="@color/black" />
+                android:id="@+id/side_rail_divider_right"
+                android:layout_width="1.5dp"
+                android:layout_height="match_parent"
+                android:background="@color/black"
+                android:visibility="visible" />
         </LinearLayout>
 
-    </LinearLayout>
-
-    <!-- Full-Screen Unobstructed Onyx SurfaceView Container (ALWAYS 100% physical screen — NEVER resized by UI Scale or Zen!) -->
-    <FrameLayout
-        android:id="@+id/surfaceView_root"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent">
-
-        <SurfaceView
-            android:id="@+id/surfaceView"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent" />
-
-        <!-- Hardware-composited clipped container for silky-smooth, zero-void 2-finger Zoom & Pan -->
+        <!-- Unobstructed Exact ISO A4 Onyx SurfaceView Container (1754x2480 on Go 10.3; 100% visible from line 1!) -->
         <FrameLayout
-            android:id="@+id/viewport_pan_clip"
-            android:layout_width="match_parent"
+            android:id="@+id/surfaceView_root"
+            android:layout_width="0dp"
             android:layout_height="match_parent"
-            android:layout_gravity="top|start"
-            android:background="@color/white"
-            android:clickable="false"
-            android:clipChildren="true"
-            android:clipToPadding="true"
-            android:focusable="false"
-            android:visibility="gone">
+            android:layout_weight="1">
 
-            <ImageView
-                android:id="@+id/viewport_pan_preview"
+            <SurfaceView
+                android:id="@+id/surfaceView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <!-- Hardware-composited clipped container for silky-smooth, zero-void 2-finger Zoom & Pan -->
+            <FrameLayout
+                android:id="@+id/viewport_pan_clip"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:layout_gravity="top|start"
+                android:background="@color/white"
                 android:clickable="false"
-                android:contentDescription="Zoom and pan preview"
+                android:clipChildren="true"
+                android:clipToPadding="true"
                 android:focusable="false"
-                android:scaleType="fitXY" />
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/viewport_pan_preview"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_gravity="top|start"
+                    android:clickable="false"
+                    android:contentDescription="Zoom and pan preview"
+                    android:focusable="false"
+                    android:scaleType="fitXY" />
+            </FrameLayout>
+
+            <!-- Hardware-composited live preview for Hold-to-Snap interactive shape resizing & H/V dashed guides -->
+            <com.inkcraft.onyx.ui.InteractiveShapeOverlayView
+                android:id="@+id/interactive_shape_overlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:clickable="false"
+                android:focusable="false"
+                android:visibility="gone" />
+
+            <!-- Compact 50/50 Split Screen Top Notebook Control Strip (sits flush at y=0; zero Top Bar overlap!) -->
+            <LinearLayout
+                android:id="@+id/split_top_pane"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top"
+                android:background="@color/eink_subtle"
+                android:clickable="true"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="36dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
+
+                    <TextView
+                        android:id="@+id/txt_split_title"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Top Notebook"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <!-- Top Notebook Page Controls -->
+                    <ImageButton
+                        android:id="@+id/btn_split_prev"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:background="@android:color/transparent"
+                        android:contentDescription="Previous Page"
+                        android:padding="4dp"
+                        android:src="@drawable/ic_chevron_left"
+                        app:tint="@color/black" />
+
+                    <TextView
+                        android:id="@+id/txt_split_page"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="8dp"
+                        android:text="1 / 1"
+                        android:textColor="@color/black"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <ImageButton
+                        android:id="@+id/btn_split_next"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@android:color/transparent"
+                        android:contentDescription="Next Page"
+                        android:padding="4dp"
+                        android:src="@drawable/ic_chevron_right"
+                        app:tint="@color/black" />
+
+                    <!-- Snip from Top Notebook straight into Bottom Notebook -->
+                    <TextView
+                        android:id="@+id/btn_split_snip"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="Snip ↓"
+                        android:textColor="@color/black"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <!-- Swap Top <-> Bottom Notebooks -->
+                    <TextView
+                        android:id="@+id/btn_split_swap"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_island_active"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="⇅ Swap"
+                        android:textColor="@color/white"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <!-- Close Split Screen -->
+                    <ImageButton
+                        android:id="@+id/btn_split_close"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:contentDescription="Close Split Screen"
+                        android:padding="5dp"
+                        android:src="@drawable/ic_close"
+                        app:tint="@color/black" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/black" />
+            </LinearLayout>
+
+            <!-- Compact Corner Status Badges (Pen Proximity, Auto-Shape Badge, Zoom Reset Pill) -->
+            <LinearLayout
+                android:id="@+id/top_status_cluster"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|end"
+                android:layout_margin="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <com.inkcraft.onyx.ui.PenProximityIndicatorView
+                    android:id="@+id/txt_pen_proximity"
+                    android:layout_width="76dp"
+                    android:layout_height="28dp"
+                    android:layout_marginEnd="5dp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/txt_shape_snapped_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:layout_marginEnd="5dp"
+                    android:background="@drawable/bg_island_active"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Line ✓"
+                    android:textColor="@color/white"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/btn_zoom_reset"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_island_active"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="150%"
+                    android:textColor="@color/white"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- Interactive Lasso Selection & Image Move/Resize/Crop Overlay -->
+            <com.inkcraft.onyx.ui.LassoOverlayView
+                android:id="@+id/lasso_overlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+
+            <!-- Hardware-composited floating layer for silky-smooth 60Hz Lasso drag & resize (touch pass-through) -->
+            <ImageView
+                android:id="@+id/lasso_drag_ghost"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|start"
+                android:clickable="false"
+                android:contentDescription="Dragging selection"
+                android:focusable="false"
+                android:scaleType="fitXY"
+                android:visibility="gone" />
+
+            <!-- Floating Lasso Action Island -->
+            <HorizontalScrollView
+                android:id="@+id/lasso_action_bar"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginHorizontal="14dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_island_card"
+                android:overScrollMode="never"
+                android:paddingHorizontal="2dp"
+                android:paddingBottom="2dp"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp">
+
+                    <TextView
+                        android:id="@+id/btn_lasso_crop"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Crop"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_rotate_90"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="↻ 90°"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_flip_h"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="⇄ Flip H"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_flip_v"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="9dp"
+                        android:text="⇅ Flip V"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_cut"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Cut"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_copy"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Copy"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_paste"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Paste"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_duplicate"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Duplicate"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_delete"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Delete"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btn_lasso_done"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:background="@drawable/bg_island_active"
+                        android:gravity="center"
+                        android:paddingHorizontal="12dp"
+                        android:text="Done"
+                        android:textColor="@color/white"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </HorizontalScrollView>
+
+            <!-- Floating Study Tape Action Island (Active-Recall Masking Strips) -->
+            <HorizontalScrollView
+                android:id="@+id/study_tape_bar"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginHorizontal="14dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_island_card"
+                android:overScrollMode="never"
+                android:paddingHorizontal="2dp"
+                android:paddingBottom="2dp"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp">
+
+                    <TextView
+                        android:id="@+id/btn_tape_hide_all"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Hide All"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btn_tape_reveal_all"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Reveal All"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btn_tape_delete_mode"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Tap to Delete"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btn_tape_clear_page"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_editorial_pill_btn"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="Clear"
+                        android:textColor="@color/black"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btn_tape_done"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:background="@drawable/bg_island_active"
+                        android:gravity="center"
+                        android:paddingHorizontal="12dp"
+                        android:text="Done"
+                        android:textColor="@color/white"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </HorizontalScrollView>
+
+            <!-- Floating Zen Exit Button (shown ONLY in Zen Fullscreen; excluded in TouchHelper) -->
+            <ImageButton
+                android:id="@+id/btn_exit_zen"
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:layout_gravity="top|start"
+                android:layout_margin="12dp"
+                android:background="@drawable/bg_island"
+                android:contentDescription="Show Side Rail"
+                android:paddingStart="9dp"
+                android:paddingTop="9dp"
+                android:paddingEnd="11dp"
+                android:paddingBottom="11dp"
+                android:src="@drawable/ic_fullscreen_exit"
+                android:visibility="gone"
+                app:tint="@color/black" />
+
         </FrameLayout>
 
-        <!-- Hardware-composited live preview for Hold-to-Snap interactive shape resizing & H/V dashed guides -->
-        <com.inkcraft.onyx.ui.InteractiveShapeOverlayView
-            android:id="@+id/interactive_shape_overlay"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:clickable="false"
-            android:focusable="false"
-            android:visibility="gone" />
-
-        <!-- Compact 50/50 Split Screen Top Notebook Control Strip (floats at top of surfaceView_root; excluded in TouchHelper so SurfaceView NEVER resizes!) -->
-        <LinearLayout
-            android:id="@+id/split_top_pane"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top"
-            android:background="@color/eink_subtle"
-            android:clickable="true"
-            android:focusable="true"
-            android:orientation="vertical"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="36dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingHorizontal="10dp">
-
-                <TextView
-                    android:id="@+id/txt_split_title"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:text="Top Notebook"
-                    android:textColor="@color/black"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <!-- Top Notebook Page Controls -->
-                <ImageButton
-                    android:id="@+id/btn_split_prev"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="Previous Page"
-                    android:padding="4dp"
-                    android:src="@drawable/ic_chevron_left"
-                    app:tint="@color/black" />
-
-                <TextView
-                    android:id="@+id/txt_split_page"
-                    android:layout_width="wrap_content"
-                    android:layout_height="26dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:gravity="center"
-                    android:paddingHorizontal="8dp"
-                    android:text="1 / 1"
-                    android:textColor="@color/black"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <ImageButton
-                    android:id="@+id/btn_split_next"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
-                    android:layout_marginEnd="8dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="Next Page"
-                    android:padding="4dp"
-                    android:src="@drawable/ic_chevron_right"
-                    app:tint="@color/black" />
-
-                <!-- Snip from Top Notebook straight into Bottom Notebook -->
-                <TextView
-                    android:id="@+id/btn_split_snip"
-                    android:layout_width="wrap_content"
-                    android:layout_height="26dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:gravity="center"
-                    android:paddingHorizontal="9dp"
-                    android:text="Snip ↓"
-                    android:textColor="@color/black"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <!-- Swap Top <-> Bottom Notebooks -->
-                <TextView
-                    android:id="@+id/btn_split_swap"
-                    android:layout_width="wrap_content"
-                    android:layout_height="26dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_island_active"
-                    android:gravity="center"
-                    android:paddingHorizontal="9dp"
-                    android:text="⇅ Swap"
-                    android:textColor="@color/white"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <!-- Close Split Screen -->
-                <ImageButton
-                    android:id="@+id/btn_split_close"
-                    android:layout_width="28dp"
-                    android:layout_height="28dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:contentDescription="Close Split Screen"
-                    android:padding="5dp"
-                    android:src="@drawable/ic_close"
-                    app:tint="@color/black" />
-            </LinearLayout>
-
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:background="@color/black" />
-        </LinearLayout>
-
-        <!-- Interactive Lasso Selection & Image Move/Resize/Crop Overlay -->
-        <com.inkcraft.onyx.ui.LassoOverlayView
-            android:id="@+id/lasso_overlay"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:visibility="gone" />
-
-        <!-- Hardware-composited floating layer for silky-smooth 60Hz Lasso drag & resize (touch pass-through) -->
-        <ImageView
-            android:id="@+id/lasso_drag_ghost"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top|start"
-            android:clickable="false"
-            android:contentDescription="Dragging selection"
-            android:focusable="false"
-            android:scaleType="fitXY"
-            android:visibility="gone" />
-
-        <!-- Floating Lasso Action Island (floats inside surfaceView_root so SurfaceView NEVER changes size!) -->
-        <HorizontalScrollView
-            android:id="@+id/lasso_action_bar"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
-            android:layout_gravity="top|center_horizontal"
-            android:layout_marginHorizontal="14dp"
-            android:layout_marginTop="8dp"
-            android:background="@drawable/bg_island_card"
-            android:overScrollMode="never"
-            android:paddingHorizontal="2dp"
-            android:paddingBottom="2dp"
-            android:scrollbars="none"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp">
-
-            <!-- Crop Image -->
-            <TextView
-                android:id="@+id/btn_lasso_crop"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="Crop"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Rotate 90° Clockwise -->
-            <TextView
-                android:id="@+id/btn_lasso_rotate_90"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="↻ 90°"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Flip Horizontal -->
-            <TextView
-                android:id="@+id/btn_lasso_flip_h"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="9dp"
-                android:text="⇄ Flip H"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Flip Vertical -->
-            <TextView
-                android:id="@+id/btn_lasso_flip_v"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="9dp"
-                android:text="⇅ Flip V"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Cut to Clipboard -->
-            <TextView
-                android:id="@+id/btn_lasso_cut"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="Cut"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Real Copy to Clipboard -->
-            <TextView
-                android:id="@+id/btn_lasso_copy"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="Copy"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Paste from Clipboard -->
-            <TextView
-                android:id="@+id/btn_lasso_paste"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="Paste"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Duplicate in-place -->
-            <TextView
-                android:id="@+id/btn_lasso_duplicate"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="5dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="Duplicate"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Delete selection -->
-            <TextView
-                android:id="@+id/btn_lasso_delete"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_editorial_pill_btn"
-                android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="Delete"
-                android:textColor="@color/black"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-
-            <!-- Exit Lasso mode -->
-            <TextView
-                android:id="@+id/btn_lasso_done"
-                android:layout_width="wrap_content"
-                android:layout_height="30dp"
-                android:background="@drawable/bg_island_active"
-                android:gravity="center"
-                android:paddingHorizontal="12dp"
-                android:text="Done"
-                android:textColor="@color/white"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-            </LinearLayout>
-        </HorizontalScrollView>
-
-        <!-- Floating Study Tape Action Island (Active-Recall Masking Strips) -->
-        <HorizontalScrollView
-            android:id="@+id/study_tape_bar"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
-            android:layout_gravity="top|center_horizontal"
-            android:layout_marginHorizontal="14dp"
-            android:layout_marginTop="64dp"
-            android:background="@drawable/bg_island_card"
-            android:overScrollMode="never"
-            android:paddingHorizontal="2dp"
-            android:paddingBottom="2dp"
-            android:scrollbars="none"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp">
-
-                <TextView
-                    android:id="@+id/btn_tape_hide_all"
-                    android:layout_width="wrap_content"
-                    android:layout_height="30dp"
-                    android:layout_marginEnd="5dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:gravity="center"
-                    android:paddingHorizontal="10dp"
-                    android:text="Hide All"
-                    android:textColor="@color/black"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btn_tape_reveal_all"
-                    android:layout_width="wrap_content"
-                    android:layout_height="30dp"
-                    android:layout_marginEnd="5dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:gravity="center"
-                    android:paddingHorizontal="10dp"
-                    android:text="Reveal All"
-                    android:textColor="@color/black"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btn_tape_delete_mode"
-                    android:layout_width="wrap_content"
-                    android:layout_height="30dp"
-                    android:layout_marginEnd="5dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:gravity="center"
-                    android:paddingHorizontal="10dp"
-                    android:text="Tap to Delete"
-                    android:textColor="@color/black"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btn_tape_clear_page"
-                    android:layout_width="wrap_content"
-                    android:layout_height="30dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_editorial_pill_btn"
-                    android:gravity="center"
-                    android:paddingHorizontal="10dp"
-                    android:text="Clear"
-                    android:textColor="@color/black"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btn_tape_done"
-                    android:layout_width="wrap_content"
-                    android:layout_height="30dp"
-                    android:background="@drawable/bg_island_active"
-                    android:gravity="center"
-                    android:paddingHorizontal="12dp"
-                    android:text="Done"
-                    android:textColor="@color/white"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </HorizontalScrollView>
-
-        <!-- Floating Island Zen Exit Button (shown ONLY in Zen Fullscreen; excluded in TouchHelper) -->
-        <ImageButton
-            android:id="@+id/btn_exit_zen"
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:layout_gravity="top|end"
-            android:layout_margin="12dp"
-            android:background="@drawable/bg_island"
-            android:contentDescription="Show Top Bar"
-            android:paddingStart="9dp"
-            android:paddingTop="9dp"
-            android:paddingEnd="11dp"
-            android:paddingBottom="11dp"
-            android:src="@drawable/ic_fullscreen_exit"
-            android:visibility="gone"
-            app:tint="@color/black" />
-
-    </FrameLayout>
-
-    </FrameLayout>
+    </LinearLayout>
 
     <!-- Paper Editorial Left Sidebar Drawer (Parallel Open Notebooks + Library & Folders; zero SurfaceView resize!) -->
     <LinearLayout

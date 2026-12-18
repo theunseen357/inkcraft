@@ -455,7 +455,12 @@ public class PenManager {
         }
         setRawDrawingRenderEnabled(false);
         getRenderContext().eraseArgs = null;
-        if (dirty != null && getRenderContext().bitmap != null) {
+        if (!resumeRawRenderAfter) {
+            // Caller (e.g. Live Auto-Shape de-ghosting cleanup) will render a crisp Regal/GC frame
+            // and re-enable raw drawing ONLY AFTER SurfaceFlinger finishes compositing.
+            redrawAllShapesToBitmap();
+            renderToScreen();
+        } else if (dirty != null && getRenderContext().bitmap != null) {
             RectF screenRefresh = redrawDirtyRegionToBitmap(dirty);
             try {
                 if (screenRefresh != null) {
@@ -1134,7 +1139,10 @@ public class PenManager {
                 c.translate(0f, -originY);
 
                 for (int p = winStart; p <= winEnd; p++) {
-                    drawSingleContinuousA4Background(c, metas.get(p), p, metas.size(), fullW, a4H);
+                    drawSingleContinuousA4PageOnly(c, metas.get(p), p, fullW, a4H);
+                }
+                for (int p = Math.max(0, winStart - 1); p <= winEnd; p++) {
+                    drawContinuousPageBreakDivider(c, p, metas.size(), fullW, a4H);
                 }
                 List<PageImage> imgs = getPageImagesSnapshot();
                 if (!imgs.isEmpty()) {
@@ -1658,6 +1666,7 @@ public class PenManager {
 
     @WorkerThread
     public void appendContinuousPageMeta(@NonNull ContinuousPageMeta meta) {
+        boolean wasRenderEnabled = isRawDrawingRenderEnabled();
         synchronized (continuousPages) {
             continuousPages.add(meta);
         }
@@ -1665,11 +1674,15 @@ public class PenManager {
             setRawDrawingRenderEnabled(false);
             redrawAllShapesToBitmap();
             renderToScreen();
+            if (wasRenderEnabled) {
+                setRawDrawingRenderEnabled(true);
+            }
         }
     }
 
     @WorkerThread
     public void updateContinuousPageTemplate(int pageIndex, @NonNull PageTemplate template) {
+        boolean wasRenderEnabled = isRawDrawingRenderEnabled();
         synchronized (continuousPages) {
             if (pageIndex >= 0 && pageIndex < continuousPages.size()) {
                 continuousPages.get(pageIndex).template = template;
@@ -1678,6 +1691,9 @@ public class PenManager {
         setRawDrawingRenderEnabled(false);
         redrawAllShapesToBitmap();
         renderToScreen();
+        if (wasRenderEnabled) {
+            setRawDrawingRenderEnabled(true);
+        }
     }
 
     private void clearImageBitmapCache() {
@@ -1756,7 +1772,10 @@ public class PenManager {
                 int startIdx = Math.max(0, ContinuousPageMapper.pageIndexForVirtualY(visTop, a4H, metas.size()));
                 int endIdx = Math.min(metas.size() - 1, ContinuousPageMapper.pageIndexForVirtualY(visBottom, a4H, metas.size()));
                 for (int p = startIdx; p <= endIdx; p++) {
-                    drawSingleContinuousA4Background(canvas, metas.get(p), p, metas.size(), fullW, a4H);
+                    drawSingleContinuousA4PageOnly(canvas, metas.get(p), p, fullW, a4H);
+                }
+                for (int p = Math.max(0, startIdx - 1); p <= endIdx; p++) {
+                    drawContinuousPageBreakDivider(canvas, p, metas.size(), fullW, a4H);
                 }
                 if (imgs != null && !imgs.isEmpty()) {
                     Paint imgPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -1799,11 +1818,10 @@ public class PenManager {
         canvas.restoreToCount(clipSave);
     }
 
-    private void drawSingleContinuousA4Background(
+    private void drawSingleContinuousA4PageOnly(
             @NonNull Canvas canvas,
             @NonNull ContinuousPageMeta meta,
             int pageIdx,
-            int totalPages,
             int fullW,
             int a4H) {
         float originY = pageIdx * (float) a4H;
@@ -1818,21 +1836,33 @@ public class PenManager {
             TemplateRenderer.drawTemplate(canvas, fullW, a4H, meta.template, null);
         }
         canvas.restoreToCount(save);
-        // Draw crisp A4 page boundary divider + subtle monochrome "Page N" pill right on the seam
-        if (pageIdx < totalPages - 1) {
-            float seamY = (pageIdx + 1) * (float) a4H;
-            canvas.drawLine(0f, seamY, fullW, seamY, pageBreakLinePaint);
-            String label = "Page " + (pageIdx + 2);
-            float pillW = Math.max(130f, pageBreakTextPaint.measureText(label) + 40f);
-            float pillH = 40f;
-            float right = fullW - 28f;
-            RectF pill = new RectF(right - pillW, seamY - pillH * 0.5f, right, seamY + pillH * 0.5f);
-            canvas.drawRoundRect(pill, 16f, 16f, pageBreakPillBgPaint);
-            canvas.drawRoundRect(pill, 16f, 16f, pageBreakPillBorderPaint);
-            Paint.FontMetrics fm = pageBreakTextPaint.getFontMetrics();
-            float textY = pill.centerY() - (fm.ascent + fm.descent) * 0.5f;
-            canvas.drawText(label, pill.centerX(), textY, pageBreakTextPaint);
+    }
+
+    /**
+     * Drawn in a second pass AFTER all visible A4 page backgrounds have been painted,
+     * so Page (N+1)'s opaque white paper never clips the bottom half of the "Page N" divider pill.
+     */
+    private void drawContinuousPageBreakDivider(
+            @NonNull Canvas canvas,
+            int pageIdx,
+            int totalPages,
+            int fullW,
+            int a4H) {
+        if (pageIdx < 0 || pageIdx >= totalPages - 1) {
+            return;
         }
+        float seamY = (pageIdx + 1) * (float) a4H;
+        canvas.drawLine(0f, seamY, fullW, seamY, pageBreakLinePaint);
+        String label = "Page " + (pageIdx + 2);
+        float pillW = Math.max(130f, pageBreakTextPaint.measureText(label) + 40f);
+        float pillH = 42f;
+        float right = fullW - 28f;
+        RectF pill = new RectF(right - pillW, seamY - pillH * 0.5f, right, seamY + pillH * 0.5f);
+        canvas.drawRoundRect(pill, 18f, 18f, pageBreakPillBgPaint);
+        canvas.drawRoundRect(pill, 18f, 18f, pageBreakPillBorderPaint);
+        Paint.FontMetrics fm = pageBreakTextPaint.getFontMetrics();
+        float textY = pill.centerY() - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(label, pill.centerX(), textY, pageBreakTextPaint);
     }
 
     private void drawPaneStudyTapes(@NonNull Canvas canvas, boolean topPane, int fullW, int fullH) {

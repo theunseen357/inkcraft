@@ -60,6 +60,12 @@ public class EraseSettingPopup extends BasePopup {
         onShow();
     }
 
+    @Override
+    public void showAtLocation(View parent, int gravity, int x, int y) {
+        super.showAtLocation(parent, gravity, x, y);
+        onShow();
+    }
+
     private void onShow() {
         if (binding.eraseTypeList.getAdapter() == null) {
             initEraseTypeList();

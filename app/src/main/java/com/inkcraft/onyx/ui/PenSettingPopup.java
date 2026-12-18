@@ -77,6 +77,12 @@ public class PenSettingPopup extends BasePopup {
         onShow();
     }
 
+    @Override
+    public void showAtLocation(View parent, int gravity, int x, int y) {
+        super.showAtLocation(parent, gravity, x, y);
+        onShow();
+    }
+
     private void onShow() {
         updateStrokeWidth(getCurrentStrokeWidth(), true);
         updateColorDetailText(StrokeColor.find(getCurrentStrokeColor()));
