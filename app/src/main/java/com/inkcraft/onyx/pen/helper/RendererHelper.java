@@ -31,6 +31,8 @@ public class RendererHelper {
         public EraseArgs eraseArgs;
         public RectF clipRect;
         public Point viewPoint;
+        /** True during PDF / PNG export so highlighters render in full vibrant RGB color. */
+        public boolean isColorExport = false;
 
         public void recycleBitmap() {
             BitmapUtils.recycle(bitmap);

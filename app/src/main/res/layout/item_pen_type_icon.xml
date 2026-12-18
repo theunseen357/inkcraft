@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:paddingVertical="6dp">
+
+    <ImageView
+        android:id="@+id/pen_type_icon"
+        android:layout_width="28dp"
+        android:layout_height="28dp"
+        android:scaleType="fitCenter"
+        app:tint="@color/black" />
+
+    <View
+        android:id="@+id/pen_type_dot"
+        android:layout_width="6dp"
+        android:layout_height="6dp"
+        android:layout_marginTop="5dp"
+        android:background="@drawable/bg_black_dot"
+        android:visibility="invisible" />
+
+</LinearLayout>

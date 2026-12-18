@@ -4,28 +4,29 @@
     android:layout_height="wrap_content"
     android:gravity="center_horizontal"
     android:orientation="vertical"
-    android:paddingVertical="5dp">
+    android:paddingVertical="4dp">
 
-    <FrameLayout
-        android:id="@+id/swatch_ring"
-        android:layout_width="34dp"
-        android:layout_height="34dp"
-        android:padding="3dp">
-
-        <View
-            android:id="@+id/swatch_circle"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent" />
-    </FrameLayout>
+    <View
+        android:id="@+id/swatch_circle"
+        android:layout_width="30dp"
+        android:layout_height="30dp" />
 
     <TextView
         android:id="@+id/swatch_label"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
+        android:layout_marginTop="3dp"
         android:ellipsize="end"
         android:maxLines="1"
         android:textColor="@color/eink_muted"
-        android:textSize="10sp" />
+        android:textSize="9.5sp" />
+
+    <View
+        android:id="@+id/swatch_dot"
+        android:layout_width="5dp"
+        android:layout_height="5dp"
+        android:layout_marginTop="2dp"
+        android:background="@drawable/bg_black_dot"
+        android:visibility="invisible" />
 
 </LinearLayout>

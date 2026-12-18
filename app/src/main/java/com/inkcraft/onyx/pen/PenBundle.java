@@ -40,6 +40,7 @@ public class PenBundle {
     private int penUpRefreshTimeMs = 450;
     private boolean enableAutoShape = true;
     private int autoShapeHoldMs = 550;
+    private boolean enableScribbleToErase = true;
 
     private List<Rect> excludeRectList;
 
@@ -246,6 +247,14 @@ public class PenBundle {
 
     public void setAutoShapeHoldMs(int autoShapeHoldMs) {
         this.autoShapeHoldMs = autoShapeHoldMs;
+    }
+
+    public boolean isEnableScribbleToErase() {
+        return enableScribbleToErase;
+    }
+
+    public void setEnableScribbleToErase(boolean enableScribbleToErase) {
+        this.enableScribbleToErase = enableScribbleToErase;
     }
 
     public List<Rect> getExcludeRectList() {

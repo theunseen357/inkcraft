@@ -52,6 +52,7 @@ import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
 import com.inkcraft.onyx.model.PageTemplate
 import com.inkcraft.onyx.model.PenSlot
+import com.inkcraft.onyx.model.ScribbleToEraseDetector
 import com.inkcraft.onyx.model.SideButtonAction
 import com.inkcraft.onyx.model.SideButtonDoubleClickDetector
 import com.inkcraft.onyx.model.ToolbarConfig
@@ -369,6 +370,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         penBundle.penUpRefreshTimeMs = prefs.getInt(KEY_PEN_UP_DELAY_MS, 450)
         penBundle.isEnableAutoShape = prefs.getBoolean(KEY_AUTO_SHAPE_ENABLED, true)
         penBundle.autoShapeHoldMs = prefs.getInt(KEY_AUTO_SHAPE_HOLD_MS, 550)
+        penBundle.isEnableScribbleToErase = prefs.getBoolean(KEY_SCRIBBLE_TO_ERASE, true)
         showPenProximityIndicator = prefs.getBoolean(KEY_SHOW_PEN_PROXIMITY, true)
         sideButtonDoubleClickAction = SideButtonAction.fromId(
             prefs.getString(KEY_SIDE_BUTTON_DOUBLE_CLICK, SideButtonAction.NONE.id),
@@ -386,6 +388,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             .putInt(KEY_PEN_UP_DELAY_MS, penBundle.penUpRefreshTimeMs)
             .putBoolean(KEY_AUTO_SHAPE_ENABLED, penBundle.isEnableAutoShape)
             .putInt(KEY_AUTO_SHAPE_HOLD_MS, penBundle.autoShapeHoldMs)
+            .putBoolean(KEY_SCRIBBLE_TO_ERASE, penBundle.isEnableScribbleToErase)
             .putBoolean(KEY_SHOW_PEN_PROXIMITY, showPenProximityIndicator)
             .putString(KEY_SIDE_BUTTON_DOUBLE_CLICK, sideButtonDoubleClickAction.id)
             .putString(KEY_TOOLBAR_CONFIG, toolbarConfig.serialize())
@@ -821,6 +824,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         binding.btnPageIndicatorContainer.setOnClickListener {
             if (lassoMode) exitLassoMode()
             launchFullScreenPageOverview()
+        }
+        binding.btnInsertPage.setOnClickListener {
+            if (lassoMode) exitLassoMode()
+            showInsertPageDialog()
         }
         binding.btnPalmLock.setOnClickListener { togglePalmLock() }
         binding.btnRefresh.setOnClickListener { performFullRefresh() }
@@ -1915,6 +1922,82 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
     }
 
+    private fun showInsertPageDialog() {
+        val nb = notebook ?: return
+        val defaultTpl = if (nb.isPdfNotebook) {
+            AppUiPrefs.getDefaultTemplate(this)
+        } else {
+            pages.getOrNull(currentPageIdx)?.template ?: nb.defaultTemplate
+        }
+        val curNum = currentPageIdx + 1
+        val options = arrayOf(
+            "Insert Page After Current (Page ${curNum + 1})",
+            "Insert Page Before Current (Page $curNum)",
+            "Insert After with Custom Template...",
+            "Insert Before with Custom Template...",
+        )
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle("Insert Page (${defaultTpl.label})")
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> insertNewPageRelative(insertBefore = false, template = defaultTpl)
+                        1 -> insertNewPageRelative(insertBefore = true, template = defaultTpl)
+                        2 -> showChooseTemplateAndInsertDialog(insertBefore = false, defaultTpl = defaultTpl)
+                        3 -> showChooseTemplateAndInsertDialog(insertBefore = true, defaultTpl = defaultTpl)
+                    }
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun showChooseTemplateAndInsertDialog(insertBefore: Boolean, defaultTpl: PageTemplate) {
+        val templates = PageTemplate.values()
+        val labels = templates.map { it.label }.toTypedArray()
+        val checkedIdx = templates.indexOf(defaultTpl).coerceAtLeast(0)
+        var selected = defaultTpl
+        showDialogPausingRawDrawing(
+            AlertDialog.Builder(this)
+                .setTitle(if (insertBefore) "Insert Page Before — Template" else "Insert Page After — Template")
+                .setSingleChoiceItems(labels, checkedIdx) { _, which ->
+                    selected = templates[which]
+                }
+                .setPositiveButton("Insert") { _, _ ->
+                    insertNewPageRelative(insertBefore = insertBefore, template = selected)
+                }
+                .setNegativeButton("Cancel", null),
+        )
+    }
+
+    private fun insertNewPageRelative(insertBefore: Boolean, template: PageTemplate) {
+        val nb = notebook ?: return
+        if (lassoMode) exitLassoMode()
+        val targetIdx = if (insertBefore) {
+            currentPageIdx.coerceAtLeast(0)
+        } else {
+            (currentPageIdx + 1).coerceIn(0, pages.size)
+        }
+        saveCurrentPageAsync {
+            ioExecutor.execute {
+                repository.insertPageAt(nb.id, targetIdx, template)
+                val refreshed = repository.listPages(nb.id).toMutableList()
+                NotebookThumbnailCache.invalidateNotebook(this, nb.id)
+                mainHandler.post {
+                    if (refreshed.isEmpty()) return@post
+                    pages = refreshed
+                    currentPageIdx = targetIdx.coerceIn(0, pages.lastIndex)
+                    syncPageHeaderUi()
+                    loadPageIntoCanvas(pages[currentPageIdx], null)
+                    Toast.makeText(
+                        this,
+                        "Inserted page ${currentPageIdx + 1} / ${pages.size}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+    }
+
     private fun scheduleAutoSave() {
         mainHandler.removeCallbacks(autoSaveRunnable)
         mainHandler.postDelayed(autoSaveRunnable, AUTO_SAVE_DELAY_MS)
@@ -2173,6 +2256,15 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }
         } else {
             sheetBinding.sectionPageTemplate.visibility = View.GONE
+        }
+
+        // Scribble-to-Erase Toggle
+        EditorialSheetHelper.styleTogglePill(sheetBinding.btnToggleScribbleErase, penBundle.isEnableScribbleToErase)
+        sheetBinding.btnToggleScribbleErase.setOnClickListener {
+            penBundle.isEnableScribbleToErase = !penBundle.isEnableScribbleToErase
+            saveUserPrefs()
+            EditorialSheetHelper.styleTogglePill(sheetBinding.btnToggleScribbleErase, penBundle.isEnableScribbleToErase)
+            EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
         }
 
         // Pen Proximity Indicator Toggle
@@ -2667,6 +2759,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     pdfPageIndex = page.pdfPageIndex,
                     images = images,
                     shapes = shapes,
+                    colorExport = false,
                 )
                 mainHandler.post {
                     if (gen != splitRenderGeneration || splitNotebook == null || isFinishing || isDestroyed) {
@@ -3164,6 +3257,20 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             }
         }
         val shape = ShapeUtils.createShape(penBundle, currentShapeType, pagePoints)
+        if (!heldForAutoShape &&
+            penBundle.isEnableScribbleToErase &&
+            currentShapeType != ShapeFactory.SHAPE_MARKER_SCRIBBLE &&
+            ScribbleToEraseDetector.isScribbleGesture(pagePoints)
+        ) {
+            penManager.createObservable()
+                .map { pm -> pm.tryScribbleEraseOrCommitShape(pagePoints, shape) }
+                .subscribe({ erased ->
+                    if (erased) {
+                        mainHandler.post { showQuickTopBarBadge("Erased ✓") }
+                    }
+                }, { it.printStackTrace() })
+            return
+        }
         val request = AddShapeRequest(penManager)
             .setShape(shape)
             .setPauseRawDraw(false)
@@ -3373,6 +3480,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         private const val KEY_PEN_UP_DELAY_MS = "pen_up_delay_ms"
         private const val KEY_AUTO_SHAPE_ENABLED = "auto_shape_enabled"
         private const val KEY_AUTO_SHAPE_HOLD_MS = "auto_shape_hold_ms"
+        private const val KEY_SCRIBBLE_TO_ERASE = "scribble_to_erase_enabled"
         private const val KEY_SHOW_PEN_PROXIMITY = "show_pen_proximity_indicator"
         private const val KEY_SIDE_BUTTON_DOUBLE_CLICK = "side_button_double_click_action"
         private const val KEY_TOOLBAR_CONFIG = "toolbar_config"

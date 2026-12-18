@@ -318,6 +318,18 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+            <!-- Insert New Page Before / After Current -->
+            <ImageButton
+                android:id="@+id/btn_insert_page"
+                android:layout_width="30dp"
+                android:layout_height="32dp"
+                android:layout_marginStart="3dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Insert Page Before or After"
+                android:padding="5dp"
+                android:src="@drawable/ic_add_page"
+                app:tint="@color/black" />
+
             <View
                 android:layout_width="1dp"
                 android:layout_height="18dp"

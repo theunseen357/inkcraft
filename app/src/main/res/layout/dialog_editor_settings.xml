@@ -370,11 +370,57 @@
             </HorizontalScrollView>
         </LinearLayout>
 
-        <!-- Section 4: Pen Proximity Indicator Toggle -->
+        <!-- Section 4: Scribble-to-Erase Toggle -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
+            android:background="@drawable/bg_editorial_tile"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="14dp"
+            android:paddingVertical="12dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Scribble to Erase"
+                    android:textColor="@color/black"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Scribble back-and-forth over ink to erase it instantly"
+                    android:textColor="@color/eink_muted"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/btn_toggle_scribble_erase"
+                android:layout_width="64dp"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_seg_normal"
+                android:gravity="center"
+                android:text="ON"
+                android:textColor="@color/black"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Section 4.1: Pen Proximity Indicator Toggle -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
             android:background="@drawable/bg_editorial_tile"
             android:gravity="center_vertical"
             android:orientation="horizontal"

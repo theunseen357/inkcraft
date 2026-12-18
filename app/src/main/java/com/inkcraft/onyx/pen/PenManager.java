@@ -24,6 +24,7 @@ import com.inkcraft.onyx.model.TemplateRenderer;
 import com.inkcraft.onyx.model.ViewportState;
 import com.inkcraft.onyx.pen.data.InteractiveMode;
 import com.inkcraft.onyx.pen.data.ShapeFactory;
+import com.inkcraft.onyx.pen.data.StrokeColor;
 import com.inkcraft.onyx.pen.erase.data.EraseTypes;
 import com.inkcraft.onyx.pen.erase.util.EraserTrackHelper;
 import com.inkcraft.onyx.pen.helper.RendererHelper;
@@ -255,6 +256,115 @@ public class PenManager {
         if (resumeRawRenderAfter) {
             setRawDrawingRenderEnabled(true);
         }
+        recordHistoryBeforeMutation(before);
+    }
+
+    /**
+     * Atomically evaluates a detected Scribble-to-Erase gesture against existing strokes on the page.
+     *  - If the scribble intersects >= 1 existing strokes: erases them, clears the raw scribble ink
+     *    via partial E-Ink refresh, records Undo history, and returns true.
+     *  - If the scribble touched NO existing strokes (empty paper): commits [fallbackShape] as normal ink
+     *    and returns false (preventing false positives when doodling or shading on blank space).
+     */
+    @WorkerThread
+    public boolean tryScribbleEraseOrCommitShape(
+            @NonNull TouchPointList scribblePagePoints,
+            @NonNull Shape fallbackShape) {
+        List<TouchPoint> raw = scribblePagePoints.getPoints();
+        if (raw == null || raw.isEmpty()) {
+            commitShapeDirectly(fallbackShape);
+            return false;
+        }
+        RectF scribbleBox = null;
+        TouchPointList sampled = new TouchPointList();
+        int step = Math.max(1, raw.size() / 64);
+        for (int i = 0; i < raw.size(); i += step) {
+            TouchPoint p = raw.get(i);
+            if (p == null) continue;
+            sampled.add(p);
+            if (scribbleBox == null) {
+                scribbleBox = new RectF(p.x, p.y, p.x, p.y);
+            } else {
+                scribbleBox.union(p.x, p.y);
+            }
+        }
+        TouchPoint lastPt = raw.get(raw.size() - 1);
+        if (lastPt != null && sampled.size() > 0 && sampled.get(sampled.size() - 1) != lastPt) {
+            sampled.add(lastPt);
+            if (scribbleBox == null) {
+                scribbleBox = new RectF(lastPt.x, lastPt.y, lastPt.x, lastPt.y);
+            } else {
+                scribbleBox.union(lastPt.x, lastPt.y);
+            }
+        }
+        if (scribbleBox == null || drawShape.isEmpty()) {
+            commitShapeDirectly(fallbackShape);
+            return false;
+        }
+
+        float hitRadius = Math.max(20f, fallbackShape.getRenderStrokeWidth() * 1.4f);
+        RectF expandedBox = new RectF(scribbleBox);
+        expandedBox.inset(-hitRadius, -hitRadius);
+
+        List<Shape> erased = new ArrayList<>();
+        for (Shape existing : drawShape) {
+            if (existing == null || existing.getBoundingRect() == null) continue;
+            RectF sr = new RectF(existing.getBoundingRect());
+            float pad = Math.max(8f, existing.getRenderStrokeWidth() * 0.5f + hitRadius);
+            sr.inset(-pad, -pad);
+            if (!RectF.intersects(sr, expandedBox)) continue;
+            if (existing.hitTestPoints(sampled, hitRadius)) {
+                erased.add(existing);
+            }
+        }
+
+        if (erased.isEmpty()) {
+            commitShapeDirectly(fallbackShape);
+            return false;
+        }
+
+        List<Shape> before = new ArrayList<>(drawShape);
+        drawShape.removeAll(erased);
+
+        RectF dirty = new RectF(scribbleBox);
+        for (Shape s : erased) {
+            if (s.getBoundingRect() != null) {
+                dirty = unionShapeRect(dirty, s);
+            }
+        }
+        float dirtyPad = Math.max(24f, fallbackShape.getRenderStrokeWidth() + 14f);
+        dirty.inset(-dirtyPad, -dirtyPad);
+
+        setRawDrawingRenderEnabled(false);
+        getRenderContext().eraseArgs = null;
+        if (getRenderContext().bitmap != null) {
+            RectF screenRefresh = redrawDirtyRegionToBitmap(dirty);
+            try {
+                if (screenRefresh != null) {
+                    refreshPartial(screenRefresh);
+                } else {
+                    redrawAllShapesToBitmap();
+                    renderToScreen();
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+                redrawAllShapesToBitmap();
+                renderToScreen();
+            }
+        }
+        setRawDrawingRenderEnabled(true);
+        recordHistoryBeforeMutation(before);
+        return true;
+    }
+
+    @WorkerThread
+    private void commitShapeDirectly(@NonNull Shape shape) {
+        List<Shape> before = new ArrayList<>(drawShape);
+        activeRenderMode(InteractiveMode.SCRIBBLE);
+        drawShape.add(shape);
+        List<Shape> single = new ArrayList<>(1);
+        single.add(shape);
+        renderShapesWithViewport(single);
         recordHistoryBeforeMutation(before);
     }
 
@@ -1583,7 +1693,8 @@ public class PenManager {
         int strokeStyle = ShapeFactory.getStrokeStyle(shapeType, penBundle.getCurrentTexture());
         setStrokeStyle(strokeStyle);
         setStrokeWidth(penBundle.getCurrentStrokeWidth());
-        setStrokeColor(penBundle.getCurrentStrokeColor());
+        boolean isMarker = (shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE);
+        setStrokeColor(StrokeColor.toEinkDisplayColor(penBundle.getCurrentStrokeColor(), isMarker));
         applyStrokeParameters(shapeType, strokeStyle);
         setRawDrawingRenderEnabled(true);
         setRawInputReaderEnable(true);

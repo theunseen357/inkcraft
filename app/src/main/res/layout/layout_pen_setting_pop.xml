@@ -3,12 +3,87 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@drawable/bg_editorial_sheet"
-    android:gravity="center_vertical"
+    android:background="@drawable/bg_pen_popup_card"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:paddingHorizontal="18dp"
+    android:paddingTop="14dp"
+    android:paddingBottom="14dp">
 
-    <!-- Header Row: Pen Type + Delete Pen Pill -->
+    <!-- Header Row: Active Pen Name + Width  |  Trash Delete Button -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/txt_pen_header"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="Ballpoint 0.35mm"
+            android:textColor="@color/black"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/btn_delete_pen"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="Delete Pen"
+            android:padding="5dp"
+            android:src="@drawable/ic_delete"
+            android:visibility="gone"
+            app:tint="@color/black" />
+    </LinearLayout>
+
+    <!-- 5 Pen Type Icons Row (dot underneath selected pen) -->
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/brush_list"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:overScrollMode="never" />
+
+    <!-- Optional Texture Row (only visible for Pencil / Charcoal) -->
+    <LinearLayout
+        android:id="@+id/texture_container"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="10dp"
+            android:text="@string/texture"
+            android:textColor="@color/eink_muted"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/texture_list"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:overScrollMode="never" />
+    </LinearLayout>
+
+    <!-- Sharp Divider -->
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginBottom="12dp"
+        android:background="@color/black" />
+
+    <!-- Line Width Section: Label + [ < ] 0.35mm [ > ] + Tapered Black Wedge Slider -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -19,145 +94,89 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="@string/brush"
+            android:text="@string/line_width"
             android:textColor="@color/black"
-            android:textSize="17sp"
+            android:textSize="15sp"
             android:textStyle="bold" />
 
-        <LinearLayout
-            android:id="@+id/btn_delete_pen"
-            android:layout_width="wrap_content"
+        <ImageButton
+            android:id="@+id/minus"
+            android:layout_width="34dp"
             android:layout_height="30dp"
-            android:background="@drawable/bg_editorial_pill_btn"
+            android:background="@drawable/bg_width_step_btn"
+            android:contentDescription="Decrease Width"
+            android:padding="5dp"
+            android:src="@drawable/ic_chevron_left"
+            app:tint="@color/black" />
+
+        <TextView
+            android:id="@+id/width"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
             android:gravity="center"
-            android:orientation="horizontal"
-            android:paddingHorizontal="10dp"
-            android:visibility="gone">
+            android:minWidth="74dp"
+            android:paddingHorizontal="8dp"
+            android:text="0.35mm"
+            android:textColor="@color/black"
+            android:textSize="15sp"
+            android:textStyle="bold" />
 
-            <ImageView
-                android:layout_width="14dp"
-                android:layout_height="14dp"
-                android:src="@drawable/ic_delete"
-                app:tint="@color/black" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="4dp"
-                android:text="Delete Pen"
-                android:textColor="@color/black"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-        </LinearLayout>
+        <ImageButton
+            android:id="@+id/plus"
+            android:layout_width="34dp"
+            android:layout_height="30dp"
+            android:background="@drawable/bg_width_step_btn"
+            android:contentDescription="Increase Width"
+            android:padding="5dp"
+            android:src="@drawable/ic_chevron_right"
+            app:tint="@color/black" />
     </LinearLayout>
 
-    <androidx.recyclerview.widget.RecyclerView
-        android:id="@+id/brush_list"
+    <com.inkcraft.onyx.ui.TaperedWidthSliderView
+        android:id="@+id/width_slider"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:layout_marginTop="6dp" />
+
+    <!-- Sharp Divider -->
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginBottom="12dp"
+        android:background="@color/black" />
+
+    <!-- Colors Header: Colors  |  Black (#FF000000) -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp" />
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:text="@string/color"
-        android:textColor="@color/black"
-        android:textSize="17sp"
-        android:textStyle="bold" />
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Colors"
+            android:textColor="@color/black"
+            android:textSize="15sp"
+            android:textStyle="bold" />
 
-    <!-- 2x6 Visual Swatch Grid (6 Grayscale Shades + White + 5 Color Accents) -->
+        <TextView
+            android:id="@+id/txt_color_detail"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Black (#FF000000)"
+            android:textColor="@color/black"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- 2x8 Circular Color Swatch Grid with Labels Underneath -->
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/color_list"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="6dp" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:orientation="vertical">
-
-        <RelativeLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/line_width"
-                android:textColor="@color/black"
-                android:textSize="17sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/width"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_alignParentEnd="true"
-                android:layout_centerVertical="true"
-                android:textColor="@color/black"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-        </RelativeLayout>
-
-        <RelativeLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:gravity="center_vertical">
-
-            <ImageView
-                android:id="@+id/minus"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_centerVertical="true"
-                android:background="@drawable/bg_button_click_solid"
-                android:src="@drawable/ic_width_minus_circle" />
-
-            <SeekBar
-                android:id="@+id/width_seekBar"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_centerVertical="true"
-                android:layout_marginHorizontal="12dp"
-                android:layout_toStartOf="@id/plus"
-                android:layout_toEndOf="@id/minus"
-                android:splitTrack="false" />
-
-            <ImageView
-                android:id="@+id/plus"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_alignParentEnd="true"
-                android:layout_centerVertical="true"
-                android:background="@drawable/bg_button_click_solid"
-                android:src="@drawable/ic_width_plus_circle" />
-        </RelativeLayout>
-    </LinearLayout>
-
-    <LinearLayout
-        android:id="@+id/texture_container"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
-        android:orientation="vertical"
-        android:visibility="gone">
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/texture"
-            android:textColor="@color/black"
-            android:textSize="17sp"
-            android:textStyle="bold" />
-
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/texture_list"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp" />
-    </LinearLayout>
+        android:layout_marginTop="8dp"
+        android:overScrollMode="never" />
 
 </LinearLayout>

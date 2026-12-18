@@ -172,6 +172,7 @@ object NoteExporter {
         pdfPageIndex: Int,
         images: List<PageImage>,
         shapes: List<Shape>,
+        colorExport: Boolean = true,
     ): Bitmap {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -205,6 +206,7 @@ object NoteExporter {
         ctx.bitmap = bitmap
         ctx.canvas = canvas
         ctx.viewPoint = Point(0, 0)
+        ctx.isColorExport = colorExport
 
         for (shape in shapes) {
             shape.isTransparent = false

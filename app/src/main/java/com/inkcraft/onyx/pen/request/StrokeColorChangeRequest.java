@@ -2,7 +2,10 @@ package com.inkcraft.onyx.pen.request;
 
 import androidx.annotation.NonNull;
 
+import com.inkcraft.onyx.pen.PenBundle;
 import com.inkcraft.onyx.pen.PenManager;
+import com.inkcraft.onyx.pen.data.ShapeFactory;
+import com.inkcraft.onyx.pen.data.StrokeColor;
 
 public class StrokeColorChangeRequest extends BaseRequest {
     private int color;
@@ -18,6 +21,7 @@ public class StrokeColorChangeRequest extends BaseRequest {
 
     @Override
     public void execute(PenManager penManager) throws Exception {
-        getPenManager().setStrokeColor(color);
+        boolean isMarker = PenBundle.getInstance().getCurrentShapeType() == ShapeFactory.SHAPE_MARKER_SCRIBBLE;
+        getPenManager().setStrokeColor(StrokeColor.toEinkDisplayColor(color, isMarker));
     }
 }

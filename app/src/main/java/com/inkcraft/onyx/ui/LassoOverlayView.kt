@@ -17,6 +17,8 @@ import android.widget.ImageView
 import com.inkcraft.onyx.data.LassoClipboard
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.ViewportState
+import com.inkcraft.onyx.pen.data.ShapeFactory
+import com.inkcraft.onyx.pen.data.StrokeColor
 import com.inkcraft.onyx.pen.shape.Shape
 import com.inkcraft.onyx.pen.util.ShapeUtils
 import com.onyx.android.sdk.api.device.epd.EpdController
@@ -645,7 +647,10 @@ class LassoOverlayView @JvmOverloads constructor(
             val shape = allShapes.getOrNull(idx) ?: continue
             val pts = shape.touchPointList?.points ?: continue
             if (pts.size < 2) continue
-            previewStrokePaint.color = shape.strokeColor
+            previewStrokePaint.color = StrokeColor.toEinkDisplayColor(
+                shape.strokeColor,
+                shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE,
+            )
             previewStrokePaint.strokeWidth = max(2f, shape.renderStrokeWidth * viewport.scale)
             strokePath.reset()
             var started = false
@@ -736,7 +741,10 @@ class LassoOverlayView @JvmOverloads constructor(
                 val shape = allShapes.getOrNull(idx) ?: continue
                 val pts = shape.touchPointList?.points ?: continue
                 if (pts.size < 2) continue
-                previewStrokePaint.color = shape.strokeColor
+                previewStrokePaint.color = StrokeColor.toEinkDisplayColor(
+                shape.strokeColor,
+                shape.shapeType == ShapeFactory.SHAPE_MARKER_SCRIBBLE,
+            )
                 previewStrokePaint.strokeWidth = max(2f, shape.renderStrokeWidth * viewport.scale)
                 val path = Path()
                 var started = false

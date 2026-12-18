@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.util.AttributeSet
-import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import com.onyx.android.sdk.api.device.epd.EpdController
@@ -22,7 +21,7 @@ import kotlin.math.max
  *
  * Fits the reference notebook/PDF page to 100% width by default so textbook problems & notes
  * remain large and sharp in a half-screen pane; pan & zoom strictly with 2 fingers (1 finger
- * or accidental palm resting never moves the reference page), or double-tap to reset zoom.
+ * taps/drags or accidental palm resting never move or reset the reference page).
  */
 class SplitNotebookPageView @JvmOverloads constructor(
     context: Context,
@@ -43,16 +42,6 @@ class SplitNotebookPageView @JvmOverloads constructor(
     private var lastFocusX = 0f
     private var lastFocusY = 0f
     private var lastSpan = 0f
-
-    private val tapDetector = GestureDetector(
-        context,
-        object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDoubleTap(e: MotionEvent): Boolean {
-                resetZoomToWidthFit()
-                return true
-            }
-        },
-    )
 
     fun setPageBitmap(bitmap: Bitmap?) {
         val old = pageBitmap
@@ -91,15 +80,6 @@ class SplitNotebookPageView @JvmOverloads constructor(
         clampOffsets()
     }
 
-    private fun resetZoomToWidthFit() {
-        userScale = 1f
-        offsetX = 0f
-        offsetY = 0f
-        clampOffsets()
-        invalidate()
-        runCatching { EpdController.invalidate(this, UpdateMode.DU) }
-    }
-
     private fun clampOffsets() {
         val bmp = pageBitmap
         if (bmp == null || bmp.isRecycled || width <= 0 || height <= 0) return
@@ -128,8 +108,6 @@ class SplitNotebookPageView @JvmOverloads constructor(
                 return true
             }
         }
-
-        tapDetector.onTouchEvent(event)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {

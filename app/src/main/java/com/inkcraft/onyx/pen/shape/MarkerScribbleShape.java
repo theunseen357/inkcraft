@@ -4,6 +4,7 @@ import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 
+import com.inkcraft.onyx.pen.data.StrokeColor;
 import com.inkcraft.onyx.pen.helper.RendererHelper;
 import com.onyx.android.sdk.api.device.epd.EpdController;
 import com.onyx.android.sdk.data.note.TouchPoint;
@@ -19,6 +20,10 @@ public class MarkerScribbleShape extends Shape {
         List<TouchPoint> points = touchPointList.getPoints();
         Paint oldPaint = new Paint(renderContext.paint);
         applyStrokeStyle(renderContext);
+        if (!renderContext.isColorExport) {
+            // Darker monochrome-visible shade on E-Ink; true vibrant color (e.g. Yellow) on PDF/PNG export!
+            renderContext.paint.setColor(StrokeColor.toEinkDisplayColor(strokeColor, true));
+        }
         if (!isTransparent()) {
             renderContext.paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DARKEN));
         }
