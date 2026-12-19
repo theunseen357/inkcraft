@@ -9,7 +9,7 @@ import java.net.URLDecoder
 
 /**
  * Persists user-selected default storage locations using Android's Storage Access Framework (SAF):
- *  1) Default Notebook Save Folder (auto-syncs portable `.inkcraft` notebook backups + restores from folder).
+ *  1) Default Notebook Save Folder (auto-syncs portable `.notesalt` notebook backups + restores `.notesalt` & legacy `.inkcraft`).
  *  2) Default PDF Export Folder (1-tap direct PDF export + optional auto-export on save).
  */
 object StorageSettings {
@@ -157,6 +157,15 @@ object StorageSettings {
         treeUri: Uri,
         requiredSuffix: String?,
     ): List<Pair<String, Uri>> {
+        val suffixes = if (requiredSuffix != null) listOf(requiredSuffix) else emptyList()
+        return listFilesInTree(context, treeUri, suffixes)
+    }
+
+    fun listFilesInTree(
+        context: Context,
+        treeUri: Uri,
+        requiredSuffixes: Collection<String>,
+    ): List<Pair<String, Uri>> {
         val out = mutableListOf<Pair<String, Uri>>()
         val parentDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
             ?: return out
@@ -173,7 +182,9 @@ object StorageSettings {
                     val name = c.getString(1) ?: continue
                     val mime = c.getString(2) ?: ""
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
-                    if (requiredSuffix != null && !name.endsWith(requiredSuffix, ignoreCase = true)) {
+                    if (requiredSuffixes.isNotEmpty() &&
+                        requiredSuffixes.none { suffix -> name.endsWith(suffix, ignoreCase = true) }
+                    ) {
                         continue
                     }
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
@@ -189,7 +200,15 @@ object StorageSettings {
         treeUri: Uri,
         suffix: String,
     ) {
-        val matches = listFilesInTree(context, treeUri, suffix)
+        deleteFilesMatchingSuffixesInTree(context, treeUri, listOf(suffix))
+    }
+
+    fun deleteFilesMatchingSuffixesInTree(
+        context: Context,
+        treeUri: Uri,
+        suffixes: Collection<String>,
+    ) {
+        val matches = listFilesInTree(context, treeUri, suffixes)
         for ((_, docUri) in matches) {
             runCatching { DocumentsContract.deleteDocument(context.contentResolver, docUri) }
         }

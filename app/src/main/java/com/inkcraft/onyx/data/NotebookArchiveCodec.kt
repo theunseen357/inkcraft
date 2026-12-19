@@ -13,15 +13,17 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * Portable, self-contained `.inkcraft` ZIP archive codec for saving & restoring complete notebooks
+ * Portable, self-contained `.notesalt` ZIP archive codec for saving & restoring complete notebooks
  * (metadata, folder name, all pages + Onyx shape blobs, embedded images/snips, and attached PDF)
- * inside any user-chosen Notebook Save Folder.
+ * inside any user-chosen Notebook Save Folder. Also reads & migrates legacy `.inkcraft` archives.
  *
  * Pure JVM/Java ZIP + UTF-8 text metadata (zero Android framework dependencies).
  */
 object NotebookArchiveCodec {
 
-    const val FILE_EXTENSION = ".inkcraft"
+    const val FILE_EXTENSION = ".notesalt"
+    const val LEGACY_FILE_EXTENSION = ".inkcraft"
+    val SUPPORTED_EXTENSIONS: List<String> = listOf(FILE_EXTENSION, LEGACY_FILE_EXTENSION)
     const val MIME_TYPE = "application/octet-stream"
 
     data class PageBundle(
@@ -68,6 +70,15 @@ object NotebookArchiveCodec {
     fun idSuffix(notebookId: String): String {
         val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
         return "__${shortId}$FILE_EXTENSION"
+    }
+
+    fun allIdSuffixes(notebookId: String): List<String> {
+        val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
+        return SUPPORTED_EXTENSIONS.map { ext -> "__${shortId}$ext" }
+    }
+
+    fun isArchiveFileName(name: String): Boolean {
+        return SUPPORTED_EXTENSIONS.any { ext -> name.endsWith(ext, ignoreCase = true) }
     }
 
     fun writeArchive(bundle: NotebookBundle, outputStream: OutputStream) {

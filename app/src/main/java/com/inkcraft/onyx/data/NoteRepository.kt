@@ -1358,10 +1358,10 @@ class NoteRepository private constructor(private val appContext: Context) {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return
         syncExecutor.execute {
             runCatching {
-                StorageSettings.deleteFilesMatchingSuffixInTree(
+                StorageSettings.deleteFilesMatchingSuffixesInTree(
                     appContext,
                     treeUri,
-                    NotebookArchiveCodec.idSuffix(notebookId),
+                    NotebookArchiveCodec.allIdSuffixes(notebookId),
                 )
             }
         }
@@ -1371,9 +1371,9 @@ class NoteRepository private constructor(private val appContext: Context) {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return false
         val bundle = buildNotebookBundleSnapshot(notebookId) ?: return false
         val fileName = NotebookArchiveCodec.archiveFileName(bundle.title, bundle.id)
-        val suffix = NotebookArchiveCodec.idSuffix(bundle.id)
-        // Clean up any older filename for the same notebook ID (e.g. after rename)
-        val existingWithId = StorageSettings.listFilesInTree(appContext, treeUri, suffix)
+        val suffixes = NotebookArchiveCodec.allIdSuffixes(bundle.id)
+        // Clean up any older filename or legacy .inkcraft copy for the same notebook ID
+        val existingWithId = StorageSettings.listFilesInTree(appContext, treeUri, suffixes)
         for ((oldName, oldUri) in existingWithId) {
             if (!oldName.equals(fileName, ignoreCase = true)) {
                 runCatching { android.provider.DocumentsContract.deleteDocument(appContext.contentResolver, oldUri) }
@@ -1404,12 +1404,12 @@ class NoteRepository private constructor(private val appContext: Context) {
 
     fun countArchivesInCustomFolder(): Int {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return 0
-        return StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.FILE_EXTENSION).size
+        return StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.SUPPORTED_EXTENSIONS).size
     }
 
     fun restoreNotebooksFromCustomFolder(): Int {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return 0
-        val files = StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.FILE_EXTENSION)
+        val files = StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.SUPPORTED_EXTENSIONS)
         var restored = 0
         for ((_, docUri) in files) {
             val bundle = runCatching {

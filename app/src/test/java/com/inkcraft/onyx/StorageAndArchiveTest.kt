@@ -98,6 +98,14 @@ class StorageAndArchiveTest {
         assertArrayEquals(samplePdfBytes, restored.pdfBytes)
 
         val fileName = NotebookArchiveCodec.archiveFileName(original.title, original.id)
+        assertTrue(fileName.endsWith(".notesalt"))
         assertTrue(fileName.endsWith(NotebookArchiveCodec.idSuffix(original.id)))
+        val suffixes = NotebookArchiveCodec.allIdSuffixes(original.id)
+        assertEquals(2, suffixes.size)
+        assertTrue(suffixes.any { it.endsWith(".notesalt") })
+        assertTrue(suffixes.any { it.endsWith(".inkcraft") })
+        assertTrue(NotebookArchiveCodec.isArchiveFileName("Circuits__nb123456.notesalt"))
+        assertTrue(NotebookArchiveCodec.isArchiveFileName("Circuits__nb123456.inkcraft"))
+        assertTrue(!NotebookArchiveCodec.isArchiveFileName("Circuits.pdf"))
     }
 }
