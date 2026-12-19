@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.inkcraft.onyx.R
 import com.inkcraft.onyx.databinding.ItemTemplateOptionBinding
 import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.PdfExportQuality
 import com.onyx.android.sdk.api.device.epd.EpdController
 import com.onyx.android.sdk.api.device.epd.UpdateMode
 import kotlin.math.min
@@ -38,6 +39,13 @@ object EditorialSheetHelper {
         val destructive: Boolean = false,
         val selected: Boolean = false,
         val onClick: () -> Unit,
+    )
+
+    data class PdfExportAction(
+        val title: String,
+        val subtitle: String? = null,
+        val badge: String? = null,
+        val onClick: (PdfExportQuality) -> Unit,
     )
 
     fun createSheetDialog(
@@ -641,6 +649,286 @@ object EditorialSheetHelper {
             container.addView(itemBinding.root)
         }
         syncSelection()
+    }
+
+    /**
+     * Builds a Paper Editorial PDF Export Sheet featuring a live Sharpness / Resolution selector
+     * (`Compact`, `Standard`, `Sharp`, `Ultra 300 PPI`) with quick `- Less` / `+ Sharper` buttons
+     * and an instant estimated PDF file size readout (`Est. ~X.X MB`) above the export actions.
+     */
+    fun buildPdfExportSheetDialog(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        pageStats: List<PdfExportQuality.PageComplexityStats>,
+        initialQuality: PdfExportQuality,
+        onQualityChanged: (PdfExportQuality) -> Unit,
+        actions: List<PdfExportAction>,
+        closeText: String = "Cancel",
+    ): AlertDialog {
+        val dp = activity.resources.displayMetrics.density
+        val black = ContextCompat.getColor(activity, R.color.black)
+        val white = ContextCompat.getColor(activity, R.color.white)
+        val muted = ContextCompat.getColor(activity, R.color.eink_muted)
+
+        var selectedQuality = initialQuality
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_sheet)
+        }
+
+        val dialogHolder = arrayOfNulls<AlertDialog>(1)
+        val header = buildSheetHeader(activity, title, subtitle, closeText) {
+            dialogHolder[0]?.dismiss()
+        }
+        root.addView(header.first)
+        root.addView(buildDivider(activity))
+
+        val scroll = ScrollView(activity).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+        }
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val padH = (20 * dp).toInt()
+            val padV = (14 * dp).toInt()
+            setPadding(padH, padV, padH, padV)
+        }
+
+        // Sharpness & Live Estimated Size Card
+        val qualityCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_tile)
+            setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = (12 * dp).toInt()
+            }
+        }
+
+        // Top row: label + live estimated size pill
+        val topRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(TextView(activity).apply {
+            text = "PDF SHARPNESS & EST. SIZE"
+            textSize = 10.5f
+            letterSpacing = 0.05f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val sizeBadge = TextView(activity).apply {
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(white)
+            setBackgroundResource(R.drawable.bg_island_active)
+            gravity = Gravity.CENTER
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+        }
+        topRow.addView(sizeBadge)
+        qualityCard.addView(topRow)
+
+        // Preset buttons row (Compact / Standard / Sharp / Ultra)
+        val presetsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (10 * dp).toInt() }
+        }
+        val presetViews = mutableListOf<Triple<PdfExportQuality, LinearLayout, Pair<TextView, TextView>>>()
+        val allPresets = PdfExportQuality.values()
+        allPresets.forEachIndexed { idx, preset ->
+            val btn = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding((4 * dp).toInt(), (7 * dp).toInt(), (4 * dp).toInt(), (7 * dp).toInt())
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < allPresets.lastIndex) marginEnd = (6 * dp).toInt()
+                }
+            }
+            val lbl = TextView(activity).apply {
+                text = preset.label
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                maxLines = 1
+            }
+            val sub = TextView(activity).apply {
+                text = preset.dpiLabel
+                textSize = 10f
+                gravity = Gravity.CENTER
+                maxLines = 1
+            }
+            btn.addView(lbl)
+            btn.addView(sub)
+            presetsRow.addView(btn)
+            presetViews += Triple(preset, btn, lbl to sub)
+        }
+        qualityCard.addView(presetsRow)
+
+        // Stepper row: [- Less Sharp]  <resolution + description>  [+ Sharper]
+        val stepperRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (10 * dp).toInt() }
+        }
+        val btnLessSharp = TextView(activity).apply {
+            text = "− Less"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            gravity = Gravity.CENTER
+            setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
+        }
+        val detailLabel = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(muted)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = (8 * dp).toInt()
+                marginEnd = (8 * dp).toInt()
+            }
+        }
+        val btnMoreSharp = TextView(activity).apply {
+            text = "+ Sharper"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            gravity = Gravity.CENTER
+            setPadding((11 * dp).toInt(), (6 * dp).toInt(), (11 * dp).toInt(), (6 * dp).toInt())
+        }
+        stepperRow.addView(btnLessSharp)
+        stepperRow.addView(detailLabel)
+        stepperRow.addView(btnMoreSharp)
+        qualityCard.addView(stepperRow)
+
+        fun syncQualityUi() {
+            val estBytes = PdfExportQuality.estimatePdfBytes(pageStats, selectedQuality)
+            val estText = PdfExportQuality.formatFileSize(estBytes)
+            sizeBadge.text = "Est. ~$estText"
+
+            val (rw, rh) = PdfExportQuality.computeRenderDimensions(1754, 2480, selectedQuality)
+            detailLabel.text = "${selectedQuality.description}  •  ${rw}×${rh} px"
+
+            for ((preset, container, labels) in presetViews) {
+                val active = preset == selectedQuality
+                container.setBackgroundResource(if (active) R.drawable.bg_seg_selected else R.drawable.bg_seg_normal)
+                labels.first.setTextColor(if (active) white else black)
+                labels.second.setTextColor(if (active) 0xFFDDDDDD.toInt() else muted)
+            }
+
+            val canStepDown = selectedQuality.ordinal > 0
+            val canStepUp = selectedQuality.ordinal < allPresets.lastIndex
+            btnLessSharp.alpha = if (canStepDown) 1.0f else 0.35f
+            btnLessSharp.isEnabled = canStepDown
+            btnMoreSharp.alpha = if (canStepUp) 1.0f else 0.35f
+            btnMoreSharp.isEnabled = canStepUp
+            invalidateSheetOnEink(root)
+        }
+
+        fun selectQuality(next: PdfExportQuality) {
+            if (next == selectedQuality) return
+            selectedQuality = next
+            onQualityChanged(next)
+            syncQualityUi()
+        }
+
+        for ((preset, container, _) in presetViews) {
+            container.setOnClickListener { selectQuality(preset) }
+        }
+        btnLessSharp.setOnClickListener { selectQuality(selectedQuality.stepLessSharp()) }
+        btnMoreSharp.setOnClickListener { selectQuality(selectedQuality.stepSharper()) }
+
+        body.addView(qualityCard)
+
+        // Export action rows
+        actions.forEachIndexed { index, action ->
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(R.drawable.bg_editorial_tile)
+                val pH = (14 * dp).toInt()
+                val pV = (12 * dp).toInt()
+                setPadding(pH, pV, pH, pV)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (index > 0) topMargin = (8 * dp).toInt()
+                }
+            }
+
+            val textCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(activity).apply {
+                text = action.title
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(black)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            if (!action.subtitle.isNullOrBlank()) {
+                textCol.addView(TextView(activity).apply {
+                    text = action.subtitle
+                    textSize = 11.5f
+                    setTextColor(muted)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = (2 * dp).toInt() }
+                })
+            }
+            row.addView(textCol)
+
+            if (!action.badge.isNullOrBlank()) {
+                row.addView(TextView(activity).apply {
+                    text = action.badge
+                    textSize = 10.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(black)
+                    setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                    setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = (10 * dp).toInt() }
+                })
+            }
+
+            row.setOnClickListener {
+                dialogHolder[0]?.dismiss()
+                action.onClick(selectedQuality)
+            }
+            body.addView(row)
+        }
+
+        scroll.addView(body)
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        syncQualityUi()
+        val dialog = createSheetDialog(activity, root, maxWidthDp = 580)
+        dialogHolder[0] = dialog
+        return dialog
     }
 
     fun invalidateSheetOnEink(root: View) {

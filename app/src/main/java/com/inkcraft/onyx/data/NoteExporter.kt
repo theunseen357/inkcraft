@@ -12,20 +12,23 @@ import android.net.Uri
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
 import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.PdfExportQuality
 import com.inkcraft.onyx.model.TemplateRenderer
 import com.inkcraft.onyx.pen.helper.RendererHelper
 import com.inkcraft.onyx.pen.shape.Shape
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.roundToInt
 
 /**
  * Exports pages to PNG or full notebooks (including PDF backgrounds, images/snips, and Onyx Shapes)
- * to crisp multi-page PDF files (both for Sharing and Save As).
+ * to crisp multi-page PDF files (both for Sharing and Save As) at user-chosen sharpness presets.
  */
 object NoteExporter {
 
-    private const val DEFAULT_EXPORT_W = 1860
+    private const val DEFAULT_EXPORT_W = 1754
     private const val DEFAULT_EXPORT_H = 2480
+    private const val ISO_A4_PDF_WIDTH_PT = 595
 
     fun exportPagePng(
         context: Context,
@@ -63,12 +66,13 @@ object NoteExporter {
         fallbackWidthPx: Int,
         fallbackHeightPx: Int,
         treeUri: Uri,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(context),
     ): String {
         val safeName = sanitizeFilename(notebookTitle)
         val fileName = "$safeName.pdf"
         val nb = repository.getNotebook(notebookId)
         val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
-        val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx)
+        val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx, quality)
         try {
             StorageSettings.writeFileInSubfolder(
                 context = context,
@@ -93,8 +97,9 @@ object NoteExporter {
         fallbackWidthPx: Int,
         fallbackHeightPx: Int,
         destinationUri: Uri? = null,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(context),
     ): File? {
-        val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx)
+        val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx, quality)
         try {
             if (destinationUri != null) {
                 context.contentResolver.openOutputStream(destinationUri)?.use { out ->
@@ -120,6 +125,7 @@ object NoteExporter {
         notebookId: String,
         fallbackWidthPx: Int,
         fallbackHeightPx: Int,
+        quality: PdfExportQuality,
     ): PdfDocument {
         val nb = repository.getNotebook(notebookId)
         val pdfPath = nb?.pdfPath
@@ -136,16 +142,17 @@ object NoteExporter {
                 fallbackHeightPx > 0 -> fallbackHeightPx
                 else -> DEFAULT_EXPORT_H
             }
-            // High-resolution PDF page (A4-proportioned at 150 DPI equivalent for sharp ink + PDFs)
-            val pdfW = 1240
-            val pdfH = (pdfW * (h.toFloat() / w.toFloat())).toInt().coerceAtLeast(800)
+            // Standard ISO 216 A4 physical page size (595 x 842 pt) preserving exact aspect ratio
+            val pdfW = ISO_A4_PDF_WIDTH_PT
+            val pdfH = (pdfW * (h.toFloat() / w.toFloat())).roundToInt().coerceAtLeast(400)
+            val (renderW, renderH) = PdfExportQuality.computeRenderDimensions(w, h, quality)
 
             val pageInfo = PdfDocument.PageInfo.Builder(pdfW, pdfH, idx + 1).create()
             val pdfPage = pdf.startPage(pageInfo)
             val shapes = repository.loadPageShapes(page.id)
             val images = repository.listPageImages(page.id)
             val tapes = repository.listPageTapes(page.id)
-            val bitmap = renderPageBitmap(
+            val fullBitmap = renderPageBitmap(
                 w,
                 h,
                 page.template,
@@ -155,14 +162,20 @@ object NoteExporter {
                 shapes,
                 tapes = tapes,
             )
+            val exportBitmap = if (renderW != fullBitmap.width || renderH != fullBitmap.height) {
+                try {
+                    Bitmap.createScaledBitmap(fullBitmap, renderW, renderH, true)
+                } finally {
+                    fullBitmap.recycle()
+                }
+            } else {
+                fullBitmap
+            }
             try {
-                val scale = pdfW.toFloat() / w.toFloat()
-                pdfPage.canvas.save()
-                pdfPage.canvas.scale(scale, scale)
-                pdfPage.canvas.drawBitmap(bitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-                pdfPage.canvas.restore()
+                val dst = RectF(0f, 0f, pdfW.toFloat(), pdfH.toFloat())
+                pdfPage.canvas.drawBitmap(exportBitmap, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
             } finally {
-                bitmap.recycle()
+                exportBitmap.recycle()
             }
             pdf.finishPage(pdfPage)
         }

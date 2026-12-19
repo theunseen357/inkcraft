@@ -61,6 +61,7 @@ import com.inkcraft.onyx.model.LibraryViewMode
 import com.inkcraft.onyx.model.NotebookRecord
 import com.inkcraft.onyx.model.NotebookScrollMode
 import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.PdfExportQuality
 import com.onyx.android.sdk.api.device.epd.EpdController
 import com.onyx.android.sdk.api.device.epd.UpdateMode
 import java.io.File
@@ -172,6 +173,7 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private var pendingExportNotebook: NotebookRecord? = null
+    private var pendingExportQuality: PdfExportQuality = PdfExportQuality.STANDARD
     private var availableUpdate: AppUpdateManager.ReleaseInfo? = null
     private var pendingDownloadedApk: File? = null
     private var appliedUiScale: AppUiPrefs.UiScale = AppUiPrefs.UiScale.LARGE
@@ -185,9 +187,10 @@ class LibraryActivity : AppCompatActivity() {
         ActivityResultContracts.CreateDocument("application/pdf"),
     ) { uri: Uri? ->
         val nb = pendingExportNotebook
+        val q = pendingExportQuality
         pendingExportNotebook = null
         if (uri != null && nb != null) {
-            exportNotebookPdfToCustomUri(nb, uri)
+            exportNotebookPdfToCustomUri(nb, uri, q)
         }
     }
 
@@ -1791,44 +1794,53 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun exportNotebookPdfFromLibrary(notebook: NotebookRecord) {
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
-        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
-        actions += EditorialSheetHelper.SheetAction(
+        val pageStats = repository.getNotebookExportComplexity(notebook.id)
+        val initialQuality = AppUiPrefs.getPdfExportQuality(this)
+        val actions = mutableListOf<EditorialSheetHelper.PdfExportAction>()
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Share PDF via QR Code",
             subtitle = "Private local Wi-Fi server — scan from phone or laptop",
             badge = "QR",
-        ) { exportNotebookPdfViaQr(notebook) }
+        ) { q -> exportNotebookPdfViaQr(notebook, q) }
         if (defaultTree != null) {
-            actions += EditorialSheetHelper.SheetAction(
+            actions += EditorialSheetHelper.PdfExportAction(
                 title = "Save PDF to Default Folder",
                 subtitle = StorageSettings.getPdfExportFolderLabel(this),
-            ) { exportNotebookPdfToDefaultFolder(notebook, defaultTree) }
+            ) { q -> exportNotebookPdfToDefaultFolder(notebook, defaultTree, q) }
         }
-        actions += EditorialSheetHelper.SheetAction(
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Save PDF to Device...",
             subtitle = "Choose any folder or filename",
-        ) {
+        ) { q ->
             pendingExportNotebook = notebook
+            pendingExportQuality = q
             savePdfDocumentLauncher.launch("${notebook.title}.pdf")
         }
-        actions += EditorialSheetHelper.SheetAction(
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Export & Share PDF",
             subtitle = "Quick Share, email, messaging, or Drive",
-        ) { exportNotebookPdfAndShare(notebook) }
-        actions += EditorialSheetHelper.SheetAction(
+        ) { q -> exportNotebookPdfAndShare(notebook, q) }
+        actions += EditorialSheetHelper.PdfExportAction(
             title = if (defaultTree != null) "Change Default PDF Folder" else "Set Default PDF Folder",
         ) { pickPdfExportFolderLauncher.launch(defaultTree) }
 
-        EditorialSheetHelper.buildActionSheetDialog(
+        EditorialSheetHelper.buildPdfExportSheetDialog(
             activity = this,
             title = "Export \"${notebook.title}\"",
             subtitle = "${notebook.pageCount} page(s)",
+            pageStats = pageStats,
+            initialQuality = initialQuality,
+            onQualityChanged = { q -> AppUiPrefs.setPdfExportQuality(this, q) },
             actions = actions,
             closeText = "Cancel",
         ).show()
     }
 
-    private fun exportNotebookPdfViaQr(notebook: NotebookRecord) {
-        setStatusBanner("Preparing \"${notebook.title}.pdf\" for QR sharing...")
+    private fun exportNotebookPdfViaQr(
+        notebook: NotebookRecord,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
+        setStatusBanner("Preparing \"${notebook.title}.pdf\" (${quality.label}) for QR sharing...")
         ioExecutor.execute {
             try {
                 val file = NoteExporter.exportNotebookPdf(
@@ -1838,6 +1850,7 @@ class LibraryActivity : AppCompatActivity() {
                     notebookTitle = notebook.title,
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
+                    quality = quality,
                 )
                 mainHandler.post {
                     setStatusBanner(null)
@@ -1861,9 +1874,13 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun exportNotebookPdfToDefaultFolder(notebook: NotebookRecord, treeUri: Uri) {
+    private fun exportNotebookPdfToDefaultFolder(
+        notebook: NotebookRecord,
+        treeUri: Uri,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
         val label = StorageSettings.getPdfExportFolderLabel(this)
-        setStatusBanner("Exporting \"${notebook.title}\" to $label...")
+        setStatusBanner("Exporting \"${notebook.title}\" (${quality.label}) to $label...")
         ioExecutor.execute {
             try {
                 val fileName = NoteExporter.exportNotebookPdfToTree(
@@ -1874,10 +1891,11 @@ class LibraryActivity : AppCompatActivity() {
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                     treeUri = treeUri,
+                    quality = quality,
                 )
                 mainHandler.post {
                     setStatusBanner(null)
-                    Toast.makeText(this, "Saved $fileName to $label", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Saved $fileName (${quality.label}) to $label", Toast.LENGTH_LONG).show()
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
@@ -1889,8 +1907,12 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun exportNotebookPdfToCustomUri(notebook: NotebookRecord, destUri: Uri) {
-        setStatusBanner("Saving \"${notebook.title}.pdf\"...")
+    private fun exportNotebookPdfToCustomUri(
+        notebook: NotebookRecord,
+        destUri: Uri,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
+        setStatusBanner("Saving \"${notebook.title}.pdf\" (${quality.label})...")
         ioExecutor.execute {
             try {
                 NoteExporter.exportNotebookPdf(
@@ -1901,10 +1923,11 @@ class LibraryActivity : AppCompatActivity() {
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                     destinationUri = destUri,
+                    quality = quality,
                 )
                 mainHandler.post {
                     setStatusBanner(null)
-                    Toast.makeText(this, "PDF saved successfully", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "PDF saved (${quality.label})", Toast.LENGTH_LONG).show()
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
@@ -1916,8 +1939,11 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun exportNotebookPdfAndShare(notebook: NotebookRecord) {
-        setStatusBanner("Exporting \"${notebook.title}\" to PDF...")
+    private fun exportNotebookPdfAndShare(
+        notebook: NotebookRecord,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
+        setStatusBanner("Exporting \"${notebook.title}\" (${quality.label}) to PDF...")
         ioExecutor.execute {
             try {
                 val file = NoteExporter.exportNotebookPdf(
@@ -1927,6 +1953,7 @@ class LibraryActivity : AppCompatActivity() {
                     notebookTitle = notebook.title,
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
+                    quality = quality,
                 )
                 mainHandler.post {
                     setStatusBanner(null)

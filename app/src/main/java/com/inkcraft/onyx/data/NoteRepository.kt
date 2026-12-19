@@ -1507,6 +1507,51 @@ class NoteRepository private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Lightweight SQLite scan returning per-page ink/image/PDF complexity metrics
+     * for instant PDF export size estimation without decoding bitmaps or shapes.
+     */
+    @Synchronized
+    fun getNotebookExportComplexity(notebookId: String): List<com.inkcraft.onyx.model.PdfExportQuality.PageComplexityStats> {
+        val out = mutableListOf<com.inkcraft.onyx.model.PdfExportQuality.PageComplexityStats>()
+        val db = dbHelper.readableDatabase
+        val pageRows = mutableListOf<Triple<String, Boolean, Int>>()
+        db.rawQuery(
+            """
+            SELECT id, pdf_page_index, COALESCE(LENGTH(shapes_blob), 0)
+            FROM pages
+            WHERE notebook_id = ?
+            ORDER BY page_index ASC
+            """.trimIndent(),
+            arrayOf(notebookId),
+        ).use { c ->
+            while (c.moveToNext()) {
+                pageRows += Triple(c.getString(0), c.getInt(1) >= 0, c.getInt(2))
+            }
+        }
+        for ((pageId, isPdf, blobLen) in pageRows) {
+            var imgCount = 0
+            var imgBytes = 0L
+            db.rawQuery(
+                "SELECT file_path FROM page_images WHERE page_id = ?",
+                arrayOf(pageId),
+            ).use { ic ->
+                while (ic.moveToNext()) {
+                    imgCount++
+                    val f = File(ic.getString(0))
+                    if (f.exists()) imgBytes += f.length()
+                }
+            }
+            out += com.inkcraft.onyx.model.PdfExportQuality.PageComplexityStats(
+                isPdfPage = isPdf,
+                shapesBlobBytes = blobLen,
+                imageCount = imgCount,
+                totalImageBytes = imgBytes,
+            )
+        }
+        return out
+    }
+
     @Synchronized
     private fun buildNotebookBundleSnapshot(notebookId: String): NotebookArchiveCodec.NotebookBundle? {
         val nb = getNotebook(notebookId) ?: return null

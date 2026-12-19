@@ -55,6 +55,7 @@ import com.inkcraft.onyx.model.NotebookScrollMode
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
 import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.PdfExportQuality
 import com.inkcraft.onyx.model.PenSlot
 import com.inkcraft.onyx.model.ScribbleToEraseDetector
 import com.inkcraft.onyx.model.SideButtonAction
@@ -282,11 +283,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
     }
 
+    private var pendingExportQuality: PdfExportQuality = PdfExportQuality.STANDARD
+
     private val savePdfDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/pdf"),
     ) { uri: Uri? ->
         if (uri != null) {
-            exportNotebookToPdf(destinationUri = uri)
+            exportNotebookToPdf(destinationUri = uri, quality = pendingExportQuality)
         }
     }
 
@@ -4272,51 +4275,61 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun showExportDialog() {
         val nb = notebook ?: return
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
-        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+        val pageStats = repository.getNotebookExportComplexity(nb.id)
+        val initialQuality = AppUiPrefs.getPdfExportQuality(this)
+        val actions = mutableListOf<EditorialSheetHelper.PdfExportAction>()
 
-        actions += EditorialSheetHelper.SheetAction(
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Share PDF via QR Code",
             subtitle = "100% private local Wi-Fi transfer — scan with phone or laptop",
             badge = "QR",
-        ) { exportNotebookPdfViaQr() }
+        ) { q -> exportNotebookPdfViaQr(q) }
 
         if (defaultTree != null) {
-            actions += EditorialSheetHelper.SheetAction(
+            actions += EditorialSheetHelper.PdfExportAction(
                 title = "Save PDF to Default Folder",
                 subtitle = StorageSettings.getPdfExportFolderLabel(this),
-            ) { exportNotebookToDefaultFolder(defaultTree) }
+            ) { q -> exportNotebookToDefaultFolder(defaultTree, q) }
         }
-        actions += EditorialSheetHelper.SheetAction(
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Save PDF to Device...",
             subtitle = "Export full notebook (${pages.size} page(s)) to any folder",
-        ) { savePdfDocumentLauncher.launch("${nb.title}.pdf") }
-        actions += EditorialSheetHelper.SheetAction(
+        ) { q ->
+            pendingExportQuality = q
+            savePdfDocumentLauncher.launch("${nb.title}.pdf")
+        }
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Export & Share PDF",
             subtitle = "Quick Share, email, messaging, or Drive",
-        ) { exportNotebookToPdf(destinationUri = null) }
-        actions += EditorialSheetHelper.SheetAction(
+        ) { q -> exportNotebookToPdf(destinationUri = null, quality = q) }
+        actions += EditorialSheetHelper.PdfExportAction(
             title = "Export Current Page as PNG",
             subtitle = "High-resolution single-page image",
         ) { exportCurrentPagePng() }
-        actions += EditorialSheetHelper.SheetAction(
+        actions += EditorialSheetHelper.PdfExportAction(
             title = if (defaultTree != null) "Change Default PDF Export Folder" else "Set Default PDF Export Folder",
         ) { pickPdfExportFolderLauncher.launch(defaultTree) }
 
         showCustomDialogPausingRawDrawing(
-            EditorialSheetHelper.buildActionSheetDialog(
+            EditorialSheetHelper.buildPdfExportSheetDialog(
                 activity = this,
                 title = "Export",
                 subtitle = "${nb.title}  •  ${pages.size} page(s)",
+                pageStats = pageStats,
+                initialQuality = initialQuality,
+                onQualityChanged = { q -> AppUiPrefs.setPdfExportQuality(this, q) },
                 actions = actions,
                 closeText = "Cancel",
             ),
         )
     }
 
-    private fun exportNotebookPdfViaQr() {
+    private fun exportNotebookPdfViaQr(
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
         val nb = notebook ?: return
         saveCurrentPageAsync {
-            Toast.makeText(this, "Preparing PDF for QR sharing...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Preparing PDF (${quality.label}) for QR sharing...", Toast.LENGTH_SHORT).show()
             ioExecutor.execute {
                 try {
                     val file = NoteExporter.exportNotebookPdf(
@@ -4327,6 +4340,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         fallbackWidthPx = penManager.canvasWidth,
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         destinationUri = null,
+                        quality = quality,
                     )
                     mainHandler.post {
                         if (isFinishing || isDestroyed || file == null) return@post
@@ -4354,11 +4368,14 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
     }
 
-    private fun exportNotebookToDefaultFolder(treeUri: Uri) {
+    private fun exportNotebookToDefaultFolder(
+        treeUri: Uri,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
         val nb = notebook ?: return
         val label = StorageSettings.getPdfExportFolderLabel(this)
         saveCurrentPageAsync {
-            Toast.makeText(this, "Exporting PDF to $label...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Exporting PDF (${quality.label}) to $label...", Toast.LENGTH_SHORT).show()
             ioExecutor.execute {
                 try {
                     val fileName = NoteExporter.exportNotebookPdfToTree(
@@ -4369,9 +4386,10 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         fallbackWidthPx = penManager.canvasWidth,
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         treeUri = treeUri,
+                        quality = quality,
                     )
                     mainHandler.post {
-                        Toast.makeText(this, "Saved $fileName to $label", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Saved $fileName (${quality.label}) to $label", Toast.LENGTH_LONG).show()
                     }
                 } catch (t: Throwable) {
                     t.printStackTrace()
@@ -4383,10 +4401,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         }
     }
 
-    private fun exportNotebookToPdf(destinationUri: Uri?) {
+    private fun exportNotebookToPdf(
+        destinationUri: Uri?,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
+    ) {
         val nb = notebook ?: return
         saveCurrentPageAsync {
-            Toast.makeText(this, "Exporting PDF...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Exporting PDF (${quality.label})...", Toast.LENGTH_SHORT).show()
             ioExecutor.execute {
                 try {
                     val file = NoteExporter.exportNotebookPdf(
@@ -4397,10 +4418,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         fallbackWidthPx = penManager.canvasWidth,
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         destinationUri = destinationUri,
+                        quality = quality,
                     )
                     mainHandler.post {
                         if (destinationUri != null) {
-                            Toast.makeText(this, "PDF saved successfully", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, "PDF saved (${quality.label})", Toast.LENGTH_LONG).show()
                         } else if (file != null) {
                             shareExportedFile(file, "application/pdf")
                         }

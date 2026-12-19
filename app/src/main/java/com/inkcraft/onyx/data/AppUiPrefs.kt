@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import com.inkcraft.onyx.model.LibrarySortOrder
 import com.inkcraft.onyx.model.LibraryViewMode
 import com.inkcraft.onyx.model.PageTemplate
+import com.inkcraft.onyx.model.PdfExportQuality
 import kotlin.math.roundToInt
 
 /**
@@ -22,6 +23,7 @@ object AppUiPrefs {
     private const val KEY_DEFAULT_TEMPLATE = "default_notebook_template"
     private const val KEY_LIBRARY_SORT = "library_sort_order"
     private const val KEY_LIBRARY_VIEW_MODE = "library_view_mode"
+    private const val KEY_PDF_EXPORT_QUALITY = "pdf_export_quality"
 
     enum class UiScale(val id: String, val label: String, val factor: Float) {
         COMPACT("compact", "Standard", 1.0f),
@@ -85,6 +87,19 @@ object AppUiPrefs {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LIBRARY_VIEW_MODE, mode.id)
+            .apply()
+    }
+
+    fun getPdfExportQuality(context: Context): PdfExportQuality {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PDF_EXPORT_QUALITY, PdfExportQuality.STANDARD.id)
+        return PdfExportQuality.fromId(raw)
+    }
+
+    fun setPdfExportQuality(context: Context, quality: PdfExportQuality) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PDF_EXPORT_QUALITY, quality.id)
             .apply()
     }
 
