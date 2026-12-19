@@ -54,6 +54,7 @@ import com.inkcraft.onyx.databinding.ItemNotebookCardBinding
 import com.inkcraft.onyx.databinding.ItemNotebookCardCompactBinding
 import com.inkcraft.onyx.databinding.ItemNotebookRowBinding
 import com.inkcraft.onyx.model.A4RailGeometry
+import com.inkcraft.onyx.model.BulkNotebookPlanner
 import com.inkcraft.onyx.model.FolderRecord
 import com.inkcraft.onyx.model.LibrarySortOrder
 import com.inkcraft.onyx.model.LibrarySorter
@@ -98,6 +99,8 @@ class LibraryActivity : AppCompatActivity() {
     private var currentSortOrder: LibrarySortOrder = LibrarySortOrder.MODIFIED_DESC
     private var currentViewMode: LibraryViewMode = LibraryViewMode.LARGE_GRID
     private var activeQrSession: QrShareSheetHelper.ActiveQrSession? = null
+    private var isBulkSelectMode: Boolean = false
+    private val selectedNotebookIds = LinkedHashSet<String>()
 
     private val gridAdapter = LibraryGridAdapter()
     private val dateFormat = SimpleDateFormat("MMM d, HH:mm", Locale.US)
@@ -220,7 +223,16 @@ class LibraryActivity : AppCompatActivity() {
         binding.btnEmptyCreate.setOnClickListener { showCreateNotebookDialog() }
         binding.btnSortOrder.setOnClickListener { showSortOrderDialog() }
         binding.btnViewMode.setOnClickListener { showViewModeDialog() }
+        binding.btnBulkSelect.setOnClickListener { setBulkSelectMode(!isBulkSelectMode) }
         binding.btnOpenTrash.setOnClickListener { showTrashSheet() }
+
+        binding.btnBulkSelectAll.setOnClickListener { toggleSelectAllVisibleNotebooks() }
+        binding.btnBulkDone.setOnClickListener { setBulkSelectMode(false) }
+        binding.btnBulkMove.setOnClickListener { withSelectedNotebooks { showBulkMoveDialog(it) } }
+        binding.btnBulkMerge.setOnClickListener { withSelectedNotebooks(minCount = 2) { showBulkMergeDialog(it) } }
+        binding.btnBulkExportPdf.setOnClickListener { withSelectedNotebooks { showBulkExportPdfDialog(it) } }
+        binding.btnBulkMore.setOnClickListener { withSelectedNotebooks { showBulkMoreSheet(it) } }
+        binding.btnBulkDelete.setOnClickListener { withSelectedNotebooks { showBulkDeleteDialog(it) } }
 
         binding.btnUpdateNow.setOnClickListener {
             availableUpdate?.let { showUpdateAvailableDialog(it) }
@@ -614,10 +626,10 @@ class LibraryActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (activeFolder != null) {
-            openFolder(null)
-        } else {
-            super.onBackPressed()
+        when {
+            isBulkSelectMode -> setBulkSelectMode(false)
+            activeFolder != null -> openFolder(null)
+            else -> super.onBackPressed()
         }
     }
 
@@ -707,6 +719,9 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun selectFilter(filter: LibraryFilter) {
         if (activeFilter == filter) return
+        if (isBulkSelectMode && filter == LibraryFilter.FOLDERS) {
+            setBulkSelectMode(false)
+        }
         activeFilter = filter
         syncFilterTabsUi()
         reloadData()
@@ -745,6 +760,10 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun openFolder(folder: FolderRecord?) {
+        if (isBulkSelectMode) {
+            isBulkSelectMode = false
+            selectedNotebookIds.clear()
+        }
         activeFolder = folder
         reloadData()
     }
@@ -820,8 +839,13 @@ class LibraryActivity : AppCompatActivity() {
         }
 
         entries = newEntries
+        if (isBulkSelectMode) {
+            val visibleNbIds = entries.mapNotNull { (it as? GridEntry.NotebookEntry)?.notebook?.id }.toSet()
+            selectedNotebookIds.retainAll(visibleNbIds)
+        }
         gridAdapter.notifyDataSetChanged()
         syncOrderAndViewControlsUi()
+        syncBulkSelectionUi()
         binding.txtLibraryCount.text = if (entries.size == 1) "1 item" else "${entries.size} items"
 
         val empty = entries.isEmpty()
@@ -2072,6 +2096,1002 @@ class LibraryActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(intent, "Share ${file.name}"))
     }
 
+    private fun shareMultiplePdfFilesSystemChooser(files: List<File>) {
+        if (files.isEmpty()) return
+        if (files.size == 1) {
+            sharePdfFileSystemChooser(files.first())
+            return
+        }
+        val uris = ArrayList<Uri>(files.size)
+        for (f in files) {
+            uris += FileProvider.getUriForFile(this, "${packageName}.fileprovider", f)
+        }
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "application/pdf"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            putExtra(Intent.EXTRA_SUBJECT, "${files.size} Notes Alternative PDFs")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "Share ${files.size} PDFs"))
+    }
+
+    // ---- Bulk Notebook Management (Select, Move, Merge, Export PDF, Duplicate, Template, Flow, Delete) ----
+
+    private fun visibleNotebooks(): List<NotebookRecord> {
+        return entries.mapNotNull { (it as? GridEntry.NotebookEntry)?.notebook }
+    }
+
+    private fun resolveSelectedNotebooksOrdered(): List<NotebookRecord> {
+        val byId = visibleNotebooks().associateBy { it.id }
+        val out = mutableListOf<NotebookRecord>()
+        for (id in selectedNotebookIds) {
+            val nb = byId[id] ?: repository.getNotebook(id)
+            if (nb != null) out += nb
+        }
+        return out
+    }
+
+    private fun enterBulkSelectWith(notebookId: String) {
+        if (!isBulkSelectMode) {
+            isBulkSelectMode = true
+            selectedNotebookIds.clear()
+        }
+        selectedNotebookIds.add(notebookId)
+        syncBulkSelectionUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
+    private fun setBulkSelectMode(enabled: Boolean) {
+        if (enabled && visibleNotebooks().isEmpty()) {
+            Toast.makeText(this, "No notebooks visible to select here", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isBulkSelectMode == enabled) return
+        isBulkSelectMode = enabled
+        if (!enabled) {
+            selectedNotebookIds.clear()
+        }
+        syncBulkSelectionUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
+    private fun toggleNotebookSelection(notebookId: String) {
+        BulkNotebookPlanner.toggleSelection(selectedNotebookIds, notebookId)
+        syncBulkSelectionUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
+    private fun toggleSelectAllVisibleNotebooks() {
+        val visibleIds = visibleNotebooks().map { it.id }
+        BulkNotebookPlanner.toggleSelectAllVisible(selectedNotebookIds, visibleIds)
+        syncBulkSelectionUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
+    private fun syncBulkSelectionUi() {
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+
+        if (isBulkSelectMode) {
+            binding.btnBulkSelect.text = "Selecting"
+            binding.btnBulkSelect.setBackgroundResource(R.drawable.bg_island_active)
+            binding.btnBulkSelect.setTextColor(white)
+            binding.bulkActionBar.visibility = View.VISIBLE
+        } else {
+            binding.btnBulkSelect.text = "Select"
+            binding.btnBulkSelect.setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            binding.btnBulkSelect.setTextColor(black)
+            binding.bulkActionBar.visibility = View.GONE
+            return
+        }
+
+        val visibleNbs = visibleNotebooks()
+        val visibleIds = visibleNbs.map { it.id }
+        val selectedNbs = resolveSelectedNotebooksOrdered()
+        val count = selectedNbs.size
+        val totalPages = selectedNbs.sumOf { it.pageCount }
+
+        binding.txtBulkCount.text = BulkNotebookPlanner.formatSelectionHeader(count, totalPages)
+        val allSelected = BulkNotebookPlanner.isAllVisibleSelected(selectedNotebookIds, visibleIds)
+        binding.btnBulkSelectAll.text = if (allSelected) "Deselect All" else "Select All"
+
+        fun styleActionBtn(btn: TextView, enabled: Boolean, isPrimaryAlert: Boolean = false) {
+            btn.isEnabled = enabled
+            btn.alpha = if (enabled) 1f else 0.35f
+            if (isPrimaryAlert) {
+                btn.setBackgroundResource(if (enabled) R.drawable.bg_island_active else R.drawable.bg_seg_normal)
+                btn.setTextColor(if (enabled) white else muted)
+            } else {
+                btn.setBackgroundResource(if (enabled) R.drawable.bg_editorial_pill_btn else R.drawable.bg_seg_normal)
+                btn.setTextColor(if (enabled) black else muted)
+            }
+        }
+
+        styleActionBtn(binding.btnBulkMove, count >= 1)
+        styleActionBtn(binding.btnBulkMerge, count >= 2)
+        styleActionBtn(binding.btnBulkExportPdf, count >= 1)
+        styleActionBtn(binding.btnBulkMore, count >= 1)
+        styleActionBtn(binding.btnBulkDelete, count >= 1, isPrimaryAlert = true)
+    }
+
+    private fun withSelectedNotebooks(minCount: Int = 1, action: (List<NotebookRecord>) -> Unit) {
+        val selected = resolveSelectedNotebooksOrdered()
+        if (selected.size < minCount) {
+            val msg = if (minCount >= 2) "Select at least 2 notebooks to merge" else "Select at least 1 notebook"
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            return
+        }
+        action(selected)
+    }
+
+    private fun showBulkMoveDialog(selected: List<NotebookRecord>) {
+        val count = selected.size
+        val ids = selected.map { it.id }
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Library (Root)",
+            subtitle = "Top-level main screen",
+        ) {
+            repository.moveNotebooksToFolder(ids, null)
+            setBulkSelectMode(false)
+            reloadData()
+            Toast.makeText(this, "Moved $count notebook(s) to Library", Toast.LENGTH_SHORT).show()
+        }
+        for (f in allFolders) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = f.name,
+                subtitle = "${f.notebookCount} note(s)",
+            ) {
+                repository.moveNotebooksToFolder(ids, f.id)
+                setBulkSelectMode(false)
+                reloadData()
+                Toast.makeText(this, "Moved $count notebook(s) to \"${f.name}\"", Toast.LENGTH_SHORT).show()
+            }
+        }
+        actions += EditorialSheetHelper.SheetAction(
+            title = "+ Create New Folder...",
+            subtitle = "Create a new folder and move all $count notebook(s) into it",
+            badge = "NEW",
+        ) {
+            EditorialSheetHelper.buildInputSheetDialog(
+                activity = this,
+                title = "New Folder",
+                subtitle = "Move $count selected notebook(s) into this folder",
+                hint = "Folder name",
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS,
+                confirmText = "Create & Move",
+            ) { raw ->
+                val clean = raw.trim()
+                if (clean.isNotEmpty()) {
+                    val created = repository.createFolder(clean)
+                    repository.moveNotebooksToFolder(ids, created.id)
+                    setBulkSelectMode(false)
+                    reloadData()
+                    Toast.makeText(this, "Moved $count notebook(s) to \"${created.name}\"", Toast.LENGTH_SHORT).show()
+                }
+            }.show()
+        }
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Move $count Notebook(s)",
+            subtitle = "Choose destination folder",
+            actions = actions,
+            closeText = "Cancel",
+        ).show()
+    }
+
+    private fun showBulkDeleteDialog(selected: List<NotebookRecord>) {
+        val count = selected.size
+        val totalPages = selected.sumOf { it.pageCount }
+        val ids = selected.map { it.id }
+        val previewTitles = selected.take(4).joinToString("\n") { "• ${it.title} (${it.pageCount}p)" } +
+            if (count > 4) "\n• ...and ${count - 4} more" else ""
+        EditorialSheetHelper.buildConfirmSheetDialog(
+            activity = this,
+            title = "Move $count Notebook(s) to Trash?",
+            message = "$previewTitles\n\nTotal: $totalPages page(s). Deleted notebooks stay recoverable in Trash for ${NoteRepository.TRASH_RETENTION_DAYS} days.",
+            confirmText = "Move to Trash",
+            cancelText = "Cancel",
+        ) {
+            repository.deleteNotebooks(ids)
+            setBulkSelectMode(false)
+            reloadData()
+            Toast.makeText(this, "Moved $count notebook(s) to Trash", Toast.LENGTH_SHORT).show()
+        }.show()
+    }
+
+    private fun showBulkMergeDialog(selected: List<NotebookRecord>) {
+        val dp = resources.displayMetrics.density
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+
+        val orderedList = ArrayList(selected)
+        var currentFolders = repository.listFolders()
+        var targetFolderId: String? = activeFolder?.id ?: selected.first().folderId
+        var moveOriginalsToTrash = false
+        val defaultTitle = BulkNotebookPlanner.suggestMergedTitle(selected.map { it.title })
+        val totalPages = selected.sumOf { it.pageCount }
+        val pdfCount = selected.count { it.isPdfNotebook }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_sheet)
+        }
+
+        // Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((20 * dp).toInt(), (18 * dp).toInt(), (20 * dp).toInt(), (12 * dp).toInt())
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "Merge ${orderedList.size} Notebooks"
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = if (pdfCount > 0) {
+                "Combined total: $totalPages pages (includes $pdfCount PDF notebook(s) — ink stays editable)"
+            } else {
+                "Combined total: $totalPages pages • Adjust order with ↑ / ↓"
+            }
+            textSize = 12f
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (2 * dp).toInt() }
+        })
+        val btnCancel = TextView(this).apply {
+            text = "Cancel"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            gravity = Gravity.CENTER
+            setPadding((14 * dp).toInt(), (7 * dp).toInt(), (14 * dp).toInt(), (7 * dp).toInt())
+        }
+        header.addView(titleCol)
+        header.addView(btnCancel)
+        root.addView(header)
+
+        root.addView(View(this).apply {
+            setBackgroundColor(0xFFD4D4D4.toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+        })
+
+        // Scrollable Body
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (14 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
+        }
+
+        // 1. Merged Title
+        body.addView(TextView(this).apply {
+            text = "MERGED NOTEBOOK TITLE"
+            textSize = 11f
+            letterSpacing = 0.06f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+        })
+        val editTitle = EditText(this).apply {
+            setText(defaultTitle)
+            setSelection(defaultTitle.length)
+            hint = "Merged notebook title"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setSingleLine(true)
+            textSize = 14.5f
+            setTextColor(black)
+            setHintTextColor(muted)
+            setBackgroundResource(R.drawable.bg_editorial_tile)
+            setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        body.addView(editTitle)
+
+        // 2. Interactive Merge Order List
+        body.addView(TextView(this).apply {
+            text = "MERGE ORDER (TOP TO BOTTOM)"
+            textSize = 11f
+            letterSpacing = 0.06f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (14 * dp).toInt() }
+        })
+        val orderContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        body.addView(orderContainer)
+
+        fun rebuildOrderRows() {
+            orderContainer.removeAllViews()
+            for ((idx, nb) in orderedList.withIndex()) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(R.drawable.bg_editorial_tile)
+                    setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        if (idx > 0) topMargin = (6 * dp).toInt()
+                    }
+                }
+                val numPill = TextView(this).apply {
+                    text = "${idx + 1}"
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(white)
+                    setBackgroundResource(R.drawable.bg_island_active)
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt()).apply {
+                        marginEnd = (10 * dp).toInt()
+                    }
+                }
+                val infoCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = (8 * dp).toInt()
+                    }
+                }
+                infoCol.addView(TextView(this).apply {
+                    text = nb.title
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(black)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                val kind = if (nb.isPdfNotebook) "PDF" else nb.defaultTemplate.label
+                infoCol.addView(TextView(this).apply {
+                    text = "${nb.pageCount} page(s)  •  $kind"
+                    textSize = 11f
+                    setTextColor(muted)
+                })
+                val btnUp = TextView(this).apply {
+                    text = "↑"
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(black)
+                    setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                    gravity = Gravity.CENTER
+                    isEnabled = idx > 0
+                    alpha = if (idx > 0) 1f else 0.3f
+                    layoutParams = LinearLayout.LayoutParams((34 * dp).toInt(), (30 * dp).toInt()).apply {
+                        marginEnd = (6 * dp).toInt()
+                    }
+                    setOnClickListener {
+                        if (idx > 0) {
+                            val item = orderedList.removeAt(idx)
+                            orderedList.add(idx - 1, item)
+                            rebuildOrderRows()
+                        }
+                    }
+                }
+                val btnDown = TextView(this).apply {
+                    text = "↓"
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(black)
+                    setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                    gravity = Gravity.CENTER
+                    isEnabled = idx < orderedList.lastIndex
+                    alpha = if (idx < orderedList.lastIndex) 1f else 0.3f
+                    layoutParams = LinearLayout.LayoutParams((34 * dp).toInt(), (30 * dp).toInt())
+                    setOnClickListener {
+                        if (idx < orderedList.lastIndex) {
+                            val item = orderedList.removeAt(idx)
+                            orderedList.add(idx + 1, item)
+                            rebuildOrderRows()
+                        }
+                    }
+                }
+                row.addView(numPill)
+                row.addView(infoCol)
+                row.addView(btnUp)
+                row.addView(btnDown)
+                orderContainer.addView(row)
+            }
+            EditorialSheetHelper.invalidateSheetOnEink(root)
+        }
+
+        // 3. Move Originals to Trash Toggle
+        val trashRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_tile)
+            setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (14 * dp).toInt() }
+        }
+        val trashCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10 * dp).toInt()
+            }
+        }
+        trashCol.addView(TextView(this).apply {
+            text = "Move Originals to Trash"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+        })
+        trashCol.addView(TextView(this).apply {
+            text = "Keep OFF to preserve original notebooks; Trash recovers for 30 days"
+            textSize = 11f
+            setTextColor(muted)
+        })
+        val btnTrashToggle = TextView(this).apply {
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams((64 * dp).toInt(), (32 * dp).toInt())
+        }
+        fun syncTrashToggle() {
+            EditorialSheetHelper.styleTogglePill(btnTrashToggle, moveOriginalsToTrash)
+        }
+        btnTrashToggle.setOnClickListener {
+            moveOriginalsToTrash = !moveOriginalsToTrash
+            syncTrashToggle()
+            EditorialSheetHelper.invalidateSheetOnEink(root)
+        }
+        trashRow.addView(trashCol)
+        trashRow.addView(btnTrashToggle)
+        body.addView(trashRow)
+
+        // 4. Destination Folder Picker
+        body.addView(TextView(this).apply {
+            text = "DESTINATION FOLDER"
+            textSize = 11f
+            letterSpacing = 0.06f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (14 * dp).toInt() }
+        })
+        val folderContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        body.addView(folderContainer)
+
+        fun rebuildFolderRows() {
+            folderContainer.removeAllViews()
+            fun addRow(label: String, sub: String?, fId: String?, isCreate: Boolean = false) {
+                val isSel = !isCreate && targetFolderId == fId
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundResource(if (isSel) R.drawable.bg_island_active else R.drawable.bg_editorial_tile)
+                    setPadding((14 * dp).toInt(), (9 * dp).toInt(), (14 * dp).toInt(), (9 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        if (folderContainer.childCount > 0) topMargin = (6 * dp).toInt()
+                    }
+                }
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(this).apply {
+                    text = label
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(if (isSel) white else black)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                if (!sub.isNullOrBlank()) {
+                    col.addView(TextView(this).apply {
+                        text = sub
+                        textSize = 11f
+                        setTextColor(if (isSel) 0xFFDDDDDD.toInt() else muted)
+                    })
+                }
+                row.addView(col)
+                row.setOnClickListener {
+                    if (isCreate) {
+                        EditorialSheetHelper.buildInputSheetDialog(
+                            activity = this,
+                            title = "New Folder",
+                            hint = "Folder name",
+                            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS,
+                            confirmText = "Create",
+                        ) { raw ->
+                            val clean = raw.trim()
+                            if (clean.isNotEmpty()) {
+                                val created = repository.createFolder(clean)
+                                currentFolders = repository.listFolders()
+                                targetFolderId = created.id
+                                rebuildFolderRows()
+                            }
+                        }.show()
+                    } else {
+                        targetFolderId = fId
+                        rebuildFolderRows()
+                    }
+                }
+                folderContainer.addView(row)
+            }
+            addRow("Library (Root)", "Top-level main screen", null)
+            for (f in currentFolders) {
+                addRow(f.name, "${f.notebookCount} note(s)", f.id)
+            }
+            addRow("+ Create New Folder...", "Save merged notebook in a new folder", null, isCreate = true)
+            EditorialSheetHelper.invalidateSheetOnEink(root)
+        }
+
+        scroll.addView(body)
+        root.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        root.addView(View(this).apply {
+            setBackgroundColor(0xFFD4D4D4.toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * dp).toInt().coerceAtLeast(1))
+        })
+
+        // Sticky Footer
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
+        }
+        val btnConfirmMerge = TextView(this).apply {
+            text = "Merge ${orderedList.size} Notebooks"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(white)
+            setBackgroundResource(R.drawable.bg_island_active)
+            gravity = Gravity.CENTER
+            setPadding((22 * dp).toInt(), (11 * dp).toInt(), (22 * dp).toInt(), (11 * dp).toInt())
+        }
+        footer.addView(btnConfirmMerge)
+        root.addView(footer)
+
+        val dialog = EditorialSheetHelper.createSheetDialog(this, root, maxWidthDp = 560, widthFraction = 0.90f)
+        btnCancel.setOnClickListener { dialog.dismiss() }
+        btnConfirmMerge.setOnClickListener {
+            val chosenTitle = editTitle.text?.toString()?.trim().orEmpty().ifEmpty { defaultTitle }
+            val orderedIds = orderedList.map { it.id }
+            val chosenFolder = targetFolderId
+            val trashOrig = moveOriginalsToTrash
+            dialog.dismiss()
+            executeBulkMerge(orderedIds, chosenTitle, chosenFolder, trashOrig)
+        }
+
+        syncTrashToggle()
+        rebuildOrderRows()
+        rebuildFolderRows()
+        dialog.show()
+    }
+
+    private fun executeBulkMerge(
+        orderedIds: List<String>,
+        mergedTitle: String,
+        targetFolderId: String?,
+        moveOriginalsToTrash: Boolean,
+    ) {
+        setStatusBanner("Merging ${orderedIds.size} notebooks into \"$mergedTitle\"...")
+        ioExecutor.execute {
+            try {
+                var lastUiMs = 0L
+                val merged = repository.mergeNotebooks(
+                    orderedSourceIds = orderedIds,
+                    mergedTitle = mergedTitle,
+                    targetFolderId = targetFolderId,
+                    moveOriginalsToTrash = moveOriginalsToTrash,
+                ) { donePages, totalPages ->
+                    val now = System.currentTimeMillis()
+                    if (donePages == 1 || donePages == totalPages || now - lastUiMs >= 200L) {
+                        lastUiMs = now
+                        val pct = (donePages * 100 / totalPages.coerceAtLeast(1)).coerceIn(0, 100)
+                        mainHandler.post {
+                            setStatusBanner("Merging page $donePages / $totalPages  ($pct%)...")
+                        }
+                    }
+                }
+                mainHandler.post {
+                    setStatusBanner(null)
+                    setBulkSelectMode(false)
+                    reloadData()
+                    Toast.makeText(
+                        this,
+                        "Merged into \"${merged.title}\" (${merged.pageCount} pages)!",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } catch (t: Throwable) {
+                t.printStackTrace()
+                mainHandler.post {
+                    setStatusBanner(null)
+                    Toast.makeText(this, "Merge failed: ${t.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun showBulkExportPdfDialog(selected: List<NotebookRecord>) {
+        val count = selected.size
+        val defaultTreeUri = StorageSettings.getPdfExportFolderUri(this)
+        val defaultLabel = StorageSettings.getPdfExportFolderLabel(this)
+        val initialQuality = AppUiPrefs.getPdfExportQuality(this)
+
+        ioExecutor.execute {
+            val combinedStats = selected.flatMap { repository.getNotebookExportComplexity(it.id) }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val actions = mutableListOf<EditorialSheetHelper.PdfExportAction>()
+                if (defaultTreeUri != null) {
+                    actions += EditorialSheetHelper.PdfExportAction(
+                        title = "Save All $count PDF(s) to $defaultLabel",
+                        subtitle = "Exports directly into your default PDF folder (mirroring subfolders)",
+                        badge = "DEFAULT",
+                    ) { q ->
+                        executeBulkExportPdfsToFolder(selected, defaultTreeUri, defaultLabel, q)
+                    }
+                }
+                actions += EditorialSheetHelper.PdfExportAction(
+                    title = "Share All $count PDF(s)...",
+                    subtitle = "Export and send all PDFs together via Drive, Email, or system share",
+                ) { q ->
+                    executeBulkExportPdfsAndShare(selected, q)
+                }
+                if (defaultTreeUri == null) {
+                    actions += EditorialSheetHelper.PdfExportAction(
+                        title = "Set Default PDF Export Folder...",
+                        subtitle = "Choose a folder to save batch PDFs directly without sharing",
+                    ) { _ ->
+                        pickPdfExportFolderLauncher.launch(null)
+                    }
+                }
+                EditorialSheetHelper.buildPdfExportSheetDialog(
+                    activity = this,
+                    title = "Batch Export $count PDF(s)",
+                    subtitle = "${combinedStats.size} total page(s)  •  Combined size estimate",
+                    pageStats = combinedStats,
+                    initialQuality = initialQuality,
+                    onQualityChanged = { q -> AppUiPrefs.setPdfExportQuality(this, q) },
+                    actions = actions,
+                    closeText = "Cancel",
+                ).show()
+            }
+        }
+    }
+
+    private fun executeBulkExportPdfsToFolder(
+        selected: List<NotebookRecord>,
+        treeUri: Uri,
+        folderLabel: String,
+        quality: PdfExportQuality,
+    ) {
+        val total = selected.size
+        setStatusBanner("Exporting PDF 1 / $total (${quality.label})...")
+        ioExecutor.execute {
+            var exported = 0
+            var failed = 0
+            for ((idx, nb) in selected.withIndex()) {
+                mainHandler.post {
+                    setStatusBanner("Exporting PDF ${idx + 1} / $total  •  \"${nb.title}\"...")
+                }
+                try {
+                    NoteExporter.exportNotebookPdfToTree(
+                        context = this,
+                        repository = repository,
+                        notebookId = nb.id,
+                        notebookTitle = nb.title,
+                        fallbackWidthPx = 1754,
+                        fallbackHeightPx = 2480,
+                        treeUri = treeUri,
+                        quality = quality,
+                    )
+                    exported++
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    failed++
+                }
+            }
+            mainHandler.post {
+                setStatusBanner(null)
+                setBulkSelectMode(false)
+                val msg = if (failed > 0) {
+                    "Saved $exported PDF(s) to $folderLabel ($failed failed)"
+                } else {
+                    "Saved all $exported PDF(s) (${quality.label}) to $folderLabel!"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun executeBulkExportPdfsAndShare(
+        selected: List<NotebookRecord>,
+        quality: PdfExportQuality,
+    ) {
+        val total = selected.size
+        setStatusBanner("Exporting PDF 1 / $total (${quality.label})...")
+        ioExecutor.execute {
+            val exportedFiles = mutableListOf<File>()
+            for ((idx, nb) in selected.withIndex()) {
+                mainHandler.post {
+                    setStatusBanner("Exporting PDF ${idx + 1} / $total  •  \"${nb.title}\"...")
+                }
+                runCatching {
+                    NoteExporter.exportNotebookPdf(
+                        context = this,
+                        repository = repository,
+                        notebookId = nb.id,
+                        notebookTitle = nb.title,
+                        fallbackWidthPx = 1754,
+                        fallbackHeightPx = 2480,
+                        quality = quality,
+                    )
+                }.getOrNull()?.let { exportedFiles += it }
+            }
+            mainHandler.post {
+                setStatusBanner(null)
+                setBulkSelectMode(false)
+                if (exportedFiles.isEmpty()) {
+                    Toast.makeText(this, "Could not export selected PDFs", Toast.LENGTH_LONG).show()
+                } else {
+                    shareMultiplePdfFilesSystemChooser(exportedFiles)
+                }
+            }
+        }
+    }
+
+    private fun showBulkMoreSheet(selected: List<NotebookRecord>) {
+        val count = selected.size
+        val ids = selected.map { it.id }
+        val nonPdfCount = selected.count { !it.isPdfNotebook }
+        val hasCustomSyncFolder = StorageSettings.getNotebookFolderUri(this) != null
+
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Duplicate Selected",
+            subtitle = "Create independent copies of all $count notebook(s)",
+        ) { executeBulkDuplicate(selected) }
+
+        if (nonPdfCount > 0) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Change Template (All Pages)",
+                subtitle = "Apply Grid, Ruled, Blank, or Cornell across all pages of $nonPdfCount notebook(s)",
+            ) { showBulkTemplatePickerDialog(selected) }
+        }
+
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Change Page Flow",
+            subtitle = "Switch all $count notebook(s) between Paged A4 and Infinite Scroll A4",
+        ) {
+            EditorialSheetHelper.buildActionSheetDialog(
+                activity = this,
+                title = "Page Flow for $count Notebook(s)",
+                subtitle = "Choose reading & writing flow",
+                actions = listOf(
+                    EditorialSheetHelper.SheetAction(
+                        title = "Paged A4",
+                        subtitle = "Classic page-by-page swipe navigation",
+                    ) {
+                        repository.updateScrollModeForNotebooks(ids, NotebookScrollMode.PAGED)
+                        setBulkSelectMode(false)
+                        reloadData()
+                        Toast.makeText(this, "Switched $count notebook(s) to Paged A4", Toast.LENGTH_SHORT).show()
+                    },
+                    EditorialSheetHelper.SheetAction(
+                        title = "Infinite Scroll A4",
+                        subtitle = "Continuous vertical A4 scroll across all pages",
+                    ) {
+                        repository.updateScrollModeForNotebooks(ids, NotebookScrollMode.CONTINUOUS)
+                        setBulkSelectMode(false)
+                        reloadData()
+                        Toast.makeText(this, "Switched $count notebook(s) to Infinite Scroll A4", Toast.LENGTH_SHORT).show()
+                    },
+                ),
+                closeText = "Cancel",
+            ).show()
+        }
+
+        if (hasCustomSyncFolder) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Sync to Backup Folder Now",
+                subtitle = "Export updated .notesalt files to ${StorageSettings.getNotebookFolderLabel(this)}",
+            ) {
+                setStatusBanner("Syncing $count notebook(s) to backup folder...")
+                ioExecutor.execute {
+                    var synced = 0
+                    for ((idx, nb) in selected.withIndex()) {
+                        mainHandler.post {
+                            setStatusBanner("Syncing ${idx + 1} / $count  •  \"${nb.title}\"...")
+                        }
+                        if (runCatching { repository.syncNotebookToCustomFolder(nb.id) }.getOrDefault(false)) {
+                            synced++
+                        }
+                    }
+                    mainHandler.post {
+                        setStatusBanner(null)
+                        setBulkSelectMode(false)
+                        Toast.makeText(this, "Synced $synced notebook(s) to backup folder!", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "More Bulk Actions ($count)",
+            subtitle = "Apply batch operations to selected notebooks",
+            actions = actions,
+            closeText = "Close",
+        ).show()
+    }
+
+    private fun executeBulkDuplicate(selected: List<NotebookRecord>) {
+        val total = selected.size
+        setStatusBanner("Duplicating 1 / $total...")
+        ioExecutor.execute {
+            var created = 0
+            for ((idx, nb) in selected.withIndex()) {
+                mainHandler.post {
+                    setStatusBanner("Duplicating ${idx + 1} / $total  •  \"${nb.title}\"...")
+                }
+                if (runCatching { repository.duplicateNotebook(nb.id) }.getOrNull() != null) {
+                    created++
+                }
+            }
+            mainHandler.post {
+                setStatusBanner(null)
+                setBulkSelectMode(false)
+                reloadData()
+                Toast.makeText(this, "Duplicated $created notebook(s)!", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showBulkTemplatePickerDialog(selected: List<NotebookRecord>) {
+        val dp = resources.displayMetrics.density
+        val black = ContextCompat.getColor(this, R.color.black)
+        val white = ContextCompat.getColor(this, R.color.white)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+        val ids = selected.map { it.id }
+        var chosenTemplate = selected.firstOrNull { !it.isPdfNotebook }?.defaultTemplate ?: PageTemplate.MEDIUM_GRID
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_sheet)
+            setPadding((20 * dp).toInt(), (18 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
+        }
+        root.addView(TextView(this).apply {
+            text = "Change Template (${selected.size} Notebook(s))"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+        })
+        root.addView(TextView(this).apply {
+            text = "Applies the chosen paper template to every non-PDF page across all selected notebooks"
+            textSize = 12f
+            setTextColor(muted)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (4 * dp).toInt() }
+        })
+
+        val hScroll = android.widget.HorizontalScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (14 * dp).toInt() }
+        }
+        val cardsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        hScroll.addView(cardsRow)
+        root.addView(hScroll)
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (18 * dp).toInt() }
+        }
+        val btnCancel = TextView(this).apply {
+            text = "Cancel"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            gravity = Gravity.CENTER
+            setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = (10 * dp).toInt() }
+        }
+        val btnApply = TextView(this).apply {
+            text = "Apply \"${chosenTemplate.label}\""
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(white)
+            setBackgroundResource(R.drawable.bg_island_active)
+            gravity = Gravity.CENTER
+            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (10 * dp).toInt())
+        }
+        footer.addView(btnCancel)
+        footer.addView(btnApply)
+        root.addView(footer)
+
+        EditorialSheetHelper.populateTemplatePicker(
+            inflater = layoutInflater,
+            container = cardsRow,
+            initialSelection = chosenTemplate,
+        ) { tpl ->
+            chosenTemplate = tpl
+            btnApply.text = "Apply \"${tpl.label}\""
+            EditorialSheetHelper.invalidateSheetOnEink(root)
+        }
+
+        val dialog = EditorialSheetHelper.createSheetDialog(this, root, maxWidthDp = 540, widthFraction = 0.88f)
+        btnCancel.setOnClickListener { dialog.dismiss() }
+        btnApply.setOnClickListener {
+            dialog.dismiss()
+            ioExecutor.execute {
+                val updatedPages = repository.updateTemplateForNotebooks(ids, chosenTemplate)
+                for (id in ids) {
+                    NotebookThumbnailCache.invalidateNotebook(this, id)
+                }
+                mainHandler.post {
+                    setBulkSelectMode(false)
+                    reloadData()
+                    Toast.makeText(
+                        this,
+                        "Applied \"${chosenTemplate.label}\" to $updatedPages page(s)!",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+        dialog.show()
+    }
+
     private fun showRenameNotebookDialog(notebook: NotebookRecord) {
         EditorialSheetHelper.buildInputSheetDialog(
             activity = this,
@@ -2155,15 +3175,15 @@ class LibraryActivity : AppCompatActivity() {
                 }
                 TYPE_NOTEBOOK_COMPACT -> {
                     val b = ItemNotebookCardCompactBinding.inflate(inflater, parent, false)
-                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
+                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookSelectBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
                 }
                 TYPE_NOTEBOOK_ROW -> {
                     val b = ItemNotebookRowBinding.inflate(inflater, parent, false)
-                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
+                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookSelectBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
                 }
                 else -> {
                     val b = ItemNotebookCardBinding.inflate(inflater, parent, false)
-                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
+                    NotebookVH(b.root, b.notebookCoverFrame, b.notebookThumb, b.notebookPdfBadge, b.notebookSelectBadge, b.notebookPageBadge, b.notebookTitle, b.notebookMeta, b.notebookMenuBtn)
                 }
             }
         }
@@ -2179,8 +3199,18 @@ class LibraryActivity : AppCompatActivity() {
                     h.countPill.text = countWord
                     h.title.text = f.name
                     h.subtitle.text = if (currentViewMode == LibraryViewMode.LIST) "Folder" else "Folder  •  $countWord"
-                    h.itemView.setOnClickListener { openFolder(f) }
-                    h.menuBtn.setOnClickListener { showFolderMenu(f) }
+                    h.itemView.alpha = if (isBulkSelectMode) 0.45f else 1f
+                    h.menuBtn.visibility = if (isBulkSelectMode) View.INVISIBLE else View.VISIBLE
+                    h.itemView.setOnClickListener {
+                        if (isBulkSelectMode) {
+                            Toast.makeText(this@LibraryActivity, "Tap Done to open folders", Toast.LENGTH_SHORT).show()
+                        } else {
+                            openFolder(f)
+                        }
+                    }
+                    h.menuBtn.setOnClickListener {
+                        if (!isBulkSelectMode) showFolderMenu(f)
+                    }
                 }
                 is GridEntry.NotebookEntry -> {
                     val h = holder as NotebookVH
@@ -2212,8 +3242,50 @@ class LibraryActivity : AppCompatActivity() {
                         }
                     }
 
-                    h.itemView.setOnClickListener { openNotebook(nb) }
-                    h.menuBtn.setOnClickListener { showNotebookMenu(nb) }
+                    val black = ContextCompat.getColor(this@LibraryActivity, R.color.black)
+                    val white = ContextCompat.getColor(this@LibraryActivity, R.color.white)
+                    if (isBulkSelectMode) {
+                        val orderNum = BulkNotebookPlanner.selectionOrderNumber(selectedNotebookIds, nb.id)
+                        val isSelected = orderNum > 0
+                        h.selectBadge.visibility = View.VISIBLE
+                        h.menuBtn.visibility = View.GONE
+                        if (isSelected) {
+                            h.selectBadge.text = orderNum.toString()
+                            h.selectBadge.setBackgroundResource(R.drawable.bg_island_active)
+                            h.selectBadge.setTextColor(white)
+                        } else {
+                            h.selectBadge.text = ""
+                            h.selectBadge.setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                            h.selectBadge.setTextColor(black)
+                        }
+                        if (currentViewMode == LibraryViewMode.LIST) {
+                            h.itemView.setBackgroundResource(
+                                if (isSelected) R.drawable.bg_editorial_card_selected else R.drawable.bg_editorial_tile,
+                            )
+                            h.coverFrame.setBackgroundResource(R.drawable.bg_editorial_thumb)
+                        } else {
+                            h.coverFrame.setBackgroundResource(
+                                if (isSelected) R.drawable.bg_editorial_card_selected else R.drawable.bg_editorial_thumb,
+                            )
+                        }
+                        h.itemView.setOnClickListener { toggleNotebookSelection(nb.id) }
+                        h.itemView.setOnLongClickListener(null)
+                    } else {
+                        h.selectBadge.visibility = View.GONE
+                        h.menuBtn.visibility = View.VISIBLE
+                        if (currentViewMode == LibraryViewMode.LIST) {
+                            h.itemView.setBackgroundResource(R.drawable.bg_editorial_tile)
+                        }
+                        h.coverFrame.setBackgroundResource(R.drawable.bg_editorial_thumb)
+                        h.itemView.setOnClickListener { openNotebook(nb) }
+                        h.itemView.setOnLongClickListener {
+                            enterBulkSelectWith(nb.id)
+                            true
+                        }
+                    }
+                    h.menuBtn.setOnClickListener {
+                        if (!isBulkSelectMode) showNotebookMenu(nb)
+                    }
                 }
             }
         }
@@ -2231,6 +3303,7 @@ class LibraryActivity : AppCompatActivity() {
             val coverFrame: FrameLayout,
             val thumb: ImageView,
             val pdfBadge: TextView,
+            val selectBadge: TextView,
             val pageBadge: TextView,
             val title: TextView,
             val meta: TextView,

@@ -11,6 +11,19 @@
     android:paddingHorizontal="12dp"
     android:paddingVertical="10dp">
 
+    <!-- Bulk-select numbered circle badge (visible only during Bulk Select mode) -->
+    <TextView
+        android:id="@+id/notebook_select_badge"
+        android:layout_width="28dp"
+        android:layout_height="28dp"
+        android:layout_marginEnd="12dp"
+        android:background="@drawable/bg_editorial_pill_btn"
+        android:gravity="center"
+        android:textColor="@color/black"
+        android:textSize="12sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <!-- Compact Framed Cover Thumbnail -->
     <FrameLayout
         android:id="@+id/notebook_cover_frame"

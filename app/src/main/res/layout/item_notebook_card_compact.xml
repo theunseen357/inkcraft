@@ -38,6 +38,19 @@
             android:visibility="gone" />
 
         <TextView
+            android:id="@+id/notebook_select_badge"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="5dp"
+            android:background="@drawable/bg_editorial_pill_btn"
+            android:gravity="center"
+            android:textColor="@color/black"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/notebook_page_badge"
             android:layout_width="wrap_content"
             android:layout_height="19dp"

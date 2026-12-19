@@ -811,6 +811,385 @@ class NoteRepository private constructor(private val appContext: Context) {
         )
     }
 
+    /** Moves multiple notebooks to [folderId] (or Library root when null) in one atomic transaction. */
+    @Synchronized
+    fun moveNotebooksToFolder(notebookIds: List<String>, folderId: String?): Int {
+        if (notebookIds.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        var moved = 0
+        db.beginTransaction()
+        try {
+            for (id in notebookIds) {
+                moved += db.update(
+                    "notebooks",
+                    ContentValues().apply {
+                        if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+                        put("updated_at", now)
+                    },
+                    "id = ? AND deleted_at = 0",
+                    arrayOf(id),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        for (id in notebookIds) {
+            syncNotebookToCustomFolderAsync(id)
+        }
+        return moved
+    }
+
+    /** Soft-deletes multiple notebooks to Trash (30-day recovery) in one atomic transaction. */
+    @Synchronized
+    fun deleteNotebooks(notebookIds: List<String>): Int {
+        if (notebookIds.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        var deleted = 0
+        db.beginTransaction()
+        try {
+            for (id in notebookIds) {
+                deleted += db.update(
+                    "notebooks",
+                    ContentValues().apply { put("deleted_at", now) },
+                    "id = ? AND deleted_at = 0",
+                    arrayOf(id),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return deleted
+    }
+
+    /** Applies [template] to every non-PDF page & default_template across all [notebookIds]. */
+    @Synchronized
+    fun updateTemplateForNotebooks(notebookIds: List<String>, template: PageTemplate): Int {
+        if (notebookIds.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        var updatedPages = 0
+        db.beginTransaction()
+        try {
+            for (nbId in notebookIds) {
+                updatedPages += db.update(
+                    "pages",
+                    ContentValues().apply {
+                        put("template", template.id)
+                        put("updated_at", now)
+                    },
+                    "notebook_id = ? AND pdf_page_index < 0",
+                    arrayOf(nbId),
+                )
+                db.update(
+                    "notebooks",
+                    ContentValues().apply {
+                        put("default_template", template.id)
+                        put("updated_at", now)
+                    },
+                    "id = ?",
+                    arrayOf(nbId),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        for (nbId in notebookIds) {
+            syncNotebookToCustomFolderAsync(nbId)
+        }
+        return updatedPages
+    }
+
+    /** Updates the page flow ([NotebookScrollMode]) across all [notebookIds]. */
+    @Synchronized
+    fun updateScrollModeForNotebooks(notebookIds: List<String>, scrollMode: NotebookScrollMode): Int {
+        if (notebookIds.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        var updated = 0
+        db.beginTransaction()
+        try {
+            for (nbId in notebookIds) {
+                updated += db.update(
+                    "notebooks",
+                    ContentValues().apply {
+                        put("scroll_mode", scrollMode.id)
+                        put("updated_at", now)
+                    },
+                    "id = ?",
+                    arrayOf(nbId),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return updated
+    }
+
+    /**
+     * Deep-copies a notebook (all pages, strokes, independent image files, and optional PDF)
+     * as "<Title> (Copy)" inside the same folder.
+     */
+    @Synchronized
+    fun duplicateNotebook(notebookId: String): NotebookRecord? {
+        val src = getNotebook(notebookId) ?: return null
+        val srcPages = listPages(notebookId)
+        val now = System.currentTimeMillis()
+        val newNbId = UUID.randomUUID().toString()
+        val newTitle = "${src.title} (Copy)"
+        val copiedFiles = mutableListOf<File>()
+        val newPdfPath = src.pdfPath?.let { p ->
+            val srcPdf = File(p)
+            if (srcPdf.exists()) {
+                val destPdf = File(pdfStorageDir, "$newNbId.pdf")
+                srcPdf.copyTo(destPdf, overwrite = true)
+                copiedFiles += destPdf
+                destPdf.absolutePath
+            } else {
+                null
+            }
+        }
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", newNbId)
+                if (src.folderId != null) put("folder_id", src.folderId) else putNull("folder_id")
+                put("title", newTitle)
+                put("default_template", src.defaultTemplate.id)
+                if (newPdfPath != null) put("pdf_path", newPdfPath) else putNull("pdf_path")
+                put("scroll_mode", src.scrollMode.id)
+                put("created_at", now)
+                put("updated_at", now)
+            })
+            for ((idx, p) in srcPages.withIndex()) {
+                val newPageId = UUID.randomUUID().toString()
+                val rawBlob = loadRawShapesBlob(p.id)
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", newPageId)
+                    put("notebook_id", newNbId)
+                    put("page_index", idx)
+                    put("template", p.template.id)
+                    put("pdf_page_index", if (newPdfPath != null) p.pdfPageIndex else -1)
+                    put("width_px", p.widthPx)
+                    put("height_px", p.heightPx)
+                    put("shapes_blob", rawBlob)
+                    put("updated_at", now)
+                })
+                for (img in listPageImages(p.id)) {
+                    val srcImg = File(img.filePath)
+                    if (!srcImg.exists()) continue
+                    val newImgId = UUID.randomUUID().toString()
+                    val ext = srcImg.extension.ifBlank { "png" }
+                    val destImg = File(imageStorageDir, "$newImgId.$ext")
+                    srcImg.copyTo(destImg, overwrite = true)
+                    copiedFiles += destImg
+                    db.insertOrThrow("page_images", null, ContentValues().apply {
+                        put("id", newImgId)
+                        put("page_id", newPageId)
+                        put("file_path", destImg.absolutePath)
+                        put("x", img.x)
+                        put("y", img.y)
+                        put("width", img.width)
+                        put("height", img.height)
+                        put("z_order", img.zOrder)
+                    })
+                }
+            }
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            for (f in copiedFiles) runCatching { f.delete() }
+            throw t
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(newNbId)
+        return NotebookRecord(
+            id = newNbId,
+            folderId = src.folderId,
+            title = newTitle,
+            defaultTemplate = src.defaultTemplate,
+            createdAt = now,
+            updatedAt = now,
+            pageCount = srcPages.size,
+            pdfPath = newPdfPath,
+            scrollMode = src.scrollMode,
+        )
+    }
+
+    /**
+     * Merges [orderedSourceIds] sequentially into one new notebook, preserving every page's strokes,
+     * templates, embedded images (copied independently so deleting originals is 100% safe), and PDF
+     * backgrounds (single PDF copied verbatim; multiple distinct PDFs concatenated cleanly).
+     * Streams page-by-page so even merging huge 150-page notebooks keeps constant low RAM.
+     */
+    @Synchronized
+    fun mergeNotebooks(
+        orderedSourceIds: List<String>,
+        mergedTitle: String,
+        targetFolderId: String?,
+        moveOriginalsToTrash: Boolean = false,
+        onProgress: ((Int, Int) -> Unit)? = null,
+    ): NotebookRecord {
+        val sources = orderedSourceIds.mapNotNull { getNotebook(it) }
+        require(sources.size >= 2) { "Select at least 2 notebooks to merge" }
+
+        val pagesBySource = sources.map { src -> src to listPages(src.id) }
+        val totalPages = pagesBySource.sumOf { it.second.size }.coerceAtLeast(1)
+
+        val now = System.currentTimeMillis()
+        val mergedId = UUID.randomUUID().toString()
+        val trimmedTitle = mergedTitle.trim().ifEmpty { "${sources.first().title} (Merged)" }
+        val primaryTemplate = sources.firstOrNull { !it.isPdfNotebook }?.defaultTemplate
+            ?: sources.first().defaultTemplate
+        val primaryScrollMode = sources.first().scrollMode
+
+        // Resolve PDF backgrounds across sources cleanly
+        val referencedPdfSources = mutableListOf<Pair<String, Int>>()
+        val distinctPdfPaths = LinkedHashSet<String>()
+        for ((src, srcPages) in pagesBySource) {
+            val pdfPath = src.pdfPath?.takeIf { File(it).exists() } ?: continue
+            for (p in srcPages) {
+                if (p.pdfPageIndex >= 0) {
+                    distinctPdfPaths += pdfPath
+                    referencedPdfSources += pdfPath to p.pdfPageIndex
+                }
+            }
+        }
+
+        val copiedFiles = mutableListOf<File>()
+        val mergedPdfPath: String? = when (distinctPdfPaths.size) {
+            0 -> null
+            1 -> {
+                val srcPdf = File(distinctPdfPaths.first())
+                val destPdf = File(pdfStorageDir, "$mergedId.pdf")
+                srcPdf.copyTo(destPdf, overwrite = true)
+                copiedFiles += destPdf
+                destPdf.absolutePath
+            }
+            else -> {
+                val destPdf = File(pdfStorageDir, "$mergedId.pdf")
+                PdfPageRenderer.mergePdfPagesToFile(referencedPdfSources, destPdf)
+                copiedFiles += destPdf
+                destPdf.absolutePath
+            }
+        }
+        val remapPdfIndices = distinctPdfPaths.size >= 2
+
+        val db = dbHelper.writableDatabase
+        var outPageIdx = 0
+        var nextRemappedPdfIdx = 0
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("notebooks", null, ContentValues().apply {
+                put("id", mergedId)
+                if (targetFolderId != null) put("folder_id", targetFolderId) else putNull("folder_id")
+                put("title", trimmedTitle)
+                put("default_template", primaryTemplate.id)
+                if (mergedPdfPath != null) put("pdf_path", mergedPdfPath) else putNull("pdf_path")
+                put("scroll_mode", primaryScrollMode.id)
+                put("created_at", now)
+                put("updated_at", now)
+            })
+
+            for ((src, srcPages) in pagesBySource) {
+                val srcHasPdf = src.pdfPath != null && File(src.pdfPath).exists()
+                for (p in srcPages) {
+                    val newPageId = UUID.randomUUID().toString()
+                    val rawBlob = loadRawShapesBlob(p.id)
+                    val outPdfPageIndex = when {
+                        mergedPdfPath == null || !srcHasPdf || p.pdfPageIndex < 0 -> -1
+                        remapPdfIndices -> nextRemappedPdfIdx++
+                        else -> p.pdfPageIndex
+                    }
+                    db.insertOrThrow("pages", null, ContentValues().apply {
+                        put("id", newPageId)
+                        put("notebook_id", mergedId)
+                        put("page_index", outPageIdx)
+                        put("template", p.template.id)
+                        put("pdf_page_index", outPdfPageIndex)
+                        put("width_px", p.widthPx)
+                        put("height_px", p.heightPx)
+                        put("shapes_blob", rawBlob)
+                        put("updated_at", now)
+                    })
+                    for (img in listPageImages(p.id)) {
+                        val srcImg = File(img.filePath)
+                        if (!srcImg.exists()) continue
+                        val newImgId = UUID.randomUUID().toString()
+                        val ext = srcImg.extension.ifBlank { "png" }
+                        val destImg = File(imageStorageDir, "$newImgId.$ext")
+                        srcImg.copyTo(destImg, overwrite = true)
+                        copiedFiles += destImg
+                        db.insertOrThrow("page_images", null, ContentValues().apply {
+                            put("id", newImgId)
+                            put("page_id", newPageId)
+                            put("file_path", destImg.absolutePath)
+                            put("x", img.x)
+                            put("y", img.y)
+                            put("width", img.width)
+                            put("height", img.height)
+                            put("z_order", img.zOrder)
+                        })
+                    }
+                    outPageIdx++
+                    onProgress?.invoke(outPageIdx, totalPages)
+                }
+            }
+
+            if (outPageIdx == 0) {
+                db.insertOrThrow("pages", null, ContentValues().apply {
+                    put("id", UUID.randomUUID().toString())
+                    put("notebook_id", mergedId)
+                    put("page_index", 0)
+                    put("template", primaryTemplate.id)
+                    put("pdf_page_index", -1)
+                    put("width_px", 0)
+                    put("height_px", 0)
+                    put("shapes_blob", ByteArray(0))
+                    put("updated_at", now)
+                })
+                outPageIdx = 1
+            }
+
+            if (moveOriginalsToTrash) {
+                for (src in sources) {
+                    db.update(
+                        "notebooks",
+                        ContentValues().apply { put("deleted_at", now) },
+                        "id = ?",
+                        arrayOf(src.id),
+                    )
+                }
+            }
+
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            for (f in copiedFiles) runCatching { f.delete() }
+            throw t
+        } finally {
+            db.endTransaction()
+        }
+
+        syncNotebookToCustomFolderAsync(mergedId)
+        return NotebookRecord(
+            id = mergedId,
+            folderId = targetFolderId,
+            title = trimmedTitle,
+            defaultTemplate = primaryTemplate,
+            createdAt = now,
+            updatedAt = now,
+            pageCount = outPageIdx,
+            pdfPath = mergedPdfPath,
+            scrollMode = primaryScrollMode,
+        )
+    }
+
     @Synchronized
     fun restoreNotebook(notebookId: String) {
         val nb = getNotebook(notebookId)
