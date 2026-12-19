@@ -461,6 +461,115 @@ class BooxNoteImporterTest {
         assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/pageModel/pb/123"))
     }
 
+    @Test
+    fun streamsLargeMultiPageZipFileOnePageAtATimeViaSink() {
+        val noteId = "55555555555555555555555555555555"
+        val totalPages = 25
+        val pageIds = (0 until totalPages).map { idx ->
+            String.format("%032x", idx + 1)
+        }
+        val activePagesJson = """{"pageNameList":[${pageIds.joinToString(",") { "\"$it\"" }}]}"""
+        val noteInfoPb = encodeNoteTree(
+            noteId = noteId,
+            name = "Large Signals Notebook",
+            activePagesJson = activePagesJson,
+            canvasW = 1860f,
+            canvasH = 2480f,
+        )
+
+        val tmpZip = File.createTempFile("boox_stream_test_", ".note")
+        try {
+            tmpZip.outputStream().use { fos ->
+                ZipOutputStream(fos).use { zos ->
+                    putEntry(zos, "$noteId/note/pb/note_info", noteInfoPb)
+                    // Include heavy stash/ junk entry that ZipFileArchiveSource must skip entirely
+                    putEntry(zos, "$noteId/stash/archivedShape/junk/deleted.zip", ByteArray(4096) { 7 })
+                    for ((idx, pageId) in pageIds.withIndex()) {
+                        val pointsId = String.format("00000000-0000-0000-0000-%012x", idx + 100)
+                        val strokeId = String.format("11111111-1111-1111-1111-%012x", idx + 100)
+                        val shapePb = encodeShapeContainer(
+                            strokeUuid = strokeId,
+                            colorArgb = 0xFF000000L,
+                            strokeWidth = 0.6f,
+                            penType = 2L,
+                            pointsUuid = pointsId,
+                        )
+                        val ptsBin = encodePointsFile(
+                            pageId = pageId,
+                            pointsId = pointsId,
+                            strokeId = strokeId,
+                            points = listOf(
+                                Triple(100f + idx * 10f, 200f + idx * 5f, 2048),
+                                Triple(400f + idx * 10f, 500f + idx * 5f, 3072),
+                            ),
+                        )
+                        putEntry(zos, "$noteId/shape/$pageId#group1#1000.zip", zipSingleEntry("shapes.pb", shapePb))
+                        putEntry(zos, "$noteId/point/$pageId/$pageId#$pointsId#points", ptsBin)
+                    }
+                }
+            }
+
+            val receivedPageIndices = mutableListOf<Int>()
+            val receivedFirstPointX = mutableListOf<Float>()
+            var startedCount = 0
+            var completedCount = 0
+            var observedHeader: BooxNoteImporter.BooxNotebookHeader? = null
+
+            BooxNoteImporter.streamFromFile(
+                file = tmpZip,
+                fallbackTitle = "Fallback",
+                targetWidthPx = 1754,
+                targetHeightPx = 2480,
+                sink = object : BooxNoteImporter.BooxImportSink {
+                    override fun onNotebookStart(header: BooxNoteImporter.BooxNotebookHeader) {
+                        startedCount++
+                        observedHeader = header
+                    }
+
+                    override fun onPageParsed(
+                        pageIndex: Int,
+                        totalPages: Int,
+                        page: BooxNoteImporter.ParsedBooxPage,
+                    ) {
+                        assertEquals(25, totalPages)
+                        assertEquals(1754, page.width)
+                        assertEquals(2480, page.height)
+                        assertEquals(1, page.shapes.size)
+                        receivedPageIndices += pageIndex
+                        receivedFirstPointX += page.shapes[0].touchPointList.get(0).x
+                    }
+
+                    override fun onNotebookComplete(header: BooxNoteImporter.BooxNotebookHeader) {
+                        completedCount++
+                    }
+                },
+            )
+
+            assertEquals(1, startedCount)
+            assertEquals(1, completedCount)
+            assertEquals("Large Signals Notebook", observedHeader?.title)
+            assertEquals(totalPages, observedHeader?.totalPages)
+            assertEquals((0 until totalPages).toList(), receivedPageIndices)
+
+            // Verify streamed output matches parseFromFile() identically on every single page
+            val direct = BooxNoteImporter.parseFromFile(tmpZip, targetWidthPx = 1754, targetHeightPx = 2480)
+            assertEquals(1, direct.size)
+            assertEquals(totalPages, direct[0].pages.size)
+            val expectedScale = 1754f / 1860f
+            for (idx in 0 until totalPages) {
+                val expectedX = (100f + idx * 10f) * expectedScale
+                assertEquals(expectedX, receivedFirstPointX[idx], 0.05f)
+                assertEquals(
+                    direct[0].pages[idx].shapes[0].touchPointList.get(0).x,
+                    receivedFirstPointX[idx],
+                    0.001f,
+                )
+            }
+        } finally {
+            tmpZip.delete()
+        }
+    }
+
     private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
         zos.putNextEntry(ZipEntry(name))
         zos.write(data)

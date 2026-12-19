@@ -731,10 +731,16 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun setStatusBanner(msg: String?) {
         if (msg.isNullOrBlank()) {
-            binding.txtStatusBanner.visibility = View.GONE
+            if (binding.txtStatusBanner.visibility != View.GONE) {
+                binding.txtStatusBanner.visibility = View.GONE
+                runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+            }
         } else {
+            val wasHidden = binding.txtStatusBanner.visibility != View.VISIBLE
             binding.txtStatusBanner.text = msg
             binding.txtStatusBanner.visibility = View.VISIBLE
+            val target = if (wasHidden) binding.root else binding.txtStatusBanner
+            runCatching { EpdController.invalidate(target, UpdateMode.DU) }
         }
     }
 
@@ -1135,14 +1141,82 @@ class LibraryActivity : AppCompatActivity() {
         return metrics.pageWidthPx to metrics.pageHeightPx
     }
 
+    private inner class StreamingBooxSink(
+        private val isMultiBatch: Boolean,
+        private val createdOut: MutableList<NotebookRecord>,
+        private val fileProgressPrefix: String = "",
+    ) : BooxNoteImporter.BooxImportSink {
+        private var activeNotebookId: String? = null
+        private var activeFolderId: String? = null
+        private var pagesWritten: Int = 0
+        private var lastUiUpdateMs: Long = 0L
+
+        override fun onNotebookStart(header: BooxNoteImporter.BooxNotebookHeader) {
+            val folderId = resolveImportedBooxFolderId(header.folderName, isMultiBatch = isMultiBatch)
+            activeFolderId = folderId
+            pagesWritten = 0
+            activeNotebookId = repository.beginStreamingBooxNotebook(
+                title = header.title,
+                folderId = folderId,
+                defaultTemplate = header.defaultTemplate,
+            )
+            lastUiUpdateMs = 0L
+            val prefix = if (fileProgressPrefix.isNotEmpty()) "$fileProgressPrefix  •  " else ""
+            mainHandler.post {
+                setStatusBanner("${prefix}Importing \"${header.title}\" (${header.totalPages} pages)...")
+            }
+        }
+
+        override fun onPageParsed(pageIndex: Int, totalPages: Int, page: BooxNoteImporter.ParsedBooxPage) {
+            val nbId = activeNotebookId ?: return
+            repository.appendStreamingBooxPage(nbId, pageIndex, page)
+            pagesWritten++
+            val now = System.currentTimeMillis()
+            if (pageIndex == 0 || pageIndex == totalPages - 1 || now - lastUiUpdateMs >= 200L) {
+                lastUiUpdateMs = now
+                val pct = ((pageIndex + 1) * 100 / totalPages.coerceAtLeast(1)).coerceIn(0, 100)
+                val prefix = if (fileProgressPrefix.isNotEmpty()) "$fileProgressPrefix  •  " else ""
+                mainHandler.post {
+                    setStatusBanner("${prefix}Importing page ${pageIndex + 1} / $totalPages  ($pct%)...")
+                }
+            }
+        }
+
+        override fun onNotebookComplete(header: BooxNoteImporter.BooxNotebookHeader) {
+            val nbId = activeNotebookId ?: return
+            createdOut += repository.finishStreamingBooxNotebook(
+                notebookId = nbId,
+                folderId = activeFolderId,
+                title = header.title,
+                defaultTemplate = header.defaultTemplate,
+                pageCount = pagesWritten,
+            )
+            activeNotebookId = null
+        }
+
+        fun abortIfIncomplete() {
+            activeNotebookId?.let { repository.abortStreamingBooxNotebook(it) }
+            activeNotebookId = null
+        }
+    }
+
     private fun importBooxNoteFile(file: File) {
         val (targetW, targetH) = computeTargetA4CanvasSizePx()
-        setStatusBanner("Parsing Boox .note archive \"${file.name}\"...")
+        setStatusBanner("Opening Boox archive \"${file.name}\"...")
         ioExecutor.execute {
+            val created = mutableListOf<NotebookRecord>()
+            val sink = StreamingBooxSink(isMultiBatch = false, createdOut = created)
             try {
-                val parsed = BooxNoteImporter.parseFromFile(file, targetW, targetH)
-                persistParsedBooxNotebooks(parsed, file.name)
+                BooxNoteImporter.streamFromFile(
+                    file = file,
+                    fallbackTitle = file.nameWithoutExtension,
+                    targetWidthPx = targetW,
+                    targetHeightPx = targetH,
+                    sink = sink,
+                )
+                finishBooxImportOnMain(created, file.name)
             } catch (t: Throwable) {
+                sink.abortIfIncomplete()
                 t.printStackTrace()
                 mainHandler.post {
                     setStatusBanner(null)
@@ -1171,28 +1245,35 @@ class LibraryActivity : AppCompatActivity() {
             val defaultBatchFolderId = activeFolder?.id
             for ((index, uri) in uris.withIndex()) {
                 val name = queryDisplayName(uri) ?: "Boox Note ${index + 1}"
+                val stepPrefix = "File ${index + 1}/${uris.size}"
                 mainHandler.post {
-                    setStatusBanner("Importing ${index + 1} / ${uris.size}: $name...")
+                    setStatusBanner("$stepPrefix  •  Preparing \"$name\"...")
                 }
+                var activeSink: StreamingBooxSink? = null
                 try {
                     if (name.lowercase(Locale.US).endsWith(".pdf")) {
                         repository.importPdfNotebook(uri, null, name, defaultBatchFolderId)
                         importedCount++
                     } else {
-                        val parsed = BooxNoteImporter.parseFromUri(
+                        val batchCreated = mutableListOf<NotebookRecord>()
+                        val sink = StreamingBooxSink(
+                            isMultiBatch = true,
+                            createdOut = batchCreated,
+                            fileProgressPrefix = stepPrefix,
+                        )
+                        activeSink = sink
+                        BooxNoteImporter.streamFromUri(
                             context = this,
                             uri = uri,
                             fallbackName = name.removeSuffix(".note").removeSuffix(".zip"),
                             targetWidthPx = targetW,
                             targetHeightPx = targetH,
+                            sink = sink,
                         )
-                        for (bn in parsed) {
-                            val folderId = resolveImportedBooxFolderId(bn, isMultiBatch = true)
-                            repository.createNotebookFromBooxImport(bn, folderId)
-                            importedCount++
-                        }
+                        importedCount += batchCreated.size
                     }
                 } catch (t: Throwable) {
+                    activeSink?.abortIfIncomplete()
                     t.printStackTrace()
                     failedCount++
                 }
@@ -1211,12 +1292,12 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun resolveImportedBooxFolderId(
-        bn: BooxNoteImporter.ParsedBooxNotebook,
+        folderName: String?,
         isMultiBatch: Boolean,
     ): String? {
         val currentFolder = activeFolder?.id
         if (currentFolder != null) return currentFolder
-        val booxFolder = bn.folderName?.trim()?.takeIf { it.isNotEmpty() }
+        val booxFolder = folderName?.trim()?.takeIf { it.isNotEmpty() }
         if (booxFolder != null) {
             return repository.findOrCreateFolder(booxFolder).id
         }
@@ -1225,12 +1306,22 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun importBooxNoteUri(uri: Uri, fallbackName: String) {
         val (targetW, targetH) = computeTargetA4CanvasSizePx()
-        setStatusBanner("Parsing Boox .note archive...")
+        setStatusBanner("Preparing Boox archive \"$fallbackName\"...")
         ioExecutor.execute {
+            val created = mutableListOf<NotebookRecord>()
+            val sink = StreamingBooxSink(isMultiBatch = false, createdOut = created)
             try {
-                val parsed = BooxNoteImporter.parseFromUri(this, uri, fallbackName, targetW, targetH)
-                persistParsedBooxNotebooks(parsed, fallbackName)
+                BooxNoteImporter.streamFromUri(
+                    context = this,
+                    uri = uri,
+                    fallbackName = fallbackName,
+                    targetWidthPx = targetW,
+                    targetHeightPx = targetH,
+                    sink = sink,
+                )
+                finishBooxImportOnMain(created, fallbackName)
             } catch (t: Throwable) {
+                sink.abortIfIncomplete()
                 t.printStackTrace()
                 mainHandler.post {
                     setStatusBanner(null)
@@ -1240,11 +1331,11 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun persistParsedBooxNotebooks(
-        parsed: List<BooxNoteImporter.ParsedBooxNotebook>,
+    private fun finishBooxImportOnMain(
+        createdList: List<NotebookRecord>,
         sourceLabel: String,
     ) {
-        if (parsed.isEmpty()) {
+        if (createdList.isEmpty()) {
             mainHandler.post {
                 setStatusBanner(null)
                 Toast.makeText(
@@ -1255,20 +1346,16 @@ class LibraryActivity : AppCompatActivity() {
             }
             return
         }
-        val isBatch = parsed.size > 1
-        val createdList = mutableListOf<NotebookRecord>()
-        for (bn in parsed) {
-            val targetFolderId = resolveImportedBooxFolderId(bn, isMultiBatch = isBatch)
-            createdList += repository.createNotebookFromBooxImport(bn, targetFolderId)
-        }
         mainHandler.post {
             setStatusBanner(null)
             reloadData()
-            Toast.makeText(
-                this,
-                "Imported ${createdList.size} Boox notebook(s)!",
-                Toast.LENGTH_LONG,
-            ).show()
+            val summary = if (createdList.size == 1) {
+                val nb = createdList.first()
+                "Imported \"${nb.title}\" (${nb.pageCount} pages)!"
+            } else {
+                "Imported ${createdList.size} Boox notebooks!"
+            }
+            Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
             if (createdList.size == 1) {
                 openNotebook(createdList.first())
             }

@@ -664,6 +664,112 @@ class NoteRepository private constructor(private val appContext: Context) {
         return NotebookRecord(nbId, folderId, trimmed, defaultTpl, now, now, effectivePages.size, null)
     }
 
+    /**
+     * Begins a constant-RAM streaming Boox `.note` import by creating the notebook row upfront.
+     * Follow with [appendStreamingBooxPage] for each page and finish with [finishStreamingBooxNotebook]
+     * (or clean up via [abortStreamingBooxNotebook] on failure).
+     */
+    @Synchronized
+    fun beginStreamingBooxNotebook(
+        title: String,
+        folderId: String?,
+        defaultTemplate: PageTemplate,
+    ): String {
+        val trimmed = title.trim().ifEmpty { "Boox Note" }
+        val now = System.currentTimeMillis()
+        val nbId = UUID.randomUUID().toString()
+        dbHelper.writableDatabase.insertOrThrow("notebooks", null, ContentValues().apply {
+            put("id", nbId)
+            if (folderId != null) put("folder_id", folderId) else putNull("folder_id")
+            put("title", trimmed)
+            put("default_template", defaultTemplate.id)
+            putNull("pdf_path")
+            put("created_at", now)
+            put("updated_at", now)
+        })
+        return nbId
+    }
+
+    /**
+     * Encodes and persists a single streamed Boox page (+ its embedded images) immediately to SQLite
+     * so all TouchPoint objects from this page can be garbage-collected before parsing the next page.
+     */
+    @Synchronized
+    fun appendStreamingBooxPage(
+        notebookId: String,
+        pageIndex: Int,
+        page: BooxNoteImporter.ParsedBooxPage,
+    ) {
+        val now = System.currentTimeMillis()
+        val pageId = UUID.randomUUID().toString()
+        val encodedShapes = ShapeCodec.encodeShapes(page.shapes)
+        val savedImageFiles = mutableListOf<File>()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("pages", null, ContentValues().apply {
+                put("id", pageId)
+                put("notebook_id", notebookId)
+                put("page_index", pageIndex)
+                put("template", page.template.id)
+                put("pdf_page_index", -1)
+                put("width_px", page.width)
+                put("height_px", page.height)
+                put("shapes_blob", encodedShapes)
+                put("updated_at", now)
+            })
+            for (img in page.images) {
+                if (img.bytes.isEmpty()) continue
+                val ext = img.fileExtension.ifBlank { "png" }
+                val imgId = UUID.randomUUID().toString()
+                val destFile = File(imageStorageDir, "$imgId.$ext")
+                FileOutputStream(destFile).use { fos -> fos.write(img.bytes) }
+                savedImageFiles += destFile
+                db.insertOrThrow("page_images", null, ContentValues().apply {
+                    put("id", imgId)
+                    put("page_id", pageId)
+                    put("file_path", destFile.absolutePath)
+                    put("x", img.x)
+                    put("y", img.y)
+                    put("width", img.width)
+                    put("height", img.height)
+                    put("z_order", img.zOrder)
+                })
+            }
+            db.setTransactionSuccessful()
+        } catch (t: Throwable) {
+            for (f in savedImageFiles) runCatching { f.delete() }
+            throw t
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun finishStreamingBooxNotebook(
+        notebookId: String,
+        folderId: String?,
+        title: String,
+        defaultTemplate: PageTemplate,
+        pageCount: Int,
+    ): NotebookRecord {
+        val trimmed = title.trim().ifEmpty { "Boox Note" }
+        val now = System.currentTimeMillis()
+        dbHelper.writableDatabase.update(
+            "notebooks",
+            ContentValues().apply { put("updated_at", now) },
+            "id = ?",
+            arrayOf(notebookId),
+        )
+        syncNotebookToCustomFolderAsync(notebookId)
+        return NotebookRecord(notebookId, folderId, trimmed, defaultTemplate, now, now, pageCount.coerceAtLeast(1), null)
+    }
+
+    @Synchronized
+    fun abortStreamingBooxNotebook(notebookId: String) {
+        runCatching { permanentlyDeleteNotebook(notebookId) }
+    }
+
     @Synchronized
     fun renameNotebook(notebookId: String, newTitle: String) {
         val trimmed = newTitle.trim()
