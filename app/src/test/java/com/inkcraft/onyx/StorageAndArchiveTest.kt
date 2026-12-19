@@ -116,4 +116,29 @@ class StorageAndArchiveTest {
         assertTrue(NotebookArchiveCodec.isArchiveFileName("Circuits__nb123456.inkcraft"))
         assertTrue(!NotebookArchiveCodec.isArchiveFileName("Circuits.pdf"))
     }
+
+    @Test
+    fun buildsFolderStructuredDefaultPublicPdfRelativePaths() {
+        assertEquals(
+            "Documents/Notes Alternative/",
+            StorageSettings.buildDefaultPdfRelativePath(null),
+        )
+        assertEquals(
+            "Documents/Notes Alternative/",
+            StorageSettings.buildDefaultPdfRelativePath("   "),
+        )
+        assertEquals(
+            "Documents/Notes Alternative/Signals 2026/",
+            StorageSettings.buildDefaultPdfRelativePath("Signals 2026"),
+        )
+        assertEquals(
+            "Documents/Notes Alternative/Math A B/",
+            StorageSettings.buildDefaultPdfRelativePath("Math / A: B?"),
+        )
+        val hebrewFolder = "\u05D7\u05D3\u05D5\u05D5\u05D0 2"
+        assertEquals(
+            "Documents/Notes Alternative/$hebrewFolder/",
+            StorageSettings.buildDefaultPdfRelativePath(hebrewFolder),
+        )
+    }
 }

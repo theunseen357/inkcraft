@@ -17,8 +17,10 @@ import com.inkcraft.onyx.pen.helper.RendererHelper
 import com.inkcraft.onyx.pen.shape.Shape
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.UUID
 import kotlin.math.roundToInt
 
 /**
@@ -29,6 +31,15 @@ import kotlin.math.roundToInt
 object NoteExporter {
 
     class ExportCancelledException : RuntimeException("Export cancelled")
+
+    data class SavedPdfExportResult(
+        val serveFile: File?,
+        val savedRelativePath: String,
+        val folderDisplayLabel: String,
+    ) {
+        val fullSavedDisplayPath: String
+            get() = "$folderDisplayLabel / $savedRelativePath"
+    }
 
     private const val DEFAULT_EXPORT_W = 1754
     private const val DEFAULT_EXPORT_H = 2480
@@ -102,6 +113,165 @@ object NoteExporter {
             throw cancelled
         }
         return if (folderSubdir != null) "$folderSubdir/$fileName" else fileName
+    }
+
+    /**
+     * Exports [notebookId] directly into the user's chosen Default PDF Export Folder (if set)
+     * OR the public `Documents/Notes Alternative` folder, ALWAYS mirroring the notebook's folder
+     * hierarchy (`<Folder>/<Title>.pdf`) so exported PDFs are easy to locate and manage manually.
+     */
+    fun exportNotebookPdfToOrganizedFolder(
+        context: Context,
+        repository: NoteRepository,
+        notebookId: String,
+        notebookTitle: String,
+        fallbackWidthPx: Int,
+        fallbackHeightPx: Int,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(context),
+        isCancelled: (() -> Boolean)? = null,
+        onProgress: ((donePages: Int, totalPages: Int) -> Unit)? = null,
+    ): SavedPdfExportResult {
+        val customTreeUri = StorageSettings.getPdfExportFolderUri(context)
+        val folderLabel = StorageSettings.getPdfExportFolderLabel(context)
+        if (customTreeUri != null) {
+            val relPath = exportNotebookPdfToTree(
+                context = context,
+                repository = repository,
+                notebookId = notebookId,
+                notebookTitle = notebookTitle,
+                fallbackWidthPx = fallbackWidthPx,
+                fallbackHeightPx = fallbackHeightPx,
+                treeUri = customTreeUri,
+                quality = quality,
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+            )
+            return SavedPdfExportResult(null, relPath, folderLabel)
+        }
+
+        val safeName = sanitizeFilename(notebookTitle)
+        val fileName = "$safeName.pdf"
+        val nb = repository.getNotebook(notebookId)
+        val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
+        val relPath = try {
+            StorageSettings.writeFileInDefaultPublicPdfFolder(
+                context = context,
+                subfolderName = folderSubdir,
+                fileName = fileName,
+                mimeType = "application/pdf",
+            ) { out ->
+                writeNotebookPdfStreaming(
+                    repository = repository,
+                    notebookId = notebookId,
+                    fallbackWidthPx = fallbackWidthPx,
+                    fallbackHeightPx = fallbackHeightPx,
+                    quality = quality,
+                    outputStream = out,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+            }
+        } catch (cancelled: ExportCancelledException) {
+            runCatching { StorageSettings.deleteFileInDefaultPublicPdfFolder(context, folderSubdir, fileName) }
+            throw cancelled
+        }
+        return SavedPdfExportResult(null, relPath, folderLabel)
+    }
+
+    /**
+     * Exports [notebookId] for QR transfer:
+     *  1) Streams the PDF once into a temporary serving file (constant ~15 MB RAM),
+     *  2) Saves a clean, folder-mirrored local copy into the user's chosen Default PDF Folder
+     *     (or `Documents/Notes Alternative/<Folder>/<Title>.pdf`),
+     *  3) Returns the temporary serving file so [QrShareSheetHelper] can serve it over local Wi-Fi
+     *     and immediately delete the temp cache file when the QR dialog closes (leaving zero hidden cache bloat).
+     */
+    fun exportNotebookPdfForQr(
+        context: Context,
+        repository: NoteRepository,
+        notebookId: String,
+        notebookTitle: String,
+        fallbackWidthPx: Int,
+        fallbackHeightPx: Int,
+        quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(context),
+        isCancelled: (() -> Boolean)? = null,
+        onProgress: ((donePages: Int, totalPages: Int) -> Unit)? = null,
+    ): SavedPdfExportResult {
+        cleanupStaleTempQrExports(context)
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeName = sanitizeFilename(notebookTitle)
+        val fileName = "$safeName.pdf"
+        val tempServeFile = File(dir, "qr_${UUID.randomUUID()}.pdf")
+        try {
+            FileOutputStream(tempServeFile).use { out ->
+                writeNotebookPdfStreaming(
+                    repository = repository,
+                    notebookId = notebookId,
+                    fallbackWidthPx = fallbackWidthPx,
+                    fallbackHeightPx = fallbackHeightPx,
+                    quality = quality,
+                    outputStream = out,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+            }
+            if (isCancelled?.invoke() == true) {
+                throw ExportCancelledException()
+            }
+
+            // Copy finished PDF into the user's chosen/default organized folder
+            val nb = repository.getNotebook(notebookId)
+            val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
+            val customTreeUri = StorageSettings.getPdfExportFolderUri(context)
+            val folderLabel = StorageSettings.getPdfExportFolderLabel(context)
+            val savedRelPath = if (customTreeUri != null) {
+                StorageSettings.writeFileInSubfolder(
+                    context = context,
+                    treeUri = customTreeUri,
+                    subfolderName = folderSubdir,
+                    fileName = fileName,
+                    mimeType = "application/pdf",
+                ) { out -> copyFileToStream(tempServeFile, out) }
+                if (folderSubdir != null) "$folderSubdir/$fileName" else fileName
+            } else {
+                StorageSettings.writeFileInDefaultPublicPdfFolder(
+                    context = context,
+                    subfolderName = folderSubdir,
+                    fileName = fileName,
+                    mimeType = "application/pdf",
+                ) { out -> copyFileToStream(tempServeFile, out) }
+            }
+            return SavedPdfExportResult(
+                serveFile = tempServeFile,
+                savedRelativePath = savedRelPath,
+                folderDisplayLabel = folderLabel,
+            )
+        } catch (t: Throwable) {
+            runCatching { tempServeFile.delete() }
+            throw t
+        }
+    }
+
+    private fun copyFileToStream(src: File, out: OutputStream) {
+        FileInputStream(src).use { input ->
+            val buf = ByteArray(64 * 1024)
+            var n = input.read(buf)
+            while (n > 0) {
+                out.write(buf, 0, n)
+                n = input.read(buf)
+            }
+        }
+    }
+
+    private fun cleanupStaleTempQrExports(context: Context) {
+        val dir = File(context.cacheDir, "exports")
+        if (!dir.exists()) return
+        val cutoff = System.currentTimeMillis() - 2 * 3_600_000L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith("qr_") && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
     }
 
     fun exportNotebookPdf(

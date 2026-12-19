@@ -522,21 +522,19 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun triggerAutoExportPdfIfNeeded() {
         val nb = notebook ?: return
         if (!notebookModifiedThisSession || !StorageSettings.isAutoExportPdfEnabled(this)) return
-        val treeUri = StorageSettings.getPdfExportFolderUri(this) ?: return
         notebookModifiedThisSession = false
         val appCtx = applicationContext
         val w = penManager.canvasWidth
         val h = penManager.getLogicalPageHeight(penManager.canvasHeight)
         ioExecutor.execute {
             runCatching {
-                NoteExporter.exportNotebookPdfToTree(
+                NoteExporter.exportNotebookPdfToOrganizedFolder(
                     context = appCtx,
                     repository = repository,
                     notebookId = nb.id,
                     notebookTitle = nb.title,
                     fallbackWidthPx = w,
                     fallbackHeightPx = h,
-                    treeUri = treeUri,
                 )
             }
         }
@@ -4351,25 +4349,34 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     private fun showExportDialog() {
         val nb = notebook ?: return
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
+        val folderLabel = StorageSettings.getPdfExportFolderLabel(this)
+        val nbSubfolder = com.inkcraft.onyx.data.NotebookArchiveCodec.cleanFolderName(
+            repository.getFolderNameById(nb.folderId),
+        )
+        val targetPathPreview = if (nbSubfolder != null) {
+            "$folderLabel / $nbSubfolder / ${nb.title}.pdf"
+        } else {
+            "$folderLabel / ${nb.title}.pdf"
+        }
         val pageStats = repository.getNotebookExportComplexity(nb.id)
         val initialQuality = AppUiPrefs.getPdfExportQuality(this)
         val actions = mutableListOf<EditorialSheetHelper.PdfExportAction>()
 
         actions += EditorialSheetHelper.PdfExportAction(
             title = "Share PDF via QR Code",
-            subtitle = "100% private local Wi-Fi transfer — scan with phone or laptop",
+            subtitle = "Saves to $targetPathPreview & shares over Wi-Fi",
             badge = "QR",
         ) { q -> exportNotebookPdfViaQr(q) }
 
-        if (defaultTree != null) {
-            actions += EditorialSheetHelper.PdfExportAction(
-                title = "Save PDF to Default Folder",
-                subtitle = StorageSettings.getPdfExportFolderLabel(this),
-            ) { q -> exportNotebookToDefaultFolder(defaultTree, q) }
-        }
         actions += EditorialSheetHelper.PdfExportAction(
-            title = "Save PDF to Device...",
-            subtitle = "Export full notebook (${pages.size} page(s)) to any folder",
+            title = "Save PDF Locally (By Folder)",
+            subtitle = targetPathPreview,
+            badge = "LOCAL",
+        ) { q -> exportNotebookToDefaultFolder(q) }
+
+        actions += EditorialSheetHelper.PdfExportAction(
+            title = "Save PDF to Custom Location...",
+            subtitle = "Pick a one-off folder or filename manually",
         ) { q ->
             pendingExportQuality = q
             savePdfDocumentLauncher.launch("${nb.title}.pdf")
@@ -4383,7 +4390,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             subtitle = "High-resolution single-page image",
         ) { exportCurrentPagePng() }
         actions += EditorialSheetHelper.PdfExportAction(
-            title = if (defaultTree != null) "Change Default PDF Export Folder" else "Set Default PDF Export Folder",
+            title = if (defaultTree != null) "Change Default PDF Export Folder" else "Choose Custom PDF Export Folder",
+            subtitle = "Current: $folderLabel",
         ) { pickPdfExportFolderLauncher.launch(defaultTree) }
 
         showCustomDialogPausingRawDrawing(
@@ -4405,31 +4413,32 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     ) {
         val nb = notebook ?: return
         val totalPages = pages.size.coerceAtLeast(1)
+        val folderLabel = StorageSettings.getPdfExportFolderLabel(this)
         saveCurrentPageAsync {
             val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
                 activity = this,
                 title = "Preparing PDF for QR",
                 subtitle = "${nb.title}  •  ${quality.label} (${quality.dpiLabel})",
                 totalPages = totalPages,
-                initialStatus = "Rendering & streaming compressed PDF...",
+                initialStatus = "Exporting & saving to $folderLabel...",
             )
             showCustomDialogPausingRawDrawing(progress.dialog)
             ioExecutor.execute {
                 try {
-                    val file = NoteExporter.exportNotebookPdf(
+                    val result = NoteExporter.exportNotebookPdfForQr(
                         context = this,
                         repository = repository,
                         notebookId = nb.id,
                         notebookTitle = nb.title,
                         fallbackWidthPx = penManager.canvasWidth,
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
-                        destinationUri = null,
                         quality = quality,
                         isCancelled = { progress.isCancelled },
                         onProgress = { done, total ->
                             progress.updateProgress(done, total)
                         },
                     )
+                    val file = result.serveFile
                     mainHandler.post {
                         progress.dismissSafely()
                         if (isFinishing || isDestroyed || file == null) return@post
@@ -4438,6 +4447,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                             activity = this,
                             pdfFile = file,
                             notebookTitle = nb.title,
+                            savedLocationNote = result.fullSavedDisplayPath,
+                            deleteTempFileOnDismiss = true,
                         ) { shareExportedFile(file, "application/pdf") }
                         activeQrSession = session
                         showCustomDialogPausingRawDrawing(session.dialog) {
@@ -4464,7 +4475,6 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     }
 
     private fun exportNotebookToDefaultFolder(
-        treeUri: Uri,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
         val nb = notebook ?: return
@@ -4481,14 +4491,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             showCustomDialogPausingRawDrawing(progress.dialog)
             ioExecutor.execute {
                 try {
-                    val fileName = NoteExporter.exportNotebookPdfToTree(
+                    val result = NoteExporter.exportNotebookPdfToOrganizedFolder(
                         context = this,
                         repository = repository,
                         notebookId = nb.id,
                         notebookTitle = nb.title,
                         fallbackWidthPx = penManager.canvasWidth,
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
-                        treeUri = treeUri,
                         quality = quality,
                         isCancelled = { progress.isCancelled },
                         onProgress = { done, total ->
@@ -4497,7 +4506,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                     )
                     mainHandler.post {
                         progress.dismissSafely()
-                        Toast.makeText(this, "Saved $fileName (${quality.label}) to $label", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            this,
+                            "Saved ${result.savedRelativePath} (${quality.label}) in ${result.folderDisplayLabel}",
+                            Toast.LENGTH_LONG,
+                        ).show()
                     }
                 } catch (_: NoteExporter.ExportCancelledException) {
                     mainHandler.post {

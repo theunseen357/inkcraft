@@ -1,9 +1,15 @@
 package com.inkcraft.onyx.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.net.URLDecoder
 
@@ -19,6 +25,8 @@ object StorageSettings {
     private const val KEY_NOTEBOOK_FOLDER_URI = "notebook_folder_uri"
     private const val KEY_PDF_EXPORT_FOLDER_URI = "pdf_export_folder_uri"
     private const val KEY_AUTO_EXPORT_PDF = "auto_export_pdf_on_save"
+    const val DEFAULT_PUBLIC_PDF_ROOT = "Documents/Notes Alternative"
+    const val DEFAULT_PUBLIC_PDF_LABEL = "Documents / Notes Alternative"
 
     data class TreeArchiveEntry(
         val subfolderName: String?,
@@ -78,8 +86,139 @@ object StorageSettings {
     }
 
     fun getPdfExportFolderLabel(context: Context): String {
-        val uri = getPdfExportFolderUri(context) ?: return "Ask Every Time (Default)"
+        val uri = getPdfExportFolderUri(context) ?: return "$DEFAULT_PUBLIC_PDF_LABEL (Default)"
         return formatTreeUriForDisplay(uri.toString())
+    }
+
+    /**
+     * Pure Kotlin builder for the folder-mirrored MediaStore `RELATIVE_PATH` used when saving
+     * PDFs locally without a custom SAF folder (e.g. `Documents/Notes Alternative/Math/`).
+     */
+    fun buildDefaultPdfRelativePath(subfolderName: String?): String {
+        val cleanSub = NotebookArchiveCodec.cleanFolderName(subfolderName)
+        return if (cleanSub.isNullOrBlank()) {
+            "$DEFAULT_PUBLIC_PDF_ROOT/"
+        } else {
+            "$DEFAULT_PUBLIC_PDF_ROOT/$cleanSub/"
+        }
+    }
+
+    /**
+     * Writes or overwrites a PDF cleanly inside the user-visible public folder
+     * `Documents/Notes Alternative/<subfolderName>/<fileName>` (mirroring notebook folders).
+     * Uses Android MediaStore on API 29+ (zero runtime permissions required) and public Documents on API 26–28.
+     */
+    fun writeFileInDefaultPublicPdfFolder(
+        context: Context,
+        subfolderName: String?,
+        fileName: String,
+        mimeType: String = "application/pdf",
+        writer: (OutputStream) -> Unit,
+    ): String {
+        val cleanSub = NotebookArchiveCodec.cleanFolderName(subfolderName)
+        val displayRelPath = if (cleanSub != null) "$cleanSub/$fileName" else fileName
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val relPath = buildDefaultPdfRelativePath(cleanSub)
+            val collection = MediaStore.Files.getContentUri("external")
+
+            // Remove any previous copy owned by this app at the exact same relative path & filename
+            findMediaStoreFileUri(context, collection, relPath, fileName)?.let { oldUri ->
+                runCatching { resolver.delete(oldUri, null, null) }
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val itemUri = resolver.insert(collection, values)
+                ?: throw IllegalStateException("Could not create $fileName in $relPath")
+            try {
+                val outStream = resolver.openOutputStream(itemUri, "w")
+                    ?: resolver.openOutputStream(itemUri)
+                    ?: throw IllegalStateException("Could not open output stream for $fileName")
+                outStream.use { out ->
+                    writer(out)
+                    out.flush()
+                }
+                resolver.update(
+                    itemUri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(itemUri, null, null) }
+                throw t
+            }
+            return displayRelPath
+        }
+
+        // Legacy API 26–28 fallback
+        val baseDocs = runCatching {
+            @Suppress("DEPRECATION")
+            val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            val dir = File(pub, "Notes Alternative").apply { mkdirs() }
+            if (dir.canWrite()) dir else null
+        }.getOrNull() ?: File(
+            context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir,
+            "Notes Alternative",
+        )
+        val targetDir = if (cleanSub != null) File(baseDocs, cleanSub) else baseDocs
+        targetDir.mkdirs()
+        val destFile = File(targetDir, fileName)
+        FileOutputStream(destFile).use { out ->
+            writer(out)
+            out.flush()
+        }
+        return displayRelPath
+    }
+
+    fun deleteFileInDefaultPublicPdfFolder(
+        context: Context,
+        subfolderName: String?,
+        fileName: String,
+    ) {
+        val cleanSub = NotebookArchiveCodec.cleanFolderName(subfolderName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = buildDefaultPdfRelativePath(cleanSub)
+            val collection = MediaStore.Files.getContentUri("external")
+            findMediaStoreFileUri(context, collection, relPath, fileName)?.let { uri ->
+                runCatching { context.contentResolver.delete(uri, null, null) }
+            }
+            return
+        }
+        val baseDocs = runCatching {
+            @Suppress("DEPRECATION")
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "Notes Alternative")
+        }.getOrNull() ?: return
+        val dir = if (cleanSub != null) File(baseDocs, cleanSub) else baseDocs
+        runCatching { File(dir, fileName).delete() }
+    }
+
+    private fun findMediaStoreFileUri(
+        context: Context,
+        collection: Uri,
+        relPath: String,
+        displayName: String,
+    ): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} = ? AND ${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+        val args = arrayOf(relPath, displayName)
+        return runCatching {
+            context.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(0)
+                    Uri.withAppendedPath(collection, id.toString())
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     /**

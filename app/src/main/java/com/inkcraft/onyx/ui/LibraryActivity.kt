@@ -1910,23 +1910,31 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun exportNotebookPdfFromLibrary(notebook: NotebookRecord) {
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
+        val folderLabel = StorageSettings.getPdfExportFolderLabel(this)
+        val nbSubfolder = com.inkcraft.onyx.data.NotebookArchiveCodec.cleanFolderName(
+            repository.getFolderNameById(notebook.folderId),
+        )
+        val targetPathPreview = if (nbSubfolder != null) {
+            "$folderLabel / $nbSubfolder / ${notebook.title}.pdf"
+        } else {
+            "$folderLabel / ${notebook.title}.pdf"
+        }
         val pageStats = repository.getNotebookExportComplexity(notebook.id)
         val initialQuality = AppUiPrefs.getPdfExportQuality(this)
         val actions = mutableListOf<EditorialSheetHelper.PdfExportAction>()
         actions += EditorialSheetHelper.PdfExportAction(
             title = "Share PDF via QR Code",
-            subtitle = "Private local Wi-Fi server — scan from phone or laptop",
+            subtitle = "Saves to $targetPathPreview & shares over Wi-Fi",
             badge = "QR",
         ) { q -> exportNotebookPdfViaQr(notebook, q) }
-        if (defaultTree != null) {
-            actions += EditorialSheetHelper.PdfExportAction(
-                title = "Save PDF to Default Folder",
-                subtitle = StorageSettings.getPdfExportFolderLabel(this),
-            ) { q -> exportNotebookPdfToDefaultFolder(notebook, defaultTree, q) }
-        }
         actions += EditorialSheetHelper.PdfExportAction(
-            title = "Save PDF to Device...",
-            subtitle = "Choose any folder or filename",
+            title = "Save PDF Locally (By Folder)",
+            subtitle = targetPathPreview,
+            badge = "LOCAL",
+        ) { q -> exportNotebookPdfToDefaultFolder(notebook, q) }
+        actions += EditorialSheetHelper.PdfExportAction(
+            title = "Save PDF to Custom Location...",
+            subtitle = "Choose any folder or filename manually",
         ) { q ->
             pendingExportNotebook = notebook
             pendingExportQuality = q
@@ -1937,7 +1945,8 @@ class LibraryActivity : AppCompatActivity() {
             subtitle = "Quick Share, email, messaging, or Drive",
         ) { q -> exportNotebookPdfAndShare(notebook, q) }
         actions += EditorialSheetHelper.PdfExportAction(
-            title = if (defaultTree != null) "Change Default PDF Folder" else "Set Default PDF Folder",
+            title = if (defaultTree != null) "Change Default PDF Folder" else "Choose Custom PDF Folder",
+            subtitle = "Current: $folderLabel",
         ) { pickPdfExportFolderLauncher.launch(defaultTree) }
 
         EditorialSheetHelper.buildPdfExportSheetDialog(
@@ -1956,17 +1965,18 @@ class LibraryActivity : AppCompatActivity() {
         notebook: NotebookRecord,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
+        val folderLabel = StorageSettings.getPdfExportFolderLabel(this)
         val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
             activity = this,
             title = "Preparing PDF for QR",
             subtitle = "${notebook.title}  •  ${quality.label} (${quality.dpiLabel})",
             totalPages = notebook.pageCount.coerceAtLeast(1),
-            initialStatus = "Rendering & streaming compressed PDF...",
+            initialStatus = "Exporting & saving to $folderLabel...",
         )
         progress.dialog.show()
         ioExecutor.execute {
             try {
-                val file = NoteExporter.exportNotebookPdf(
+                val result = NoteExporter.exportNotebookPdfForQr(
                     context = this,
                     repository = repository,
                     notebookId = notebook.id,
@@ -1977,6 +1987,7 @@ class LibraryActivity : AppCompatActivity() {
                     isCancelled = { progress.isCancelled },
                     onProgress = { done, total -> progress.updateProgress(done, total) },
                 )
+                val file = result.serveFile
                 mainHandler.post {
                     progress.dismissSafely()
                     if (isFinishing || isDestroyed || file == null) return@post
@@ -1985,6 +1996,8 @@ class LibraryActivity : AppCompatActivity() {
                         activity = this,
                         pdfFile = file,
                         notebookTitle = notebook.title,
+                        savedLocationNote = result.fullSavedDisplayPath,
+                        deleteTempFileOnDismiss = true,
                     ) { sharePdfFileSystemChooser(file) }
                     activeQrSession = session
                     session.dialog.show()
@@ -2006,7 +2019,6 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun exportNotebookPdfToDefaultFolder(
         notebook: NotebookRecord,
-        treeUri: Uri,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
         val label = StorageSettings.getPdfExportFolderLabel(this)
@@ -2020,21 +2032,24 @@ class LibraryActivity : AppCompatActivity() {
         progress.dialog.show()
         ioExecutor.execute {
             try {
-                val fileName = NoteExporter.exportNotebookPdfToTree(
+                val result = NoteExporter.exportNotebookPdfToOrganizedFolder(
                     context = this,
                     repository = repository,
                     notebookId = notebook.id,
                     notebookTitle = notebook.title,
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
-                    treeUri = treeUri,
                     quality = quality,
                     isCancelled = { progress.isCancelled },
                     onProgress = { done, total -> progress.updateProgress(done, total) },
                 )
                 mainHandler.post {
                     progress.dismissSafely()
-                    Toast.makeText(this, "Saved $fileName (${quality.label}) to $label", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        "Saved ${result.savedRelativePath} (${quality.label}) in ${result.folderDisplayLabel}",
+                        Toast.LENGTH_LONG,
+                    ).show()
                 }
             } catch (_: NoteExporter.ExportCancelledException) {
                 mainHandler.post {
@@ -2815,14 +2830,12 @@ class LibraryActivity : AppCompatActivity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 val actions = mutableListOf<EditorialSheetHelper.PdfExportAction>()
-                if (defaultTreeUri != null) {
-                    actions += EditorialSheetHelper.PdfExportAction(
-                        title = "Save All $count PDF(s) to $defaultLabel",
-                        subtitle = "Exports directly into your default PDF folder (mirroring subfolders)",
-                        badge = "DEFAULT",
-                    ) { q ->
-                        executeBulkExportPdfsToFolder(selected, defaultTreeUri, defaultLabel, q)
-                    }
+                actions += EditorialSheetHelper.PdfExportAction(
+                    title = "Save All $count PDF(s) Locally (By Folder)",
+                    subtitle = "$defaultLabel  •  Organized by notebook folders",
+                    badge = "LOCAL",
+                ) { q ->
+                    executeBulkExportPdfsToFolder(selected, defaultLabel, q)
                 }
                 actions += EditorialSheetHelper.PdfExportAction(
                     title = "Share All $count PDF(s)...",
@@ -2830,13 +2843,11 @@ class LibraryActivity : AppCompatActivity() {
                 ) { q ->
                     executeBulkExportPdfsAndShare(selected, q)
                 }
-                if (defaultTreeUri == null) {
-                    actions += EditorialSheetHelper.PdfExportAction(
-                        title = "Set Default PDF Export Folder...",
-                        subtitle = "Choose a folder to save batch PDFs directly without sharing",
-                    ) { _ ->
-                        pickPdfExportFolderLauncher.launch(null)
-                    }
+                actions += EditorialSheetHelper.PdfExportAction(
+                    title = if (defaultTreeUri != null) "Change Default PDF Export Folder..." else "Choose Custom PDF Export Folder...",
+                    subtitle = "Current: $defaultLabel",
+                ) { _ ->
+                    pickPdfExportFolderLauncher.launch(defaultTreeUri)
                 }
                 EditorialSheetHelper.buildPdfExportSheetDialog(
                     activity = this,
@@ -2854,7 +2865,6 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun executeBulkExportPdfsToFolder(
         selected: List<NotebookRecord>,
-        treeUri: Uri,
         folderLabel: String,
         quality: PdfExportQuality,
     ) {
@@ -2882,14 +2892,13 @@ class LibraryActivity : AppCompatActivity() {
                 progress.updateProgress(pagesOffset, grandTotalPages, labelStatus, force = true)
                 val nbPages = nb.pageCount.coerceAtLeast(1)
                 try {
-                    NoteExporter.exportNotebookPdfToTree(
+                    NoteExporter.exportNotebookPdfToOrganizedFolder(
                         context = this,
                         repository = repository,
                         notebookId = nb.id,
                         notebookTitle = nb.title,
                         fallbackWidthPx = 1754,
                         fallbackHeightPx = 2480,
-                        treeUri = treeUri,
                         quality = quality,
                         isCancelled = { progress.isCancelled },
                         onProgress = { done, _ ->
@@ -2912,8 +2921,8 @@ class LibraryActivity : AppCompatActivity() {
                 setBulkSelectMode(false)
                 val msg = when {
                     cancelled -> "Export cancelled ($exported of $total saved)"
-                    failed > 0 -> "Saved $exported PDF(s) to $folderLabel ($failed failed)"
-                    else -> "Saved all $exported PDF(s) (${quality.label}) to $folderLabel!"
+                    failed > 0 -> "Saved $exported PDF(s) in $folderLabel ($failed failed)"
+                    else -> "Saved all $exported PDF(s) (${quality.label}) in $folderLabel!"
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }

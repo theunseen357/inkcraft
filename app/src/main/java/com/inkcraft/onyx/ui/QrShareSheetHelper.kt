@@ -43,6 +43,8 @@ object QrShareSheetHelper {
         activity: Activity,
         pdfFile: File,
         notebookTitle: String,
+        savedLocationNote: String? = null,
+        deleteTempFileOnDismiss: Boolean = false,
         onFallbackSystemShare: () -> Unit,
     ): ActiveQrSession {
         val dp = activity.resources.displayMetrics.density
@@ -214,6 +216,22 @@ object QrShareSheetHelper {
             })
         }
 
+        if (!savedLocationNote.isNullOrBlank()) {
+            body.addView(TextView(activity).apply {
+                text = "Saved locally: $savedLocationNote"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(black)
+                setBackgroundResource(R.drawable.bg_editorial_tile)
+                gravity = Gravity.CENTER
+                setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = (12 * dp).toInt() }
+            })
+        }
+
         val btnFallback = TextView(activity).apply {
             text = "Share via Quick Share / Apps"
             textSize = 13f
@@ -225,7 +243,7 @@ object QrShareSheetHelper {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = (16 * dp).toInt() }
+            ).apply { topMargin = (14 * dp).toInt() }
         }
         body.addView(btnFallback)
 
@@ -235,9 +253,11 @@ object QrShareSheetHelper {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
 
+        var keepTempForSystemShare = false
         val dialog = EditorialSheetHelper.createSheetDialog(activity, root, maxWidthDp = 460, widthFraction = 0.86f)
         btnClose.setOnClickListener { dialog.dismiss() }
         btnFallback.setOnClickListener {
+            keepTempForSystemShare = true
             dialog.dismiss()
             onFallbackSystemShare()
         }
@@ -248,6 +268,9 @@ object QrShareSheetHelper {
                 if (!bmp.isRecycled) bmp.recycle()
             }
             qrBitmap = null
+            if (deleteTempFileOnDismiss && !keepTempForSystemShare) {
+                runCatching { pdfFile.delete() }
+            }
         }
         return ActiveQrSession(dialog, activeServer)
     }
