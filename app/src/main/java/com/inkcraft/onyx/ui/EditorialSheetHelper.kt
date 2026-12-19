@@ -931,6 +931,218 @@ object EditorialSheetHelper {
         return dialog
     }
 
+    /**
+     * Thread-safe, E-Ink-friendly Paper Editorial Progress Sheet with a crisp monochrome
+     * progress bar, bold page counter + percentage readout, and a clean Cancel button.
+     */
+    class ProgressSheetController internal constructor(
+        val dialog: AlertDialog,
+        private val rootView: View,
+        private val fillView: View,
+        private val emptyView: View,
+        private val pageLabel: TextView,
+        private val percentLabel: TextView,
+        private val statusLabel: TextView,
+        private val cancelBtn: TextView,
+        private val cancelledFlag: java.util.concurrent.atomic.AtomicBoolean,
+    ) {
+        private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        @Volatile
+        private var lastUiUpdateMs: Long = 0L
+
+        val isCancelled: Boolean
+            get() = cancelledFlag.get()
+
+        fun updateProgress(done: Int, total: Int, statusText: String? = null, force: Boolean = false) {
+            val safeTotal = total.coerceAtLeast(1)
+            val clampedDone = done.coerceIn(0, safeTotal)
+            val now = System.currentTimeMillis()
+            if (!force && clampedDone > 1 && clampedDone < safeTotal && now - lastUiUpdateMs < 220L) {
+                return
+            }
+            lastUiUpdateMs = now
+            val pct = (clampedDone * 100 / safeTotal).coerceIn(0, 100)
+            val fillWeight = (clampedDone.toFloat() / safeTotal.toFloat()).coerceIn(0.01f, 1f)
+            val emptyWeight = (1f - fillWeight).coerceAtLeast(0f)
+
+            mainHandler.post {
+                if (!dialog.isShowing) return@post
+                (fillView.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.weight = fillWeight
+                    fillView.layoutParams = lp
+                }
+                (emptyView.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.weight = emptyWeight
+                    emptyView.layoutParams = lp
+                }
+                pageLabel.text = "Page $clampedDone / $safeTotal"
+                percentLabel.text = "$pct%"
+                if (!statusText.isNullOrBlank()) {
+                    statusLabel.text = statusText
+                }
+                invalidateSheetOnEink(rootView)
+            }
+        }
+
+        fun setStatusText(text: String) {
+            mainHandler.post {
+                if (!dialog.isShowing) return@post
+                statusLabel.text = text
+                invalidateSheetOnEink(rootView)
+            }
+        }
+
+        fun dismissSafely() {
+            mainHandler.post {
+                if (dialog.isShowing) {
+                    runCatching { dialog.dismiss() }
+                }
+            }
+        }
+    }
+
+    fun buildExportProgressSheetDialog(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        totalPages: Int,
+        initialStatus: String = "Rendering & streaming compressed PDF...",
+    ): ProgressSheetController {
+        val dp = activity.resources.displayMetrics.density
+        val black = ContextCompat.getColor(activity, R.color.black)
+        val white = ContextCompat.getColor(activity, R.color.white)
+        val muted = ContextCompat.getColor(activity, R.color.eink_muted)
+        val cancelledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_editorial_sheet)
+            setPadding((22 * dp).toInt(), (20 * dp).toInt(), (22 * dp).toInt(), (18 * dp).toInt())
+        }
+
+        root.addView(TextView(activity).apply {
+            text = title
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+        })
+
+        root.addView(TextView(activity).apply {
+            text = subtitle
+            textSize = 12.5f
+            setTextColor(muted)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (3 * dp).toInt() }
+        })
+
+        // High-contrast monochrome progress bar track
+        val track = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundResource(R.drawable.bg_editorial_card_selected)
+            val pad = (2.5f * dp).toInt().coerceAtLeast(2)
+            setPadding(pad, pad, pad, pad)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (20 * dp).toInt(),
+            ).apply { topMargin = (18 * dp).toInt() }
+        }
+        val fillView = View(activity).apply {
+            setBackgroundColor(black)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.01f)
+        }
+        val emptyView = View(activity).apply {
+            setBackgroundColor(white)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.99f)
+        }
+        track.addView(fillView)
+        track.addView(emptyView)
+        root.addView(track)
+
+        // Bold Page X / Y + Percentage readout
+        val statsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (12 * dp).toInt() }
+        }
+        val safeTotal = totalPages.coerceAtLeast(1)
+        val pageLabel = TextView(activity).apply {
+            text = "Page 0 / $safeTotal"
+            textSize = 15.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val percentLabel = TextView(activity).apply {
+            text = "0%"
+            textSize = 15.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+        }
+        statsRow.addView(pageLabel)
+        statsRow.addView(percentLabel)
+        root.addView(statsRow)
+
+        val statusLabel = TextView(activity).apply {
+            text = initialStatus
+            textSize = 12f
+            setTextColor(muted)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * dp).toInt() }
+        }
+        root.addView(statusLabel)
+
+        val btnCancel = TextView(activity).apply {
+            text = "Cancel Export"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(black)
+            setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+            gravity = Gravity.CENTER
+            setPadding((16 * dp).toInt(), (10 * dp).toInt(), (16 * dp).toInt(), (10 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (16 * dp).toInt() }
+        }
+        btnCancel.setOnClickListener {
+            cancelledFlag.set(true)
+            btnCancel.text = "Cancelling..."
+            btnCancel.isEnabled = false
+            btnCancel.alpha = 0.5f
+            statusLabel.text = "Stopping after current page..."
+            invalidateSheetOnEink(root)
+        }
+        root.addView(btnCancel)
+
+        val dialog = createSheetDialog(activity, root, maxWidthDp = 440, widthFraction = 0.84f).apply {
+            setCancelable(false)
+            setCanceledOnTouchOutside(false)
+        }
+
+        return ProgressSheetController(
+            dialog = dialog,
+            rootView = root,
+            fillView = fillView,
+            emptyView = emptyView,
+            pageLabel = pageLabel,
+            percentLabel = percentLabel,
+            statusLabel = statusLabel,
+            cancelBtn = btnCancel,
+            cancelledFlag = cancelledFlag,
+        )
+    }
+
     fun invalidateSheetOnEink(root: View) {
         root.invalidate()
         runCatching { EpdController.invalidate(root, UpdateMode.DU) }

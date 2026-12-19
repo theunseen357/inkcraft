@@ -7,7 +7,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Point
 import android.graphics.RectF
-import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import com.inkcraft.onyx.model.PageImage
 import com.inkcraft.onyx.model.PageRecord
@@ -16,15 +15,20 @@ import com.inkcraft.onyx.model.PdfExportQuality
 import com.inkcraft.onyx.model.TemplateRenderer
 import com.inkcraft.onyx.pen.helper.RendererHelper
 import com.inkcraft.onyx.pen.shape.Shape
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import kotlin.math.roundToInt
 
 /**
  * Exports pages to PNG or full notebooks (including PDF backgrounds, images/snips, and Onyx Shapes)
- * to crisp multi-page PDF files (both for Sharing and Save As) at user-chosen sharpness presets.
+ * to crisp multi-page PDF files (both for Sharing, QR transfer, and Save As) using a constant-RAM
+ * page-by-page [StreamingPdfWriter] so even 150–500 page notebooks export smoothly without OOM.
  */
 object NoteExporter {
+
+    class ExportCancelledException : RuntimeException("Export cancelled")
 
     private const val DEFAULT_EXPORT_W = 1754
     private const val DEFAULT_EXPORT_H = 2480
@@ -67,12 +71,13 @@ object NoteExporter {
         fallbackHeightPx: Int,
         treeUri: Uri,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(context),
+        isCancelled: (() -> Boolean)? = null,
+        onProgress: ((donePages: Int, totalPages: Int) -> Unit)? = null,
     ): String {
         val safeName = sanitizeFilename(notebookTitle)
         val fileName = "$safeName.pdf"
         val nb = repository.getNotebook(notebookId)
         val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
-        val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx, quality)
         try {
             StorageSettings.writeFileInSubfolder(
                 context = context,
@@ -81,10 +86,20 @@ object NoteExporter {
                 fileName = fileName,
                 mimeType = "application/pdf",
             ) { out ->
-                pdf.writeTo(out)
+                writeNotebookPdfStreaming(
+                    repository = repository,
+                    notebookId = notebookId,
+                    fallbackWidthPx = fallbackWidthPx,
+                    fallbackHeightPx = fallbackHeightPx,
+                    quality = quality,
+                    outputStream = out,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
             }
-        } finally {
-            pdf.close()
+        } catch (cancelled: ExportCancelledException) {
+            runCatching { StorageSettings.deleteFileInSubfolder(context, treeUri, folderSubdir, fileName) }
+            throw cancelled
         }
         return if (folderSubdir != null) "$folderSubdir/$fileName" else fileName
     }
@@ -98,40 +113,85 @@ object NoteExporter {
         fallbackHeightPx: Int,
         destinationUri: Uri? = null,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(context),
+        isCancelled: (() -> Boolean)? = null,
+        onProgress: ((donePages: Int, totalPages: Int) -> Unit)? = null,
     ): File? {
-        val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx, quality)
-        try {
-            if (destinationUri != null) {
-                context.contentResolver.openOutputStream(destinationUri)?.use { out ->
-                    pdf.writeTo(out)
-                } ?: throw IllegalStateException("Cannot write to selected PDF destination")
-                return null
-            }
+        if (destinationUri != null) {
+            context.contentResolver.openOutputStream(destinationUri)?.use { out ->
+                writeNotebookPdfStreaming(
+                    repository = repository,
+                    notebookId = notebookId,
+                    fallbackWidthPx = fallbackWidthPx,
+                    fallbackHeightPx = fallbackHeightPx,
+                    quality = quality,
+                    outputStream = out,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+            } ?: throw IllegalStateException("Cannot write to selected PDF destination")
+            return null
+        }
 
-            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val safeName = sanitizeFilename(notebookTitle)
-            val file = File(dir, "$safeName.pdf")
-            FileOutputStream(file).use { out ->
-                pdf.writeTo(out)
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeName = sanitizeFilename(notebookTitle)
+        val finalFile = File(dir, "$safeName.pdf")
+        val tmpFile = File(dir, "$safeName.pdf.tmp")
+        try {
+            FileOutputStream(tmpFile).use { out ->
+                writeNotebookPdfStreaming(
+                    repository = repository,
+                    notebookId = notebookId,
+                    fallbackWidthPx = fallbackWidthPx,
+                    fallbackHeightPx = fallbackHeightPx,
+                    quality = quality,
+                    outputStream = out,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
             }
-            return file
-        } finally {
-            pdf.close()
+            if (finalFile.exists()) finalFile.delete()
+            if (!tmpFile.renameTo(finalFile)) {
+                tmpFile.copyTo(finalFile, overwrite = true)
+                tmpFile.delete()
+            }
+            return finalFile
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw t
         }
     }
 
-    private fun buildNotebookPdfDocument(
+    private fun jpegQualityForPreset(quality: PdfExportQuality): Int {
+        return when (quality) {
+            PdfExportQuality.COMPACT -> 86
+            PdfExportQuality.STANDARD -> 90
+            PdfExportQuality.SHARP -> 93
+            PdfExportQuality.ULTRA -> 96
+        }
+    }
+
+    private fun writeNotebookPdfStreaming(
         repository: NoteRepository,
         notebookId: String,
         fallbackWidthPx: Int,
         fallbackHeightPx: Int,
         quality: PdfExportQuality,
-    ): PdfDocument {
+        outputStream: OutputStream,
+        isCancelled: (() -> Boolean)?,
+        onProgress: ((donePages: Int, totalPages: Int) -> Unit)?,
+    ) {
         val nb = repository.getNotebook(notebookId)
         val pdfPath = nb?.pdfPath
         val pages: List<PageRecord> = repository.listPages(notebookId)
-        val pdf = PdfDocument()
+        val totalPages = pages.size.coerceAtLeast(1)
+        val jpegQuality = jpegQualityForPreset(quality)
+        val writer = StreamingPdfWriter(outputStream)
+        val jpegBuf = ByteArrayOutputStream(128 * 1024)
+
         pages.forEachIndexed { idx, page ->
+            if (isCancelled?.invoke() == true) {
+                throw ExportCancelledException()
+            }
             val w = when {
                 page.widthPx > 0 -> page.widthPx
                 fallbackWidthPx > 0 -> fallbackWidthPx
@@ -147,8 +207,6 @@ object NoteExporter {
             val pdfH = (pdfW * (h.toFloat() / w.toFloat())).roundToInt().coerceAtLeast(400)
             val (renderW, renderH) = PdfExportQuality.computeRenderDimensions(w, h, quality)
 
-            val pageInfo = PdfDocument.PageInfo.Builder(pdfW, pdfH, idx + 1).create()
-            val pdfPage = pdf.startPage(pageInfo)
             val shapes = repository.loadPageShapes(page.id)
             val images = repository.listPageImages(page.id)
             val tapes = repository.listPageTapes(page.id)
@@ -171,15 +229,28 @@ object NoteExporter {
             } else {
                 fullBitmap
             }
+            val imgW: Int
+            val imgH: Int
+            val jpegBytes: ByteArray
             try {
-                val dst = RectF(0f, 0f, pdfW.toFloat(), pdfH.toFloat())
-                pdfPage.canvas.drawBitmap(exportBitmap, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+                imgW = exportBitmap.width
+                imgH = exportBitmap.height
+                jpegBuf.reset()
+                exportBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegBuf)
+                jpegBytes = jpegBuf.toByteArray()
             } finally {
                 exportBitmap.recycle()
             }
-            pdf.finishPage(pdfPage)
+            writer.addJpegPage(
+                pageWidthPt = pdfW,
+                pageHeightPt = pdfH,
+                imageWidthPx = imgW,
+                imageHeightPx = imgH,
+                jpegBytes = jpegBytes,
+            )
+            onProgress?.invoke(idx + 1, totalPages)
         }
-        return pdf
+        writer.finish()
     }
 
     internal fun renderPageBitmap(

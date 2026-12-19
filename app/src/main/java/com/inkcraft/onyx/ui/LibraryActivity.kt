@@ -1956,7 +1956,14 @@ class LibraryActivity : AppCompatActivity() {
         notebook: NotebookRecord,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
-        setStatusBanner("Preparing \"${notebook.title}.pdf\" (${quality.label}) for QR sharing...")
+        val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+            activity = this,
+            title = "Preparing PDF for QR",
+            subtitle = "${notebook.title}  •  ${quality.label} (${quality.dpiLabel})",
+            totalPages = notebook.pageCount.coerceAtLeast(1),
+            initialStatus = "Rendering & streaming compressed PDF...",
+        )
+        progress.dialog.show()
         ioExecutor.execute {
             try {
                 val file = NoteExporter.exportNotebookPdf(
@@ -1967,9 +1974,11 @@ class LibraryActivity : AppCompatActivity() {
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                     quality = quality,
+                    isCancelled = { progress.isCancelled },
+                    onProgress = { done, total -> progress.updateProgress(done, total) },
                 )
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     if (isFinishing || isDestroyed || file == null) return@post
                     activeQrSession?.close()
                     val session = QrShareSheetHelper.buildQrPdfShareSession(
@@ -1980,10 +1989,15 @@ class LibraryActivity : AppCompatActivity() {
                     activeQrSession = session
                     session.dialog.show()
                 }
+            } catch (_: NoteExporter.ExportCancelledException) {
+                mainHandler.post {
+                    progress.dismissSafely()
+                    Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
+                }
             } catch (t: Throwable) {
                 t.printStackTrace()
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -1996,7 +2010,14 @@ class LibraryActivity : AppCompatActivity() {
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
         val label = StorageSettings.getPdfExportFolderLabel(this)
-        setStatusBanner("Exporting \"${notebook.title}\" (${quality.label}) to $label...")
+        val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+            activity = this,
+            title = "Exporting PDF",
+            subtitle = "${notebook.title}  •  ${quality.label} (${quality.dpiLabel})",
+            totalPages = notebook.pageCount.coerceAtLeast(1),
+            initialStatus = "Saving to $label...",
+        )
+        progress.dialog.show()
         ioExecutor.execute {
             try {
                 val fileName = NoteExporter.exportNotebookPdfToTree(
@@ -2008,15 +2029,22 @@ class LibraryActivity : AppCompatActivity() {
                     fallbackHeightPx = 2480,
                     treeUri = treeUri,
                     quality = quality,
+                    isCancelled = { progress.isCancelled },
+                    onProgress = { done, total -> progress.updateProgress(done, total) },
                 )
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     Toast.makeText(this, "Saved $fileName (${quality.label}) to $label", Toast.LENGTH_LONG).show()
+                }
+            } catch (_: NoteExporter.ExportCancelledException) {
+                mainHandler.post {
+                    progress.dismissSafely()
+                    Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2028,7 +2056,14 @@ class LibraryActivity : AppCompatActivity() {
         destUri: Uri,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
-        setStatusBanner("Saving \"${notebook.title}.pdf\" (${quality.label})...")
+        val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+            activity = this,
+            title = "Saving PDF",
+            subtitle = "${notebook.title}  •  ${quality.label} (${quality.dpiLabel})",
+            totalPages = notebook.pageCount.coerceAtLeast(1),
+            initialStatus = "Rendering & streaming compressed PDF...",
+        )
+        progress.dialog.show()
         ioExecutor.execute {
             try {
                 NoteExporter.exportNotebookPdf(
@@ -2040,15 +2075,22 @@ class LibraryActivity : AppCompatActivity() {
                     fallbackHeightPx = 2480,
                     destinationUri = destUri,
                     quality = quality,
+                    isCancelled = { progress.isCancelled },
+                    onProgress = { done, total -> progress.updateProgress(done, total) },
                 )
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     Toast.makeText(this, "PDF saved (${quality.label})", Toast.LENGTH_LONG).show()
+                }
+            } catch (_: NoteExporter.ExportCancelledException) {
+                mainHandler.post {
+                    progress.dismissSafely()
+                    Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2059,7 +2101,14 @@ class LibraryActivity : AppCompatActivity() {
         notebook: NotebookRecord,
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
-        setStatusBanner("Exporting \"${notebook.title}\" (${quality.label}) to PDF...")
+        val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+            activity = this,
+            title = "Exporting PDF",
+            subtitle = "${notebook.title}  •  ${quality.label} (${quality.dpiLabel})",
+            totalPages = notebook.pageCount.coerceAtLeast(1),
+            initialStatus = "Rendering & streaming compressed PDF...",
+        )
+        progress.dialog.show()
         ioExecutor.execute {
             try {
                 val file = NoteExporter.exportNotebookPdf(
@@ -2070,15 +2119,22 @@ class LibraryActivity : AppCompatActivity() {
                     fallbackWidthPx = 1754,
                     fallbackHeightPx = 2480,
                     quality = quality,
+                    isCancelled = { progress.isCancelled },
+                    onProgress = { done, total -> progress.updateProgress(done, total) },
                 )
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     if (file != null) sharePdfFileSystemChooser(file)
+                }
+            } catch (_: NoteExporter.ExportCancelledException) {
+                mainHandler.post {
+                    progress.dismissSafely()
+                    Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
                 mainHandler.post {
-                    setStatusBanner(null)
+                    progress.dismissSafely()
                     Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2803,14 +2859,28 @@ class LibraryActivity : AppCompatActivity() {
         quality: PdfExportQuality,
     ) {
         val total = selected.size
-        setStatusBanner("Exporting PDF 1 / $total (${quality.label})...")
+        val grandTotalPages = selected.sumOf { it.pageCount.coerceAtLeast(1) }.coerceAtLeast(1)
+        val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+            activity = this,
+            title = "Batch Export ($total PDFs)",
+            subtitle = "${quality.label} (${quality.dpiLabel})  •  Saving to $folderLabel",
+            totalPages = grandTotalPages,
+            initialStatus = "Starting PDF 1 / $total...",
+        )
+        progress.dialog.show()
         ioExecutor.execute {
             var exported = 0
             var failed = 0
+            var cancelled = false
+            var pagesOffset = 0
             for ((idx, nb) in selected.withIndex()) {
-                mainHandler.post {
-                    setStatusBanner("Exporting PDF ${idx + 1} / $total  •  \"${nb.title}\"...")
+                if (progress.isCancelled) {
+                    cancelled = true
+                    break
                 }
+                val labelStatus = "PDF ${idx + 1} / $total  •  \"${nb.title}\""
+                progress.updateProgress(pagesOffset, grandTotalPages, labelStatus, force = true)
+                val nbPages = nb.pageCount.coerceAtLeast(1)
                 try {
                     NoteExporter.exportNotebookPdfToTree(
                         context = this,
@@ -2821,20 +2891,29 @@ class LibraryActivity : AppCompatActivity() {
                         fallbackHeightPx = 2480,
                         treeUri = treeUri,
                         quality = quality,
+                        isCancelled = { progress.isCancelled },
+                        onProgress = { done, _ ->
+                            progress.updateProgress(pagesOffset + done, grandTotalPages, labelStatus)
+                        },
                     )
                     exported++
+                    pagesOffset += nbPages
+                } catch (_: NoteExporter.ExportCancelledException) {
+                    cancelled = true
+                    break
                 } catch (t: Throwable) {
                     t.printStackTrace()
                     failed++
+                    pagesOffset += nbPages
                 }
             }
             mainHandler.post {
-                setStatusBanner(null)
+                progress.dismissSafely()
                 setBulkSelectMode(false)
-                val msg = if (failed > 0) {
-                    "Saved $exported PDF(s) to $folderLabel ($failed failed)"
-                } else {
-                    "Saved all $exported PDF(s) (${quality.label}) to $folderLabel!"
+                val msg = when {
+                    cancelled -> "Export cancelled ($exported of $total saved)"
+                    failed > 0 -> "Saved $exported PDF(s) to $folderLabel ($failed failed)"
+                    else -> "Saved all $exported PDF(s) (${quality.label}) to $folderLabel!"
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
@@ -2846,14 +2925,28 @@ class LibraryActivity : AppCompatActivity() {
         quality: PdfExportQuality,
     ) {
         val total = selected.size
-        setStatusBanner("Exporting PDF 1 / $total (${quality.label})...")
+        val grandTotalPages = selected.sumOf { it.pageCount.coerceAtLeast(1) }.coerceAtLeast(1)
+        val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+            activity = this,
+            title = "Batch Export ($total PDFs)",
+            subtitle = "${quality.label} (${quality.dpiLabel})  •  Preparing files to share",
+            totalPages = grandTotalPages,
+            initialStatus = "Starting PDF 1 / $total...",
+        )
+        progress.dialog.show()
         ioExecutor.execute {
             val exportedFiles = mutableListOf<File>()
+            var cancelled = false
+            var pagesOffset = 0
             for ((idx, nb) in selected.withIndex()) {
-                mainHandler.post {
-                    setStatusBanner("Exporting PDF ${idx + 1} / $total  •  \"${nb.title}\"...")
+                if (progress.isCancelled) {
+                    cancelled = true
+                    break
                 }
-                runCatching {
+                val labelStatus = "PDF ${idx + 1} / $total  •  \"${nb.title}\""
+                progress.updateProgress(pagesOffset, grandTotalPages, labelStatus, force = true)
+                val nbPages = nb.pageCount.coerceAtLeast(1)
+                try {
                     NoteExporter.exportNotebookPdf(
                         context = this,
                         repository = repository,
@@ -2862,16 +2955,27 @@ class LibraryActivity : AppCompatActivity() {
                         fallbackWidthPx = 1754,
                         fallbackHeightPx = 2480,
                         quality = quality,
-                    )
-                }.getOrNull()?.let { exportedFiles += it }
+                        isCancelled = { progress.isCancelled },
+                        onProgress = { done, _ ->
+                            progress.updateProgress(pagesOffset + done, grandTotalPages, labelStatus)
+                        },
+                    )?.let { exportedFiles += it }
+                    pagesOffset += nbPages
+                } catch (_: NoteExporter.ExportCancelledException) {
+                    cancelled = true
+                    break
+                } catch (t: Throwable) {
+                    t.printStackTrace()
+                    pagesOffset += nbPages
+                }
             }
             mainHandler.post {
-                setStatusBanner(null)
+                progress.dismissSafely()
                 setBulkSelectMode(false)
-                if (exportedFiles.isEmpty()) {
-                    Toast.makeText(this, "Could not export selected PDFs", Toast.LENGTH_LONG).show()
-                } else {
-                    shareMultiplePdfFilesSystemChooser(exportedFiles)
+                when {
+                    cancelled -> Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
+                    exportedFiles.isEmpty() -> Toast.makeText(this, "Could not export selected PDFs", Toast.LENGTH_LONG).show()
+                    else -> shareMultiplePdfFilesSystemChooser(exportedFiles)
                 }
             }
         }

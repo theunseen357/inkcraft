@@ -4404,8 +4404,16 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
         val nb = notebook ?: return
+        val totalPages = pages.size.coerceAtLeast(1)
         saveCurrentPageAsync {
-            Toast.makeText(this, "Preparing PDF (${quality.label}) for QR sharing...", Toast.LENGTH_SHORT).show()
+            val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+                activity = this,
+                title = "Preparing PDF for QR",
+                subtitle = "${nb.title}  •  ${quality.label} (${quality.dpiLabel})",
+                totalPages = totalPages,
+                initialStatus = "Rendering & streaming compressed PDF...",
+            )
+            showCustomDialogPausingRawDrawing(progress.dialog)
             ioExecutor.execute {
                 try {
                     val file = NoteExporter.exportNotebookPdf(
@@ -4417,8 +4425,13 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         destinationUri = null,
                         quality = quality,
+                        isCancelled = { progress.isCancelled },
+                        onProgress = { done, total ->
+                            progress.updateProgress(done, total)
+                        },
                     )
                     mainHandler.post {
+                        progress.dismissSafely()
                         if (isFinishing || isDestroyed || file == null) return@post
                         activeQrSession?.close()
                         val session = QrShareSheetHelper.buildQrPdfShareSession(
@@ -4434,9 +4447,15 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                             }
                         }
                     }
+                } catch (_: NoteExporter.ExportCancelledException) {
+                    mainHandler.post {
+                        progress.dismissSafely()
+                        Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
+                    }
                 } catch (t: Throwable) {
                     t.printStackTrace()
                     mainHandler.post {
+                        progress.dismissSafely()
                         Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -4450,8 +4469,16 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
     ) {
         val nb = notebook ?: return
         val label = StorageSettings.getPdfExportFolderLabel(this)
+        val totalPages = pages.size.coerceAtLeast(1)
         saveCurrentPageAsync {
-            Toast.makeText(this, "Exporting PDF (${quality.label}) to $label...", Toast.LENGTH_SHORT).show()
+            val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+                activity = this,
+                title = "Exporting PDF",
+                subtitle = "${nb.title}  •  ${quality.label} (${quality.dpiLabel})",
+                totalPages = totalPages,
+                initialStatus = "Saving to $label...",
+            )
+            showCustomDialogPausingRawDrawing(progress.dialog)
             ioExecutor.execute {
                 try {
                     val fileName = NoteExporter.exportNotebookPdfToTree(
@@ -4463,13 +4490,24 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         treeUri = treeUri,
                         quality = quality,
+                        isCancelled = { progress.isCancelled },
+                        onProgress = { done, total ->
+                            progress.updateProgress(done, total)
+                        },
                     )
                     mainHandler.post {
+                        progress.dismissSafely()
                         Toast.makeText(this, "Saved $fileName (${quality.label}) to $label", Toast.LENGTH_LONG).show()
+                    }
+                } catch (_: NoteExporter.ExportCancelledException) {
+                    mainHandler.post {
+                        progress.dismissSafely()
+                        Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
                     }
                 } catch (t: Throwable) {
                     t.printStackTrace()
                     mainHandler.post {
+                        progress.dismissSafely()
                         Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -4482,8 +4520,16 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         quality: PdfExportQuality = AppUiPrefs.getPdfExportQuality(this),
     ) {
         val nb = notebook ?: return
+        val totalPages = pages.size.coerceAtLeast(1)
         saveCurrentPageAsync {
-            Toast.makeText(this, "Exporting PDF (${quality.label})...", Toast.LENGTH_SHORT).show()
+            val progress = EditorialSheetHelper.buildExportProgressSheetDialog(
+                activity = this,
+                title = if (destinationUri != null) "Saving PDF" else "Exporting PDF",
+                subtitle = "${nb.title}  •  ${quality.label} (${quality.dpiLabel})",
+                totalPages = totalPages,
+                initialStatus = "Rendering & streaming compressed PDF...",
+            )
+            showCustomDialogPausingRawDrawing(progress.dialog)
             ioExecutor.execute {
                 try {
                     val file = NoteExporter.exportNotebookPdf(
@@ -4495,17 +4541,28 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
                         fallbackHeightPx = penManager.getLogicalPageHeight(penManager.canvasHeight),
                         destinationUri = destinationUri,
                         quality = quality,
+                        isCancelled = { progress.isCancelled },
+                        onProgress = { done, total ->
+                            progress.updateProgress(done, total)
+                        },
                     )
                     mainHandler.post {
+                        progress.dismissSafely()
                         if (destinationUri != null) {
                             Toast.makeText(this, "PDF saved (${quality.label})", Toast.LENGTH_LONG).show()
                         } else if (file != null) {
                             shareExportedFile(file, "application/pdf")
                         }
                     }
+                } catch (_: NoteExporter.ExportCancelledException) {
+                    mainHandler.post {
+                        progress.dismissSafely()
+                        Toast.makeText(this, "PDF export cancelled", Toast.LENGTH_SHORT).show()
+                    }
                 } catch (t: Throwable) {
                     t.printStackTrace()
                     mainHandler.post {
+                        progress.dismissSafely()
                         Toast.makeText(this, "PDF export failed: ${t.message}", Toast.LENGTH_LONG).show()
                     }
                 }

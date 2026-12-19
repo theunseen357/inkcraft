@@ -6,10 +6,10 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.min
@@ -205,8 +205,8 @@ object PdfPageRenderer {
     }
 
     /**
-     * Concatenates pages from two or more distinct PDF files into a single clean PDF [destFile],
-     * rendering and recycling strictly one page at a time so memory stays constant even for large PDFs.
+     * Concatenates pages from two or more distinct PDF files into a single clean PDF [destFile]
+     * using [StreamingPdfWriter], keeping constant ~15 MB RAM even for huge multi-PDF merges.
      */
     fun mergePdfPagesToFile(
         sourcePages: List<Pair<String, Int>>,
@@ -215,66 +215,56 @@ object PdfPageRenderer {
     ): Boolean {
         if (sourcePages.isEmpty()) return false
         val total = sourcePages.size
-        val pdfDoc = PdfDocument()
+        destFile.parentFile?.mkdirs()
+        val jpegBuf = ByteArrayOutputStream(128 * 1024)
         try {
-            for ((outIdx, pair) in sourcePages.withIndex()) {
-                val (srcPath, srcPageIdx) = pair
-                val srcFile = File(srcPath)
-                if (!srcFile.exists() || srcPageIdx < 0) {
-                    val info = PdfDocument.PageInfo.Builder(595, 842, outIdx + 1).create()
-                    val blank = pdfDoc.startPage(info)
-                    blank.canvas.drawColor(Color.WHITE)
-                    pdfDoc.finishPage(blank)
-                    onPageDone?.invoke(outIdx + 1, total)
-                    continue
-                }
-                ParcelFileDescriptor.open(srcFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        if (srcPageIdx !in 0 until renderer.pageCount) {
-                            val info = PdfDocument.PageInfo.Builder(595, 842, outIdx + 1).create()
-                            val blank = pdfDoc.startPage(info)
-                            blank.canvas.drawColor(Color.WHITE)
-                            pdfDoc.finishPage(blank)
-                        } else {
-                            renderer.openPage(srcPageIdx).use { srcPage ->
-                                val ptW = srcPage.width.coerceAtLeast(1)
-                                val ptH = srcPage.height.coerceAtLeast(1)
-                                // Render at ~200 DPI (clamped <= 2000px long edge) for crisp E-Ink reading with low RAM
-                                val maxEdge = maxOf(ptW, ptH).toFloat()
-                                val renderScale = (1650f / maxEdge).coerceIn(1.25f, 2.75f)
-                                val bmpW = (ptW * renderScale).roundToInt().coerceAtLeast(1)
-                                val bmpH = (ptH * renderScale).roundToInt().coerceAtLeast(1)
-                                val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                                bmp.eraseColor(Color.WHITE)
-                                try {
-                                    val m = Matrix().apply { postScale(renderScale, renderScale) }
-                                    srcPage.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                    val info = PdfDocument.PageInfo.Builder(ptW, ptH, outIdx + 1).create()
-                                    val outPage = pdfDoc.startPage(info)
-                                    outPage.canvas.drawBitmap(
-                                        bmp,
-                                        null,
-                                        RectF(0f, 0f, ptW.toFloat(), ptH.toFloat()),
-                                        Paint(Paint.FILTER_BITMAP_FLAG),
-                                    )
-                                    pdfDoc.finishPage(outPage)
-                                } finally {
-                                    bmp.recycle()
+            FileOutputStream(destFile).use { fos ->
+                val writer = StreamingPdfWriter(fos)
+                for ((outIdx, pair) in sourcePages.withIndex()) {
+                    val (srcPath, srcPageIdx) = pair
+                    val srcFile = File(srcPath)
+                    if (!srcFile.exists() || srcPageIdx < 0) {
+                        writer.addBlankPage(595, 842)
+                        onPageDone?.invoke(outIdx + 1, total)
+                        continue
+                    }
+                    ParcelFileDescriptor.open(srcFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                        PdfRenderer(pfd).use { renderer ->
+                            if (srcPageIdx !in 0 until renderer.pageCount) {
+                                writer.addBlankPage(595, 842)
+                            } else {
+                                renderer.openPage(srcPageIdx).use { srcPage ->
+                                    val ptW = srcPage.width.coerceAtLeast(1)
+                                    val ptH = srcPage.height.coerceAtLeast(1)
+                                    val maxEdge = maxOf(ptW, ptH).toFloat()
+                                    val renderScale = (1650f / maxEdge).coerceIn(1.25f, 2.75f)
+                                    val bmpW = (ptW * renderScale).roundToInt().coerceAtLeast(1)
+                                    val bmpH = (ptH * renderScale).roundToInt().coerceAtLeast(1)
+                                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                                    bmp.eraseColor(Color.WHITE)
+                                    val jpegBytes: ByteArray
+                                    try {
+                                        val m = Matrix().apply { postScale(renderScale, renderScale) }
+                                        srcPage.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                        jpegBuf.reset()
+                                        bmp.compress(Bitmap.CompressFormat.JPEG, 92, jpegBuf)
+                                        jpegBytes = jpegBuf.toByteArray()
+                                    } finally {
+                                        bmp.recycle()
+                                    }
+                                    writer.addJpegPage(ptW, ptH, bmpW, bmpH, jpegBytes)
                                 }
                             }
                         }
                     }
+                    onPageDone?.invoke(outIdx + 1, total)
                 }
-                onPageDone?.invoke(outIdx + 1, total)
+                writer.finish()
             }
-            destFile.parentFile?.mkdirs()
-            FileOutputStream(destFile).use { fos -> pdfDoc.writeTo(fos) }
             return true
         } catch (t: Throwable) {
             runCatching { destFile.delete() }
             throw t
-        } finally {
-            pdfDoc.close()
         }
     }
 

@@ -79,7 +79,8 @@ object QrShareSheetHelper {
             setTextColor(black)
         })
         titleCol.addView(TextView(activity).apply {
-            text = safePdfName
+            val sizeText = com.inkcraft.onyx.model.PdfExportQuality.formatFileSize(pdfFile.length())
+            text = "$safePdfName  •  $sizeText"
             textSize = 12f
             setTextColor(muted)
             maxLines = 1
