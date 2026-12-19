@@ -631,6 +631,10 @@ class BooxNoteImporterTest {
             assertEquals(1, parsed.size)
             assertEquals("Calculus 2 Lectures", parsed[0].title)
             assertEquals("Calculus 2", parsed[0].folderName)
+            assertEquals(
+                listOf("School", "Year 1", "Semester B", "Calculus 2"),
+                parsed[0].folderPath,
+            )
             assertEquals(3, parsed[0].pages.size)
             assertTrue(parsed[0].pages.all { it.shapes.size == 1 })
         } finally {
@@ -734,10 +738,12 @@ class BooxNoteImporterTest {
             },
         )
         val elapsedMs = System.currentTimeMillis() - t0
-        println("BOOX_40_LARGE_STREAM: notebooks=$notebookCount pages=$pagesParsed shapes=$totalShapes maxW=$maxStrokeWidthMm folder=${headerSeen?.folderName} tpl=${headerSeen?.defaultTemplate} ms=$elapsedMs")
+        println("BOOX_40_LARGE_STREAM: notebooks=$notebookCount pages=$pagesParsed shapes=$totalShapes maxW=$maxStrokeWidthMm path=${headerSeen?.folderPath} tpl=${headerSeen?.defaultTemplate} ms=$elapsedMs")
 
         assertEquals(1, notebookCount)
         assertEquals(128, pagesParsed)
+        assertEquals(4, headerSeen?.folderPath?.size)
+        assertEquals("School", headerSeen?.folderPath?.firstOrNull())
         assertEquals(PageTemplate.MEDIUM_GRID, headerSeen?.defaultTemplate)
         assertTrue("Expected >70k active shapes, got $totalShapes", totalShapes > 70_000)
         assertTrue("Unexpected giant stroke width: $maxStrokeWidthMm", maxStrokeWidthMm < 10f)

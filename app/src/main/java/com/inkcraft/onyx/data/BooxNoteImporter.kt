@@ -81,6 +81,7 @@ object BooxNoteImporter {
         val pages: List<ParsedBooxPage>,
         val folderName: String? = null,
         val defaultTemplate: PageTemplate = PageTemplate.BLANK,
+        val folderPath: List<String> = if (folderName.isNullOrBlank()) emptyList() else listOf(folderName),
     )
 
     data class BooxNotebookHeader(
@@ -91,6 +92,7 @@ object BooxNoteImporter {
         val canvasWidth: Int,
         val canvasHeight: Int,
         val totalPages: Int,
+        val folderPath: List<String> = if (folderName.isNullOrBlank()) emptyList() else listOf(folderName),
     )
 
     interface BooxImportSink {
@@ -371,6 +373,7 @@ object BooxNoteImporter {
                         pages = currentPages.toList(),
                         folderName = header.folderName,
                         defaultTemplate = header.defaultTemplate,
+                        folderPath = header.folderPath,
                     )
                 }
             },
@@ -406,6 +409,7 @@ object BooxNoteImporter {
                         pages = currentPages.toList(),
                         folderName = header.folderName,
                         defaultTemplate = header.defaultTemplate,
+                        folderPath = header.folderPath,
                     )
                 }
             },
@@ -462,6 +466,7 @@ object BooxNoteImporter {
                         pages = currentPages.toList(),
                         folderName = header.folderName,
                         defaultTemplate = header.defaultTemplate,
+                        folderPath = header.folderPath,
                     )
                 }
             },
@@ -506,6 +511,7 @@ object BooxNoteImporter {
         // include ancestor folder records alongside the notebook(s). Identify and map every folder UUID -> name
         // so folders NEVER get duplicated into bogus copies of the notebook's pages, while preserving folder names!
         val folderNamesById = HashMap<String, String>()
+        val folderParentById = HashMap<String, String>()
         val folderIds = HashSet<String>()
         val rootNoteId = if (!isMultiNote) {
             normalizeSimpleUuid(rootPrefix.trimEnd('/').substringAfterLast('/'))
@@ -538,7 +544,26 @@ object BooxNoteImporter {
                 if (meta.name.isNotBlank()) {
                     folderNamesById[simpleId] = meta.name.trim()
                 }
+                val pId = normalizeSimpleUuid(meta.parentId)
+                if (pId.isNotEmpty()) {
+                    folderParentById[simpleId] = pId
+                }
             }
+        }
+
+        fun resolveFolderPath(parentRawId: String): List<String> {
+            val chain = ArrayList<String>()
+            val visited = HashSet<String>()
+            var cur = normalizeSimpleUuid(parentRawId)
+            while (cur.isNotEmpty() && visited.add(cur)) {
+                val nm = folderNamesById[cur]
+                if (!nm.isNullOrBlank()) {
+                    chain += nm
+                }
+                cur = folderParentById[cur].orEmpty()
+            }
+            chain.reverse()
+            return chain
         }
 
         val candidates = if (!isMultiNote) {
@@ -565,7 +590,8 @@ object BooxNoteImporter {
                 rootPrefix
             }
             val title = meta.name.ifBlank { fallbackTitle }
-            val folderName = folderNamesById[normalizeSimpleUuid(meta.parentId)]
+            val folderPath = resolveFolderPath(meta.parentId)
+            val folderName = folderPath.lastOrNull()
 
             // Extract exact full-page dimensions from note_info.f12 & pageModel/pb (e.g. 1860×2480, avoiding toolbar-cropped f23=2354)
             val pageSizeInfo = parsePageSizeMetadata(meta, index, notePrefix)
@@ -590,6 +616,7 @@ object BooxNoteImporter {
                     canvasWidth = outW,
                     canvasHeight = outH,
                     totalPages = 1,
+                    folderPath = folderPath,
                 )
                 sink.onNotebookStart(header)
                 sink.onPageParsed(0, 1, ParsedBooxPage("page-1", outW, outH, emptyList(), emptyList(), tpl))
@@ -612,6 +639,7 @@ object BooxNoteImporter {
                 canvasWidth = firstOutW,
                 canvasHeight = firstOutH,
                 totalPages = orderedPageIds.size,
+                folderPath = folderPath,
             )
             sink.onNotebookStart(header)
 

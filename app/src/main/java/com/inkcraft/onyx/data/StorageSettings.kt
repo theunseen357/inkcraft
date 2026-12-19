@@ -92,10 +92,11 @@ object StorageSettings {
 
     /**
      * Pure Kotlin builder for the folder-mirrored MediaStore `RELATIVE_PATH` used when saving
-     * PDFs locally without a custom SAF folder (e.g. `Documents/Notes Alternative/Math/`).
+     * PDFs locally without a custom SAF folder (supports nested paths like
+     * `Documents/Notes Alternative/School/Year 1/Calculus 2/`).
      */
-    fun buildDefaultPdfRelativePath(subfolderName: String?): String {
-        val cleanSub = NotebookArchiveCodec.cleanFolderName(subfolderName)
+    fun buildDefaultPdfRelativePath(subfolderPath: String?): String {
+        val cleanSub = NotebookArchiveCodec.cleanFolderPath(subfolderPath)
         return if (cleanSub.isNullOrBlank()) {
             "$DEFAULT_PUBLIC_PDF_ROOT/"
         } else {
@@ -105,7 +106,7 @@ object StorageSettings {
 
     /**
      * Writes or overwrites a PDF cleanly inside the user-visible public folder
-     * `Documents/Notes Alternative/<subfolderName>/<fileName>` (mirroring notebook folders).
+     * `Documents/Notes Alternative/<subfolderPath>/<fileName>` (mirroring nested notebook folders).
      * Uses Android MediaStore on API 29+ (zero runtime permissions required) and public Documents on API 26–28.
      */
     fun writeFileInDefaultPublicPdfFolder(
@@ -115,7 +116,7 @@ object StorageSettings {
         mimeType: String = "application/pdf",
         writer: (OutputStream) -> Unit,
     ): String {
-        val cleanSub = NotebookArchiveCodec.cleanFolderName(subfolderName)
+        val cleanSub = NotebookArchiveCodec.cleanFolderPath(subfolderName)
         val displayRelPath = if (cleanSub != null) "$cleanSub/$fileName" else fileName
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -182,7 +183,7 @@ object StorageSettings {
         subfolderName: String?,
         fileName: String,
     ) {
-        val cleanSub = NotebookArchiveCodec.cleanFolderName(subfolderName)
+        val cleanSub = NotebookArchiveCodec.cleanFolderPath(subfolderName)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relPath = buildDefaultPdfRelativePath(cleanSub)
             val collection = MediaStore.Files.getContentUri("external")
@@ -278,8 +279,8 @@ object StorageSettings {
     }
 
     /**
-     * Creates or overwrites a file inside an optional subfolder of a SAF tree URI.
-     * Creates the subfolder automatically if it does not yet exist.
+     * Creates or overwrites a file inside an optional (possibly multi-level slash-separated)
+     * subfolder path of a SAF tree URI. Creates nested subfolders automatically as needed.
      */
     fun writeFileInSubfolder(
         context: Context,
@@ -291,10 +292,13 @@ object StorageSettings {
     ): Uri {
         val resolver = context.contentResolver
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val parentDocId = if (subfolderName.isNullOrBlank()) {
-            rootDocId
-        } else {
-            findOrCreateSubfolderDocId(context, treeUri, rootDocId, subfolderName)
+        val segments = NotebookArchiveCodec.cleanFolderPath(subfolderName)
+            ?.split('/')
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        var parentDocId = rootDocId
+        for (seg in segments) {
+            parentDocId = findOrCreateSubfolderDocId(context, treeUri, parentDocId, seg)
         }
         val existingUri = findChildDocumentInParent(context, treeUri, parentDocId, fileName)
         val targetUri = existingUri ?: run {
@@ -388,15 +392,22 @@ object StorageSettings {
         fileName: String,
     ) {
         val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return
-        val parentDocId = if (subfolderName.isNullOrBlank()) {
-            rootDocId
-        } else {
-            findSubfolderDocId(context, treeUri, rootDocId, subfolderName) ?: return
+        val segments = NotebookArchiveCodec.cleanFolderPath(subfolderName)
+            ?.split('/')
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        val traversedDirIds = mutableListOf<String>()
+        var parentDocId = rootDocId
+        for (seg in segments) {
+            val nextId = findSubfolderDocId(context, treeUri, parentDocId, seg) ?: return
+            traversedDirIds += nextId
+            parentDocId = nextId
         }
         val childUri = findChildDocumentInParent(context, treeUri, parentDocId, fileName) ?: return
         runCatching { DocumentsContract.deleteDocument(context.contentResolver, childUri) }
-        if (!subfolderName.isNullOrBlank()) {
-            deleteSubfolderIfEmpty(context, treeUri, parentDocId)
+        // Clean up empty nested subfolders bottom-up
+        for (dirId in traversedDirIds.asReversed()) {
+            deleteSubfolderIfEmpty(context, treeUri, dirId)
         }
     }
 
@@ -487,7 +498,7 @@ object StorageSettings {
         depth: Int,
         out: MutableList<TreeArchiveEntry>,
     ) {
-        if (depth > 2) return
+        if (depth > 8) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -518,7 +529,7 @@ object StorageSettings {
             }
         }
         for ((subDocId, subName) in subDirs) {
-            val nextFolder = currentSubfolder ?: subName
+            val nextFolder = if (currentSubfolder.isNullOrBlank()) subName else "$currentSubfolder/$subName"
             collectFilesRecursive(context, treeUri, subDocId, nextFolder, requiredSuffixes, depth + 1, out)
         }
     }

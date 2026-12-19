@@ -88,7 +88,7 @@ object NoteExporter {
         val safeName = sanitizeFilename(notebookTitle)
         val fileName = "$safeName.pdf"
         val nb = repository.getNotebook(notebookId)
-        val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
+        val folderSubdir = repository.getCleanFolderPathString(nb?.folderId)
         try {
             StorageSettings.writeFileInSubfolder(
                 context = context,
@@ -152,7 +152,7 @@ object NoteExporter {
         val safeName = sanitizeFilename(notebookTitle)
         val fileName = "$safeName.pdf"
         val nb = repository.getNotebook(notebookId)
-        val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
+        val folderSubdir = repository.getCleanFolderPathString(nb?.folderId)
         val relPath = try {
             StorageSettings.writeFileInDefaultPublicPdfFolder(
                 context = context,
@@ -221,7 +221,7 @@ object NoteExporter {
 
             // Copy finished PDF into the user's chosen/default organized folder
             val nb = repository.getNotebook(notebookId)
-            val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
+            val folderSubdir = repository.getCleanFolderPathString(nb?.folderId)
             val customTreeUri = StorageSettings.getPdfExportFolderUri(context)
             val folderLabel = StorageSettings.getPdfExportFolderLabel(context)
             val savedRelPath = if (customTreeUri != null) {

@@ -18,7 +18,22 @@ data class FolderRecord(
     val createdAt: Long,
     val notebookCount: Int = 0,
     val deletedAt: Long = 0L,
-)
+    val parentId: String? = null,
+    val subfolderCount: Int = 0,
+) {
+    fun formatContentsSummary(): String {
+        return when {
+            subfolderCount > 0 && notebookCount > 0 -> {
+                val fWord = if (subfolderCount == 1) "1 folder" else "$subfolderCount folders"
+                val nWord = if (notebookCount == 1) "1 note" else "$notebookCount notes"
+                "$fWord  •  $nWord"
+            }
+            subfolderCount > 0 -> if (subfolderCount == 1) "1 folder" else "$subfolderCount folders"
+            notebookCount == 1 -> "1 note"
+            else -> "$notebookCount notes"
+        }
+    }
+}
 
 data class NotebookRecord(
     val id: String,

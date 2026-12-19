@@ -21,12 +21,14 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE folders (
                 id TEXT PRIMARY KEY,
+                parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
                 name TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 deleted_at INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id)")
         db.execSQL(
             """
             CREATE TABLE notebooks (
@@ -76,6 +78,12 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
             runCatching { db.execSQL("ALTER TABLE folders ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0") }
             runCatching { db.execSQL("ALTER TABLE notebooks ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0") }
         }
+        if (oldVersion < 5) {
+            runCatching {
+                db.execSQL("ALTER TABLE folders ADD COLUMN parent_id TEXT REFERENCES folders(id) ON DELETE SET NULL")
+            }
+            runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id)") }
+        }
     }
 
     private fun createPageImagesTable(db: SQLiteDatabase) {
@@ -116,6 +124,6 @@ class NoteDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "inkcraft_onyx.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
     }
 }

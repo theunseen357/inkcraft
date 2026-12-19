@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.inkcraft.onyx.model.FolderRecord
+import com.inkcraft.onyx.model.FolderTreeHelper
 import com.inkcraft.onyx.model.NotebookRecord
 import com.inkcraft.onyx.model.NotebookScrollMode
 import com.inkcraft.onyx.model.PageImage
@@ -135,7 +136,9 @@ class NoteRepository private constructor(private val appContext: Context) {
         dbHelper.readableDatabase.rawQuery(
             """
             SELECT f.id, f.name, f.created_at,
-                   (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id AND n.deleted_at = 0) AS nb_count
+                   (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id AND n.deleted_at = 0) AS nb_count,
+                   f.parent_id,
+                   (SELECT COUNT(*) FROM folders c WHERE c.parent_id = f.id AND c.deleted_at = 0) AS sub_count
             FROM folders f
             WHERE f.deleted_at = 0
             ORDER BY f.name COLLATE NOCASE ASC
@@ -149,10 +152,27 @@ class NoteRepository private constructor(private val appContext: Context) {
                     createdAt = c.getLong(2),
                     notebookCount = c.getInt(3),
                     deletedAt = 0L,
+                    parentId = if (c.isNull(4)) null else c.getString(4),
+                    subfolderCount = c.getInt(5),
                 )
             }
         }
         return out
+    }
+
+    @Synchronized
+    fun listChildFolders(parentId: String?): List<FolderRecord> {
+        val all = listFolders()
+        return if (parentId == null) {
+            all.filter { it.parentId == null }
+        } else {
+            all.filter { it.parentId == parentId }
+        }
+    }
+
+    @Synchronized
+    fun getFolder(folderId: String): FolderRecord? {
+        return listFolders().firstOrNull { it.id == folderId }
     }
 
     @Synchronized
@@ -162,7 +182,9 @@ class NoteRepository private constructor(private val appContext: Context) {
             """
             SELECT f.id, f.name, f.created_at,
                    (SELECT COUNT(*) FROM notebooks n WHERE n.folder_id = f.id) AS nb_count,
-                   f.deleted_at
+                   f.deleted_at,
+                   f.parent_id,
+                   (SELECT COUNT(*) FROM folders c WHERE c.parent_id = f.id) AS sub_count
             FROM folders f
             WHERE f.deleted_at > 0
             ORDER BY f.deleted_at DESC
@@ -176,6 +198,8 @@ class NoteRepository private constructor(private val appContext: Context) {
                     createdAt = c.getLong(2),
                     notebookCount = c.getInt(3),
                     deletedAt = c.getLong(4),
+                    parentId = if (c.isNull(5)) null else c.getString(5),
+                    subfolderCount = c.getInt(6),
                 )
             }
         }
@@ -183,22 +207,65 @@ class NoteRepository private constructor(private val appContext: Context) {
     }
 
     @Synchronized
-    fun createFolder(name: String): FolderRecord {
+    fun createFolder(name: String, parentId: String? = null): FolderRecord {
         val trimmed = name.trim().ifEmpty { "Folder" }
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
         dbHelper.writableDatabase.insertOrThrow("folders", null, ContentValues().apply {
             put("id", id)
+            if (parentId != null) put("parent_id", parentId) else putNull("parent_id")
             put("name", trimmed)
             put("created_at", now)
         })
-        return FolderRecord(id, trimmed, now, 0)
+        return FolderRecord(id, trimmed, now, 0, 0L, parentId, 0)
     }
 
     @Synchronized
-    fun findOrCreateFolder(name: String): FolderRecord {
-        val existing = listFolders().firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
-        return existing ?: createFolder(name)
+    fun findOrCreateFolder(name: String, parentId: String? = null): FolderRecord {
+        val trimmed = name.trim()
+        val existing = listFolders().firstOrNull {
+            it.parentId == parentId && it.name.equals(trimmed, ignoreCase = true)
+        }
+        return existing ?: createFolder(trimmed, parentId)
+    }
+
+    /**
+     * Walks or creates an arbitrary-depth nested folder path (e.g. `["School", "Year 1", "Calculus 2"]`)
+     * starting from [startParentId] (null = Library root) and returns the leaf [FolderRecord].
+     */
+    @Synchronized
+    fun findOrCreateFolderPath(
+        segments: List<String>,
+        startParentId: String? = null,
+    ): FolderRecord? {
+        var currentParentId = startParentId
+        var lastFolder: FolderRecord? = null
+        for (rawSeg in segments) {
+            val clean = rawSeg.trim()
+            if (clean.isEmpty()) continue
+            val next = findOrCreateFolder(clean, currentParentId)
+            currentParentId = next.id
+            lastFolder = next
+        }
+        return lastFolder
+    }
+
+    @Synchronized
+    fun moveFolderToParent(folderId: String, newParentId: String?): Boolean {
+        val all = listFolders()
+        if (!FolderTreeHelper.canMoveFolder(folderId, newParentId, all)) {
+            return false
+        }
+        dbHelper.writableDatabase.update(
+            "folders",
+            ContentValues().apply {
+                if (newParentId != null) put("parent_id", newParentId) else putNull("parent_id")
+            },
+            "id = ?",
+            arrayOf(folderId),
+        )
+        syncNotebooksInFolderSubtreeAsync(folderId)
+        return true
     }
 
     @Synchronized
@@ -211,12 +278,16 @@ class NoteRepository private constructor(private val appContext: Context) {
             "id = ?",
             arrayOf(folderId),
         )
-        syncNotebooksInFolderAsync(folderId)
+        syncNotebooksInFolderSubtreeAsync(folderId)
     }
 
-    private fun syncNotebooksInFolderAsync(folderId: String) {
+    private fun syncNotebooksInFolderSubtreeAsync(folderId: String) {
         if (StorageSettings.getNotebookFolderUri(appContext) == null) return
-        val ids = listNotebooks(folderId).map { it.id }
+        val subtreeIds = FolderTreeHelper.collectSubtreeFolderIds(folderId, listFolders())
+        val ids = mutableListOf<String>()
+        for (fId in subtreeIds) {
+            ids += listNotebooks(fId).map { it.id }
+        }
         if (ids.isEmpty()) return
         syncExecutor.execute {
             for (id in ids) {
@@ -225,25 +296,28 @@ class NoteRepository private constructor(private val appContext: Context) {
         }
     }
 
-    /** Moves a folder (and its active notebooks) to Trash for 30 days. */
+    /** Moves a folder (and all its nested subfolders & active notebooks) to Trash for 30 days. */
     @Synchronized
     fun deleteFolder(folderId: String) {
         val now = System.currentTimeMillis()
+        val subtreeIds = FolderTreeHelper.collectSubtreeFolderIds(folderId, listFolders())
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
-            db.update(
-                "folders",
-                ContentValues().apply { put("deleted_at", now) },
-                "id = ?",
-                arrayOf(folderId),
-            )
-            db.update(
-                "notebooks",
-                ContentValues().apply { put("deleted_at", now) },
-                "folder_id = ? AND deleted_at = 0",
-                arrayOf(folderId),
-            )
+            for (fId in subtreeIds) {
+                db.update(
+                    "folders",
+                    ContentValues().apply { put("deleted_at", now) },
+                    "id = ?",
+                    arrayOf(fId),
+                )
+                db.update(
+                    "notebooks",
+                    ContentValues().apply { put("deleted_at", now) },
+                    "folder_id = ? AND deleted_at = 0",
+                    arrayOf(fId),
+                )
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -252,21 +326,31 @@ class NoteRepository private constructor(private val appContext: Context) {
 
     @Synchronized
     fun restoreFolder(folderId: String) {
+        val allIncludingTrashed = listAllFoldersIncludingTrashed()
+        val target = allIncludingTrashed.firstOrNull { it.id == folderId }
+        val parentIsTrashed = target?.parentId?.let { pId ->
+            allIncludingTrashed.firstOrNull { it.id == pId }?.deletedAt?.let { it > 0L } ?: true
+        } ?: false
+        val subtreeIds = FolderTreeHelper.collectSubtreeFolderIds(folderId, allIncludingTrashed)
+
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
-            db.update(
-                "folders",
-                ContentValues().apply { put("deleted_at", 0L) },
-                "id = ?",
-                arrayOf(folderId),
-            )
-            db.update(
-                "notebooks",
-                ContentValues().apply { put("deleted_at", 0L) },
-                "folder_id = ? AND deleted_at > 0",
-                arrayOf(folderId),
-            )
+            for (fId in subtreeIds) {
+                val cv = ContentValues().apply {
+                    put("deleted_at", 0L)
+                    if (fId == folderId && parentIsTrashed) {
+                        putNull("parent_id")
+                    }
+                }
+                db.update("folders", cv, "id = ?", arrayOf(fId))
+                db.update(
+                    "notebooks",
+                    ContentValues().apply { put("deleted_at", 0L) },
+                    "folder_id = ? AND deleted_at > 0",
+                    arrayOf(fId),
+                )
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -275,15 +359,48 @@ class NoteRepository private constructor(private val appContext: Context) {
 
     @Synchronized
     fun permanentlyDeleteFolder(folderId: String) {
-        val childIds = mutableListOf<String>()
-        dbHelper.readableDatabase.rawQuery(
-            "SELECT id FROM notebooks WHERE folder_id = ?",
-            arrayOf(folderId),
-        ).use { c ->
-            while (c.moveToNext()) childIds += c.getString(0)
+        val subtreeIds = FolderTreeHelper.collectSubtreeFolderIds(folderId, listAllFoldersIncludingTrashed())
+        val childNbIds = mutableListOf<String>()
+        for (fId in subtreeIds) {
+            dbHelper.readableDatabase.rawQuery(
+                "SELECT id FROM notebooks WHERE folder_id = ?",
+                arrayOf(fId),
+            ).use { c ->
+                while (c.moveToNext()) childNbIds += c.getString(0)
+            }
         }
-        childIds.forEach { permanentlyDeleteNotebook(it) }
-        dbHelper.writableDatabase.delete("folders", "id = ?", arrayOf(folderId))
+        childNbIds.forEach { permanentlyDeleteNotebook(it) }
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (fId in subtreeIds) {
+                db.delete("folders", "id = ?", arrayOf(fId))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    private fun listAllFoldersIncludingTrashed(): List<FolderRecord> {
+        val out = mutableListOf<FolderRecord>()
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT id, name, created_at, deleted_at, parent_id FROM folders",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += FolderRecord(
+                    id = c.getString(0),
+                    name = c.getString(1),
+                    createdAt = c.getLong(2),
+                    notebookCount = 0,
+                    deletedAt = c.getLong(3),
+                    parentId = if (c.isNull(4)) null else c.getString(4),
+                )
+            }
+        }
+        return out
     }
 
     @Synchronized
@@ -1957,7 +2074,7 @@ class NoteRepository private constructor(private val appContext: Context) {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return false
         val nb = getNotebook(notebookId) ?: return false
         val bundle = buildNotebookBundleSnapshot(notebookId) ?: return false
-        val targetSubfolder = NotebookArchiveCodec.cleanFolderName(bundle.folderName)
+        val targetSubfolder = NotebookArchiveCodec.cleanFolderPath(bundle.folderName)
         val targetFileName = resolveUniqueCleanArchiveName(bundle.id, bundle.title, nb.folderId)
 
         // Remove previous synced copy if notebook was renamed or moved to another folder
@@ -2056,6 +2173,30 @@ class NoteRepository private constructor(private val appContext: Context) {
         }
     }
 
+    @Synchronized
+    fun getFolderPathSegments(folderId: String?): List<String> {
+        if (folderId.isNullOrBlank()) return emptyList()
+        val byId = listFolders().associateBy { it.id }
+        return FolderTreeHelper.buildPathSegments(folderId, byId)
+    }
+
+    @Synchronized
+    fun getFolderPathString(folderId: String?, separator: String = "/"): String? {
+        val segs = getFolderPathSegments(folderId)
+        return if (segs.isEmpty()) null else segs.joinToString(separator)
+    }
+
+    /**
+     * Returns a filesystem-safe slash-separated nested folder path where each individual folder
+     * segment is sanitized first (so a literal `/` inside a single folder's name does not split
+     * into two directories, while true nested subfolders join as `parent/child`).
+     */
+    @Synchronized
+    fun getCleanFolderPathString(folderId: String?): String? {
+        val segs = getFolderPathSegments(folderId).mapNotNull { NotebookArchiveCodec.cleanFolderName(it) }
+        return if (segs.isEmpty()) null else segs.joinToString("/")
+    }
+
     /**
      * Lightweight SQLite scan returning per-page ink/image/PDF complexity metrics
      * for instant PDF export size estimation without decoding bitmaps or shapes.
@@ -2104,9 +2245,7 @@ class NoteRepository private constructor(private val appContext: Context) {
     @Synchronized
     private fun buildNotebookBundleSnapshot(notebookId: String): NotebookArchiveCodec.NotebookBundle? {
         val nb = getNotebook(notebookId) ?: return null
-        val folderName = nb.folderId?.let { fId ->
-            listFolders().firstOrNull { it.id == fId }?.name
-        }
+        val folderName = getCleanFolderPathString(nb.folderId)
         val pageRecords = listPages(notebookId)
         val pageBundles = pageRecords.map { p ->
             NotebookArchiveCodec.PageBundle(
@@ -2163,7 +2302,8 @@ class NoteRepository private constructor(private val appContext: Context) {
             return false
         }
 
-        val folderId = bundle.folderName?.takeIf { it.isNotBlank() }?.let { findOrCreateFolder(it).id }
+        val folderSegments = FolderTreeHelper.parseFolderPathSegments(bundle.folderName)
+        val folderId = if (folderSegments.isNotEmpty()) findOrCreateFolderPath(folderSegments)?.id else null
         val pdfPath = if (bundle.pdfBytes != null) {
             val dest = File(pdfStorageDir, "${bundle.id}.pdf")
             NotebookArchiveCodec.writeBytesToFile(bundle.pdfBytes, dest)

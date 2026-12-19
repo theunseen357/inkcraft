@@ -87,6 +87,20 @@ object NotebookArchiveCodec {
     }
 
     /**
+     * Sanitizes a slash-separated nested folder path (e.g. `"School/Year 1/Calculus 2"`),
+     * cleaning every individual segment and joining them with `/`.
+     */
+    fun cleanFolderPath(rawPath: String?): String? {
+        if (rawPath.isNullOrBlank()) return null
+        val cleaned = rawPath.split('/', '\\')
+            .mapNotNull { seg ->
+                val trimmed = seg.trim()
+                if (trimmed.isEmpty()) null else cleanFolderName(trimmed)
+            }
+        return if (cleaned.isEmpty()) null else cleaned.joinToString("/")
+    }
+
+    /**
      * Clean filename without random ID suffixes (e.g. `test.notesalt` or `Signals 1.notesalt`).
      * Only appends ` (2)`, ` (3)`, etc. when another notebook in the same folder has the exact same name.
      */

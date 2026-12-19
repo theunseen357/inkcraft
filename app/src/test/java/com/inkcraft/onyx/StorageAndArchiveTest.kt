@@ -133,12 +133,20 @@ class StorageAndArchiveTest {
         )
         assertEquals(
             "Documents/Notes Alternative/Math A B/",
-            StorageSettings.buildDefaultPdfRelativePath("Math / A: B?"),
+            StorageSettings.buildDefaultPdfRelativePath("Math: A? B*"),
+        )
+        assertEquals(
+            "Documents/Notes Alternative/School/Year 1/Math A/",
+            StorageSettings.buildDefaultPdfRelativePath("School / Year 1 / Math: A?"),
         )
         val hebrewFolder = "\u05D7\u05D3\u05D5\u05D5\u05D0 2"
         assertEquals(
             "Documents/Notes Alternative/$hebrewFolder/",
             StorageSettings.buildDefaultPdfRelativePath(hebrewFolder),
+        )
+        assertEquals(
+            "Documents/Notes Alternative/School/$hebrewFolder/",
+            StorageSettings.buildDefaultPdfRelativePath("School/$hebrewFolder"),
         )
     }
 }

@@ -56,6 +56,7 @@ import com.inkcraft.onyx.databinding.ItemNotebookRowBinding
 import com.inkcraft.onyx.model.A4RailGeometry
 import com.inkcraft.onyx.model.BulkNotebookPlanner
 import com.inkcraft.onyx.model.FolderRecord
+import com.inkcraft.onyx.model.FolderTreeHelper
 import com.inkcraft.onyx.model.LibrarySortOrder
 import com.inkcraft.onyx.model.LibrarySorter
 import com.inkcraft.onyx.model.LibraryViewMode
@@ -78,6 +79,11 @@ class LibraryActivity : AppCompatActivity() {
         NOTEBOOKS,
         PDFS,
         FOLDERS,
+    }
+
+    private enum class BooxImportPlacement {
+        PRESERVE_BOOX_FOLDERS_FROM_ROOT,
+        CURRENT_FOLDER,
     }
 
     private sealed class GridEntry {
@@ -214,7 +220,7 @@ class LibraryActivity : AppCompatActivity() {
         applyGridLayoutManager()
         binding.libraryGrid.adapter = gridAdapter
 
-        binding.btnFolderBack.setOnClickListener { openFolder(null) }
+        binding.btnFolderBack.setOnClickListener { navigateUpOneFolder() }
         binding.txtCrumbRoot.setOnClickListener { openFolder(null) }
         binding.btnImportMenu.setOnClickListener { showImportOptionsDialog() }
         binding.btnNewFolder.setOnClickListener { showCreateFolderDialog() }
@@ -540,9 +546,12 @@ class LibraryActivity : AppCompatActivity() {
             }
 
             addFolderRow("Library (Root)", "Top-level main screen", null)
-            for (f in currentFolders) {
-                val word = if (f.notebookCount == 1) "1 note" else "${f.notebookCount} notes"
-                addFolderRow(f.name, word, f.id)
+            for (entry in FolderTreeHelper.flattenTreeForPicker(currentFolders)) {
+                addFolderRow(
+                    FolderTreeHelper.formatIndentedLabel(entry),
+                    "${entry.fullPath}  •  ${entry.folder.formatContentsSummary()}",
+                    entry.folder.id,
+                )
             }
             addFolderRow("+ Create New Folder...", "Add a new subject or course folder", null, isNewAction = true)
             EditorialSheetHelper.invalidateSheetOnEink(root)
@@ -628,7 +637,7 @@ class LibraryActivity : AppCompatActivity() {
     override fun onBackPressed() {
         when {
             isBulkSelectMode -> setBulkSelectMode(false)
-            activeFolder != null -> openFolder(null)
+            activeFolder != null -> navigateUpOneFolder()
             else -> super.onBackPressed()
         }
     }
@@ -768,11 +777,58 @@ class LibraryActivity : AppCompatActivity() {
         reloadData()
     }
 
+    private fun navigateUpOneFolder() {
+        val current = activeFolder ?: return
+        val parent = current.parentId?.let { pId -> allFolders.firstOrNull { it.id == pId } }
+        openFolder(parent)
+    }
+
+    private fun renderBreadcrumbTrail(folder: FolderRecord, foldersById: Map<String, FolderRecord>) {
+        val container = binding.breadcrumbContainer
+        container.removeAllViews()
+        val black = ContextCompat.getColor(this, R.color.black)
+        val muted = ContextCompat.getColor(this, R.color.eink_muted)
+        val chain = FolderTreeHelper.buildFolderChain(folder.id, foldersById)
+
+        fun addSegment(label: String, isLast: Boolean, onClick: (() -> Unit)?) {
+            container.addView(TextView(this).apply {
+                text = label
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isLast) black else muted)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                if (onClick != null) setOnClickListener { onClick() }
+            })
+        }
+
+        fun addSep() {
+            container.addView(TextView(this).apply {
+                text = "  /  "
+                textSize = 14f
+                setTextColor(muted)
+            })
+        }
+
+        addSegment("Library", isLast = false) { openFolder(null) }
+        val visibleChain = if (chain.size > 3) {
+            addSep()
+            addSegment("…", isLast = false) { openFolder(chain[chain.size - 3]) }
+            chain.takeLast(2)
+        } else {
+            chain
+        }
+        for ((idx, f) in visibleChain.withIndex()) {
+            addSep()
+            val isLast = idx == visibleChain.lastIndex
+            addSegment(f.name, isLast = isLast, onClick = if (isLast) null else { { openFolder(f) } })
+        }
+    }
+
     private fun reloadData() {
         allFolders = LibrarySorter.sortFolders(repository.listFolders(), currentSortOrder)
-        if (activeFolder != null && allFolders.none { it.id == activeFolder?.id }) {
-            activeFolder = null
-        }
+        val foldersById = allFolders.associateBy { it.id }
+        activeFolder = activeFolder?.let { cur -> foldersById[cur.id] }
 
         val folder = activeFolder
         val inFolder = folder != null
@@ -780,7 +836,9 @@ class LibraryActivity : AppCompatActivity() {
         binding.editorialTabsContainer.visibility = if (inFolder) View.GONE else View.VISIBLE
         binding.breadcrumbContainer.visibility = if (inFolder) View.VISIBLE else View.GONE
         binding.txtHeaderTitle.text = folder?.name ?: getString(R.string.app_name)
-        binding.txtCrumbFolder.text = folder?.name ?: ""
+        if (folder != null) {
+            renderBreadcrumbTrail(folder, foldersById)
+        }
 
         val q = searchQuery.lowercase(Locale.US)
         val newEntries = mutableListOf<GridEntry>()
@@ -796,21 +854,27 @@ class LibraryActivity : AppCompatActivity() {
             val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
             if (model.contains("Go10", true) || model.contains("Go 10", true)) "Boox Go 10.3" else model
         }
-        binding.txtHeaderSubtitle.text = if (folder == null) {
+        if (folder == null) {
             val nbCount = allNotebooks.size
             val nbWord = if (nbCount == 1) "1 notebook" else "$nbCount notebooks"
             val flCount = allFolders.size
             val flWord = if (flCount == 1) "1 folder" else "$flCount folders"
-            "$deviceLabel  •  $nbWord  •  $flWord"
+            binding.txtHeaderSubtitle.text = "$deviceLabel  •  $nbWord  •  $flWord"
         } else {
-            val countWord = if (allNotebooks.size == 1) "1 notebook" else "${allNotebooks.size} notebooks"
-            "Folder  •  $countWord"
+            val childFoldersCount = allFolders.count { it.parentId == folder.id }
+            val parts = mutableListOf<String>()
+            if (childFoldersCount > 0) {
+                parts += if (childFoldersCount == 1) "1 subfolder" else "$childFoldersCount subfolders"
+            }
+            parts += if (allNotebooks.size == 1) "1 notebook" else "${allNotebooks.size} notebooks"
+            binding.txtHeaderSubtitle.text = "Folder  •  ${parts.joinToString("  •  ")}"
         }
 
         if (folder == null) {
             val includeFolders = activeFilter == LibraryFilter.ALL || activeFilter == LibraryFilter.FOLDERS
             if (includeFolders) {
-                for (f in allFolders) {
+                val candidateFolders = if (q.isNotEmpty()) allFolders else allFolders.filter { it.parentId == null }
+                for (f in candidateFolders) {
                     if (q.isEmpty() || f.name.lowercase(Locale.US).contains(q)) {
                         newEntries += GridEntry.FolderEntry(f)
                     }
@@ -831,6 +895,13 @@ class LibraryActivity : AppCompatActivity() {
                 }
             }
         } else {
+            // Inside any folder: show child subfolders first, then notebooks in this folder
+            val childFolders = allFolders.filter { it.parentId == folder.id }
+            for (sub in childFolders) {
+                if (q.isEmpty() || sub.name.lowercase(Locale.US).contains(q)) {
+                    newEntries += GridEntry.FolderEntry(sub)
+                }
+            }
             for (nb in allNotebooks) {
                 if (q.isEmpty() || nb.title.lowercase(Locale.US).contains(q)) {
                     newEntries += GridEntry.NotebookEntry(nb)
@@ -1116,7 +1187,13 @@ class LibraryActivity : AppCompatActivity() {
                             title = item.displayLabel,
                             badge = if (item.isNoteArchive) ".NOTE" else "PDF",
                         ) {
-                            if (item.isNoteArchive) importBooxNoteFile(item.file) else importPdfFile(item.file)
+                            if (item.isNoteArchive) {
+                                promptBooxImportPlacement(item.file.name) { placement ->
+                                    importBooxNoteFile(item.file, placement)
+                                }
+                            } else {
+                                importPdfFile(item.file)
+                            }
                         }
                     }
                     EditorialSheetHelper.buildActionSheetDialog(
@@ -1165,8 +1242,43 @@ class LibraryActivity : AppCompatActivity() {
         return metrics.pageWidthPx to metrics.pageHeightPx
     }
 
+    private fun promptBooxImportPlacement(
+        sourceDescription: String,
+        onChosen: (BooxImportPlacement) -> Unit,
+    ) {
+        val currentFolder = activeFolder
+        val currentLabel = if (currentFolder != null) {
+            repository.getFolderPathString(currentFolder.id, " / ") ?: currentFolder.name
+        } else {
+            "Library (Root)"
+        }
+        val currentSubtitle = if (currentFolder != null) {
+            "Places imported note(s) directly inside \"$currentLabel\""
+        } else {
+            "Places imported note(s) directly on the Library home screen without creating Boox folders"
+        }
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Where to Import Boox Note(s)?",
+            subtitle = sourceDescription,
+            actions = listOf(
+                EditorialSheetHelper.SheetAction(
+                    title = "Preserve Original Boox Folders (From Root)",
+                    subtitle = "Recreates the full Boox nested folder tree starting from Library home screen",
+                    badge = "TREE",
+                ) { onChosen(BooxImportPlacement.PRESERVE_BOOX_FOLDERS_FROM_ROOT) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Save in Current Folder",
+                    subtitle = currentSubtitle,
+                    badge = "HERE",
+                ) { onChosen(BooxImportPlacement.CURRENT_FOLDER) },
+            ),
+            closeText = "Cancel",
+        ).show()
+    }
+
     private inner class StreamingBooxSink(
-        private val isMultiBatch: Boolean,
+        private val placement: BooxImportPlacement,
         private val createdOut: MutableList<NotebookRecord>,
         private val fileProgressPrefix: String = "",
     ) : BooxNoteImporter.BooxImportSink {
@@ -1176,7 +1288,7 @@ class LibraryActivity : AppCompatActivity() {
         private var lastUiUpdateMs: Long = 0L
 
         override fun onNotebookStart(header: BooxNoteImporter.BooxNotebookHeader) {
-            val folderId = resolveImportedBooxFolderId(header.folderName, isMultiBatch = isMultiBatch)
+            val folderId = resolveImportedBooxFolderId(header.folderPath, placement)
             activeFolderId = folderId
             pagesWritten = 0
             activeNotebookId = repository.beginStreamingBooxNotebook(
@@ -1224,12 +1336,12 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun importBooxNoteFile(file: File) {
+    private fun importBooxNoteFile(file: File, placement: BooxImportPlacement) {
         val (targetW, targetH) = computeTargetA4CanvasSizePx()
         setStatusBanner("Opening Boox archive \"${file.name}\"...")
         ioExecutor.execute {
             val created = mutableListOf<NotebookRecord>()
-            val sink = StreamingBooxSink(isMultiBatch = false, createdOut = created)
+            val sink = StreamingBooxSink(placement = placement, createdOut = created)
             try {
                 BooxNoteImporter.streamFromFile(
                     file = file,
@@ -1257,10 +1369,30 @@ class LibraryActivity : AppCompatActivity() {
             if (name.lowercase(Locale.US).endsWith(".pdf")) {
                 importPdfUri(uri, name)
             } else {
-                importBooxNoteUri(uri, name.removeSuffix(".note").removeSuffix(".zip"))
+                val cleanTitle = name.removeSuffix(".note").removeSuffix(".zip")
+                promptBooxImportPlacement(name) { placement ->
+                    importBooxNoteUri(uri, cleanTitle, placement)
+                }
             }
             return
         }
+        val hasAnyNoteArchive = uris.any { uri ->
+            val n = queryDisplayName(uri)?.lowercase(Locale.US).orEmpty()
+            !n.endsWith(".pdf")
+        }
+        if (hasAnyNoteArchive) {
+            promptBooxImportPlacement("${uris.size} selected Boox file(s)") { placement ->
+                executeImportMultipleBooxUris(uris, placement)
+            }
+        } else {
+            executeImportMultipleBooxUris(uris, BooxImportPlacement.CURRENT_FOLDER)
+        }
+    }
+
+    private fun executeImportMultipleBooxUris(
+        uris: List<Uri>,
+        placement: BooxImportPlacement,
+    ) {
         val (targetW, targetH) = computeTargetA4CanvasSizePx()
         setStatusBanner("Importing ${uris.size} Boox file(s)...")
         ioExecutor.execute {
@@ -1281,7 +1413,7 @@ class LibraryActivity : AppCompatActivity() {
                     } else {
                         val batchCreated = mutableListOf<NotebookRecord>()
                         val sink = StreamingBooxSink(
-                            isMultiBatch = true,
+                            placement = placement,
                             createdOut = batchCreated,
                             fileProgressPrefix = stepPrefix,
                         )
@@ -1316,24 +1448,32 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun resolveImportedBooxFolderId(
-        folderName: String?,
-        isMultiBatch: Boolean,
+        folderPath: List<String>,
+        placement: BooxImportPlacement,
     ): String? {
-        val currentFolder = activeFolder?.id
-        if (currentFolder != null) return currentFolder
-        val booxFolder = folderName?.trim()?.takeIf { it.isNotEmpty() }
-        if (booxFolder != null) {
-            return repository.findOrCreateFolder(booxFolder).id
+        return when (placement) {
+            BooxImportPlacement.CURRENT_FOLDER -> activeFolder?.id
+            BooxImportPlacement.PRESERVE_BOOX_FOLDERS_FROM_ROOT -> {
+                val cleanSegments = folderPath.map { it.trim() }.filter { it.isNotEmpty() }
+                if (cleanSegments.isNotEmpty()) {
+                    repository.findOrCreateFolderPath(cleanSegments, startParentId = null)?.id
+                } else {
+                    null
+                }
+            }
         }
-        return if (isMultiBatch) repository.findOrCreateFolder("Boox Notes").id else null
     }
 
-    private fun importBooxNoteUri(uri: Uri, fallbackName: String) {
+    private fun importBooxNoteUri(
+        uri: Uri,
+        fallbackName: String,
+        placement: BooxImportPlacement,
+    ) {
         val (targetW, targetH) = computeTargetA4CanvasSizePx()
         setStatusBanner("Preparing Boox archive \"$fallbackName\"...")
         ioExecutor.execute {
             val created = mutableListOf<NotebookRecord>()
-            val sink = StreamingBooxSink(isMultiBatch = false, createdOut = created)
+            val sink = StreamingBooxSink(placement = placement, createdOut = created)
             try {
                 BooxNoteImporter.streamFromUri(
                     context = this,
@@ -1375,9 +1515,9 @@ class LibraryActivity : AppCompatActivity() {
             reloadData()
             val summary = if (createdList.size == 1) {
                 val nb = createdList.first()
-                val folderLabel = repository.getFolderNameById(nb.folderId)
-                if (!folderLabel.isNullOrBlank()) {
-                    "Imported \"${nb.title}\" (${nb.pageCount} pages) into \"$folderLabel\"!"
+                val folderPathLabel = repository.getFolderPathString(nb.folderId, " / ")
+                if (!folderPathLabel.isNullOrBlank()) {
+                    "Imported \"${nb.title}\" (${nb.pageCount} pages) into \"$folderPathLabel\"!"
                 } else {
                     "Imported \"${nb.title}\" (${nb.pageCount} pages)!"
                 }
@@ -1393,51 +1533,101 @@ class LibraryActivity : AppCompatActivity() {
 
     // ---- Folders & Notebooks CRUD + Paper Editorial Sheets ----
 
-    private fun showCreateFolderDialog() {
+    private fun showCreateFolderDialog(parentFolder: FolderRecord? = activeFolder) {
+        val parentPath = parentFolder?.let { repository.getFolderPathString(it.id, " / ") ?: it.name }
         EditorialSheetHelper.buildInputSheetDialog(
             activity = this,
-            title = "New Folder",
-            subtitle = "Organize notebooks by course, subject, or project",
+            title = if (parentFolder != null) "New Subfolder" else "New Folder",
+            subtitle = if (parentPath != null) "Inside: $parentPath" else "Organize notebooks by course, subject, or project",
             hint = "Folder name",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS,
             confirmText = "Create",
         ) { raw ->
             val name = raw.trim()
             if (name.isNotEmpty()) {
-                repository.createFolder(name)
+                repository.createFolder(name, parentFolder?.id)
                 reloadData()
             }
         }.show()
     }
 
     private fun showFolderMenu(folder: FolderRecord) {
-        val countWord = if (folder.notebookCount == 1) "1 notebook" else "${folder.notebookCount} notebooks"
+        val contentsSummary = folder.formatContentsSummary()
+        val fullPath = repository.getFolderPathString(folder.id, " / ") ?: folder.name
         EditorialSheetHelper.buildActionSheetDialog(
             activity = this,
             title = folder.name,
-            subtitle = "Folder  •  $countWord",
+            subtitle = "$fullPath  •  $contentsSummary",
             actions = listOf(
                 EditorialSheetHelper.SheetAction(title = "Open Folder") { openFolder(folder) },
+                EditorialSheetHelper.SheetAction(
+                    title = "New Subfolder",
+                    subtitle = "Create a folder inside \"${folder.name}\"",
+                ) { showCreateFolderDialog(folder) },
                 EditorialSheetHelper.SheetAction(title = "Rename Folder") { showRenameFolderDialog(folder) },
+                EditorialSheetHelper.SheetAction(
+                    title = "Move Folder",
+                    subtitle = "Place inside another folder or Library root",
+                ) { showMoveFolderDialog(folder) },
                 EditorialSheetHelper.SheetAction(
                     title = "Move to Trash",
                     subtitle = "Kept in Trash for ${NoteRepository.TRASH_RETENTION_DAYS} days",
                     destructive = true,
                 ) {
+                    val extra = if (folder.subfolderCount > 0) " (including nested subfolders)" else ""
                     EditorialSheetHelper.buildConfirmSheetDialog(
                         activity = this,
                         title = "Move Folder to Trash",
-                        message = "Move \"${folder.name}\" and its $countWord to Trash? You can restore them anytime within ${NoteRepository.TRASH_RETENTION_DAYS} days.",
+                        message = "Move \"${folder.name}\" and all contents inside it$extra to Trash? You can restore them anytime within ${NoteRepository.TRASH_RETENTION_DAYS} days.",
                         confirmText = "Move to Trash",
                     ) {
+                        val subtree = FolderTreeHelper.collectSubtreeFolderIds(folder.id, allFolders)
                         repository.deleteFolder(folder.id)
-                        if (activeFolder?.id == folder.id) activeFolder = null
+                        if (activeFolder?.id in subtree) {
+                            activeFolder = folder.parentId?.let { pId -> allFolders.firstOrNull { it.id == pId } }
+                        }
                         reloadData()
                         Toast.makeText(this, "Moved \"${folder.name}\" to Trash", Toast.LENGTH_SHORT).show()
                     }.show()
                 },
             ),
             closeText = "Close",
+        ).show()
+    }
+
+    private fun showMoveFolderDialog(folder: FolderRecord) {
+        val excluded = FolderTreeHelper.collectSubtreeFolderIds(folder.id, allFolders)
+        val flattened = FolderTreeHelper.flattenTreeForPicker(allFolders, excludedIds = excluded)
+        val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
+        actions += EditorialSheetHelper.SheetAction(
+            title = "Library (Root)",
+            subtitle = "Top-level main screen",
+            selected = folder.parentId == null,
+            badge = if (folder.parentId == null) "CURRENT" else null,
+        ) {
+            repository.moveFolderToParent(folder.id, null)
+            reloadData()
+            Toast.makeText(this, "Moved \"${folder.name}\" to Library root", Toast.LENGTH_SHORT).show()
+        }
+        for (entry in flattened) {
+            val isCurrent = folder.parentId == entry.folder.id
+            actions += EditorialSheetHelper.SheetAction(
+                title = FolderTreeHelper.formatIndentedLabel(entry),
+                subtitle = entry.fullPath,
+                selected = isCurrent,
+                badge = if (isCurrent) "CURRENT" else null,
+            ) {
+                repository.moveFolderToParent(folder.id, entry.folder.id)
+                reloadData()
+                Toast.makeText(this, "Moved \"${folder.name}\" into \"${entry.fullPath}\"", Toast.LENGTH_SHORT).show()
+            }
+        }
+        EditorialSheetHelper.buildActionSheetDialog(
+            activity = this,
+            title = "Move Folder \"${folder.name}\"",
+            subtitle = "Choose new parent folder",
+            actions = actions,
+            closeText = "Cancel",
         ).show()
     }
 
@@ -1911,9 +2101,7 @@ class LibraryActivity : AppCompatActivity() {
     private fun exportNotebookPdfFromLibrary(notebook: NotebookRecord) {
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
         val folderLabel = StorageSettings.getPdfExportFolderLabel(this)
-        val nbSubfolder = com.inkcraft.onyx.data.NotebookArchiveCodec.cleanFolderName(
-            repository.getFolderNameById(notebook.folderId),
-        )
+        val nbSubfolder = repository.getFolderPathString(notebook.folderId, " / ")
         val targetPathPreview = if (nbSubfolder != null) {
             "$folderLabel / $nbSubfolder / ${notebook.title}.pdf"
         } else {
@@ -2313,15 +2501,16 @@ class LibraryActivity : AppCompatActivity() {
             reloadData()
             Toast.makeText(this, "Moved $count notebook(s) to Library", Toast.LENGTH_SHORT).show()
         }
-        for (f in allFolders) {
+        for (entry in FolderTreeHelper.flattenTreeForPicker(allFolders)) {
+            val f = entry.folder
             actions += EditorialSheetHelper.SheetAction(
-                title = f.name,
-                subtitle = "${f.notebookCount} note(s)",
+                title = FolderTreeHelper.formatIndentedLabel(entry),
+                subtitle = "${entry.fullPath}  •  ${f.formatContentsSummary()}",
             ) {
                 repository.moveNotebooksToFolder(ids, f.id)
                 setBulkSelectMode(false)
                 reloadData()
-                Toast.makeText(this, "Moved $count notebook(s) to \"${f.name}\"", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Moved $count notebook(s) to \"${entry.fullPath}\"", Toast.LENGTH_SHORT).show()
             }
         }
         actions += EditorialSheetHelper.SheetAction(
@@ -2721,8 +2910,12 @@ class LibraryActivity : AppCompatActivity() {
                 folderContainer.addView(row)
             }
             addRow("Library (Root)", "Top-level main screen", null)
-            for (f in currentFolders) {
-                addRow(f.name, "${f.notebookCount} note(s)", f.id)
+            for (entry in FolderTreeHelper.flattenTreeForPicker(currentFolders)) {
+                addRow(
+                    FolderTreeHelper.formatIndentedLabel(entry),
+                    "${entry.fullPath}  •  ${entry.folder.formatContentsSummary()}",
+                    entry.folder.id,
+                )
             }
             addRow("+ Create New Folder...", "Save merged notebook in a new folder", null, isCreate = true)
             EditorialSheetHelper.invalidateSheetOnEink(root)
@@ -3231,11 +3424,12 @@ class LibraryActivity : AppCompatActivity() {
             repository.moveNotebookToFolder(notebook.id, null)
             reloadData()
         }
-        for (f in allFolders) {
+        for (entry in FolderTreeHelper.flattenTreeForPicker(allFolders)) {
+            val f = entry.folder
             val isCurrent = notebook.folderId == f.id
             actions += EditorialSheetHelper.SheetAction(
-                title = f.name,
-                subtitle = "${f.notebookCount} note(s)",
+                title = FolderTreeHelper.formatIndentedLabel(entry),
+                subtitle = "${entry.fullPath}  •  ${f.formatContentsSummary()}",
                 selected = isCurrent,
                 badge = if (isCurrent) "CURRENT" else null,
             ) {
@@ -3308,10 +3502,10 @@ class LibraryActivity : AppCompatActivity() {
                 is GridEntry.FolderEntry -> {
                     val h = holder as FolderVH
                     val f = entry.folder
-                    val countWord = if (f.notebookCount == 1) "1 note" else "${f.notebookCount} notes"
-                    h.countPill.text = countWord
+                    val summary = f.formatContentsSummary()
+                    h.countPill.text = summary
                     h.title.text = f.name
-                    h.subtitle.text = if (currentViewMode == LibraryViewMode.LIST) "Folder" else "Folder  •  $countWord"
+                    h.subtitle.text = if (currentViewMode == LibraryViewMode.LIST) "Folder" else "Folder  •  $summary"
                     h.itemView.alpha = if (isBulkSelectMode) 0.45f else 1f
                     h.menuBtn.visibility = if (isBulkSelectMode) View.INVISIBLE else View.VISIBLE
                     h.itemView.setOnClickListener {

@@ -1016,7 +1016,8 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         binding.btnSidebarClose.setOnClickListener { closeNotebooksSidebar(resumeDrawing = true) }
         binding.sidebarScrim.setOnClickListener { closeNotebooksSidebar(resumeDrawing = true) }
         binding.btnSidebarFolderUp.setOnClickListener {
-            sidebarActiveFolder = null
+            val cur = sidebarActiveFolder
+            sidebarActiveFolder = cur?.parentId?.let { pId -> repository.getFolder(pId) }
             populateNotebooksSidebar()
         }
         binding.btnSidebarNewNote.setOnClickListener { showCreateNotebookFromSidebarDialog() }
@@ -3817,37 +3818,34 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
             binding.sidebarOpenTabsContainer.addView(item.root)
         }
 
-        // 2. Library & Folders Browser
-        val folder = sidebarActiveFolder?.let { active ->
-            allFolders.firstOrNull { it.id == active.id }
-        }
+        // 2. Library & Folders Browser (supports arbitrary-depth nested subfolders)
+        val foldersById = allFolders.associateBy { it.id }
+        val folder = sidebarActiveFolder?.let { active -> foldersById[active.id] }
         sidebarActiveFolder = folder
         binding.btnSidebarFolderUp.visibility = if (folder != null) View.VISIBLE else View.GONE
         binding.txtSidebarLibraryHeader.text = if (folder != null) {
-            folder.name.uppercase()
+            (com.inkcraft.onyx.model.FolderTreeHelper.buildPathString(folder.id, foldersById, " / ") ?: folder.name).uppercase()
         } else {
             "LIBRARY & FOLDERS"
         }
 
         binding.sidebarLibraryContainer.removeAllViews()
 
-        if (folder == null) {
-            for (f in allFolders) {
-                val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarLibraryContainer, false)
-                item.sidebarItemIcon.setImageResource(R.drawable.ic_folder)
-                item.sidebarItemIcon.setColorFilter(black)
-                item.sidebarItemTitle.text = f.name
-                item.sidebarItemSubtitle.text =
-                    if (f.notebookCount == 1) "Folder  •  1 note" else "Folder  •  ${f.notebookCount} notes"
-                item.sidebarItemAction.visibility = View.VISIBLE
-                item.sidebarItemAction.setImageResource(R.drawable.ic_chevron_right)
-                item.sidebarItemAction.setColorFilter(muted)
-                item.sidebarItemRoot.setOnClickListener {
-                    sidebarActiveFolder = f
-                    populateNotebooksSidebar()
-                }
-                binding.sidebarLibraryContainer.addView(item.root)
+        val childFolders = allFolders.filter { it.parentId == folder?.id }
+        for (f in childFolders) {
+            val item = ItemSidebarEntryBinding.inflate(layoutInflater, binding.sidebarLibraryContainer, false)
+            item.sidebarItemIcon.setImageResource(R.drawable.ic_folder)
+            item.sidebarItemIcon.setColorFilter(black)
+            item.sidebarItemTitle.text = f.name
+            item.sidebarItemSubtitle.text = "Folder  •  ${f.formatContentsSummary()}"
+            item.sidebarItemAction.visibility = View.VISIBLE
+            item.sidebarItemAction.setImageResource(R.drawable.ic_chevron_right)
+            item.sidebarItemAction.setColorFilter(muted)
+            item.sidebarItemRoot.setOnClickListener {
+                sidebarActiveFolder = f
+                populateNotebooksSidebar()
             }
+            binding.sidebarLibraryContainer.addView(item.root)
         }
 
         val visibleNotebooks = if (folder == null) {
@@ -4350,9 +4348,7 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         val nb = notebook ?: return
         val defaultTree = StorageSettings.getPdfExportFolderUri(this)
         val folderLabel = StorageSettings.getPdfExportFolderLabel(this)
-        val nbSubfolder = com.inkcraft.onyx.data.NotebookArchiveCodec.cleanFolderName(
-            repository.getFolderNameById(nb.folderId),
-        )
+        val nbSubfolder = repository.getFolderPathString(nb.folderId, " / ")
         val targetPathPreview = if (nbSubfolder != null) {
             "$folderLabel / $nbSubfolder / ${nb.title}.pdf"
         } else {
