@@ -106,6 +106,7 @@ class LibraryActivity : AppCompatActivity() {
     private var currentViewMode: LibraryViewMode = LibraryViewMode.LARGE_GRID
     private var activeQrSession: QrShareSheetHelper.ActiveQrSession? = null
     private var isBulkSelectMode: Boolean = false
+    private val selectedFolderIds = LinkedHashSet<String>()
     private val selectedNotebookIds = LinkedHashSet<String>()
 
     private val gridAdapter = LibraryGridAdapter()
@@ -232,13 +233,13 @@ class LibraryActivity : AppCompatActivity() {
         binding.btnBulkSelect.setOnClickListener { setBulkSelectMode(!isBulkSelectMode) }
         binding.btnOpenTrash.setOnClickListener { showTrashSheet() }
 
-        binding.btnBulkSelectAll.setOnClickListener { toggleSelectAllVisibleNotebooks() }
+        binding.btnBulkSelectAll.setOnClickListener { toggleSelectAllVisibleItems() }
         binding.btnBulkDone.setOnClickListener { setBulkSelectMode(false) }
-        binding.btnBulkMove.setOnClickListener { withSelectedNotebooks { showBulkMoveDialog(it) } }
-        binding.btnBulkMerge.setOnClickListener { withSelectedNotebooks(minCount = 2) { showBulkMergeDialog(it) } }
-        binding.btnBulkExportPdf.setOnClickListener { withSelectedNotebooks { showBulkExportPdfDialog(it) } }
-        binding.btnBulkMore.setOnClickListener { withSelectedNotebooks { showBulkMoreSheet(it) } }
-        binding.btnBulkDelete.setOnClickListener { withSelectedNotebooks { showBulkDeleteDialog(it) } }
+        binding.btnBulkMove.setOnClickListener { withBulkSelection { folders, notebooks -> showBulkMoveDialog(folders, notebooks) } }
+        binding.btnBulkMerge.setOnClickListener { withBulkSelectionForMerge { showBulkMergeDialog(it) } }
+        binding.btnBulkExportPdf.setOnClickListener { withBulkSelection { folders, notebooks -> showBulkExportPdfForSelection(folders, notebooks) } }
+        binding.btnBulkMore.setOnClickListener { withBulkSelection { folders, notebooks -> showBulkMoreSheet(folders, notebooks) } }
+        binding.btnBulkDelete.setOnClickListener { withBulkSelection { folders, notebooks -> showBulkDeleteDialog(folders, notebooks) } }
 
         binding.btnUpdateNow.setOnClickListener {
             availableUpdate?.let { showUpdateAvailableDialog(it) }
@@ -728,9 +729,6 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun selectFilter(filter: LibraryFilter) {
         if (activeFilter == filter) return
-        if (isBulkSelectMode && filter == LibraryFilter.FOLDERS) {
-            setBulkSelectMode(false)
-        }
         activeFilter = filter
         syncFilterTabsUi()
         reloadData()
@@ -771,6 +769,7 @@ class LibraryActivity : AppCompatActivity() {
     private fun openFolder(folder: FolderRecord?) {
         if (isBulkSelectMode) {
             isBulkSelectMode = false
+            selectedFolderIds.clear()
             selectedNotebookIds.clear()
         }
         activeFolder = folder
@@ -911,7 +910,9 @@ class LibraryActivity : AppCompatActivity() {
 
         entries = newEntries
         if (isBulkSelectMode) {
+            val visibleFolderIds = entries.mapNotNull { (it as? GridEntry.FolderEntry)?.folder?.id }.toSet()
             val visibleNbIds = entries.mapNotNull { (it as? GridEntry.NotebookEntry)?.notebook?.id }.toSet()
+            selectedFolderIds.retainAll(visibleFolderIds)
             selectedNotebookIds.retainAll(visibleNbIds)
         }
         gridAdapter.notifyDataSetChanged()
@@ -2374,10 +2375,24 @@ class LibraryActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(intent, "Share ${files.size} PDFs"))
     }
 
-    // ---- Bulk Notebook Management (Select, Move, Merge, Export PDF, Duplicate, Template, Flow, Delete) ----
+    // ---- Bulk Folder & Notebook Management (Select, Move, Merge, Export PDF, Duplicate, Template, Flow, Delete) ----
+
+    private fun visibleFolders(): List<FolderRecord> {
+        return entries.mapNotNull { (it as? GridEntry.FolderEntry)?.folder }
+    }
 
     private fun visibleNotebooks(): List<NotebookRecord> {
         return entries.mapNotNull { (it as? GridEntry.NotebookEntry)?.notebook }
+    }
+
+    private fun resolveSelectedFoldersOrdered(): List<FolderRecord> {
+        val byId = allFolders.associateBy { it.id }
+        val out = mutableListOf<FolderRecord>()
+        for (id in selectedFolderIds) {
+            val f = byId[id] ?: repository.getFolder(id)
+            if (f != null) out += f
+        }
+        return out
     }
 
     private fun resolveSelectedNotebooksOrdered(): List<NotebookRecord> {
@@ -2390,9 +2405,34 @@ class LibraryActivity : AppCompatActivity() {
         return out
     }
 
+    private fun resolveEffectiveNotebooksForBulk(
+        folders: List<FolderRecord>,
+        notebooks: List<NotebookRecord>,
+    ): List<NotebookRecord> {
+        val out = mutableListOf<NotebookRecord>()
+        val seen = HashSet<String>()
+        for (nb in notebooks) {
+            if (seen.add(nb.id)) out += nb
+        }
+        for (f in folders) {
+            for (nb in repository.listNotebooksInFolderSubtree(f.id)) {
+                if (seen.add(nb.id)) out += nb
+            }
+        }
+        return out
+    }
+
+    private fun formatBulkItemsLabel(folderCount: Int, notebookCount: Int): String {
+        val parts = mutableListOf<String>()
+        if (folderCount > 0) parts += if (folderCount == 1) "1 Folder" else "$folderCount Folders"
+        if (notebookCount > 0) parts += if (notebookCount == 1) "1 Notebook" else "$notebookCount Notebooks"
+        return parts.joinToString(" & ").ifEmpty { "0 Items" }
+    }
+
     private fun enterBulkSelectWith(notebookId: String) {
         if (!isBulkSelectMode) {
             isBulkSelectMode = true
+            selectedFolderIds.clear()
             selectedNotebookIds.clear()
         }
         selectedNotebookIds.add(notebookId)
@@ -2401,16 +2441,36 @@ class LibraryActivity : AppCompatActivity() {
         runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
     }
 
+    private fun enterBulkSelectWithFolder(folderId: String) {
+        if (!isBulkSelectMode) {
+            isBulkSelectMode = true
+            selectedFolderIds.clear()
+            selectedNotebookIds.clear()
+        }
+        selectedFolderIds.add(folderId)
+        syncBulkSelectionUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
     private fun setBulkSelectMode(enabled: Boolean) {
-        if (enabled && visibleNotebooks().isEmpty()) {
-            Toast.makeText(this, "No notebooks visible to select here", Toast.LENGTH_SHORT).show()
+        if (enabled && visibleFolders().isEmpty() && visibleNotebooks().isEmpty()) {
+            Toast.makeText(this, "No folders or notebooks visible to select here", Toast.LENGTH_SHORT).show()
             return
         }
         if (isBulkSelectMode == enabled) return
         isBulkSelectMode = enabled
         if (!enabled) {
+            selectedFolderIds.clear()
             selectedNotebookIds.clear()
         }
+        syncBulkSelectionUi()
+        gridAdapter.notifyDataSetChanged()
+        runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
+    }
+
+    private fun toggleFolderSelection(folderId: String) {
+        BulkNotebookPlanner.toggleSelection(selectedFolderIds, folderId)
         syncBulkSelectionUi()
         gridAdapter.notifyDataSetChanged()
         runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
@@ -2423,9 +2483,15 @@ class LibraryActivity : AppCompatActivity() {
         runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
     }
 
-    private fun toggleSelectAllVisibleNotebooks() {
-        val visibleIds = visibleNotebooks().map { it.id }
-        BulkNotebookPlanner.toggleSelectAllVisible(selectedNotebookIds, visibleIds)
+    private fun toggleSelectAllVisibleItems() {
+        val visibleFIds = visibleFolders().map { it.id }
+        val visibleNbIds = visibleNotebooks().map { it.id }
+        BulkNotebookPlanner.toggleSelectAllVisibleMixed(
+            selectedFolders = selectedFolderIds,
+            visibleFolderIds = visibleFIds,
+            selectedNotebooks = selectedNotebookIds,
+            visibleNotebookIds = visibleNbIds,
+        )
         syncBulkSelectionUi()
         gridAdapter.notifyDataSetChanged()
         runCatching { EpdController.invalidate(binding.root, UpdateMode.DU) }
@@ -2449,14 +2515,24 @@ class LibraryActivity : AppCompatActivity() {
             return
         }
 
-        val visibleNbs = visibleNotebooks()
-        val visibleIds = visibleNbs.map { it.id }
+        val visibleFIds = visibleFolders().map { it.id }
+        val visibleNbIds = visibleNotebooks().map { it.id }
+        val selectedFolders = resolveSelectedFoldersOrdered()
         val selectedNbs = resolveSelectedNotebooksOrdered()
-        val count = selectedNbs.size
+        val totalSelected = selectedFolders.size + selectedNbs.size
         val totalPages = selectedNbs.sumOf { it.pageCount }
 
-        binding.txtBulkCount.text = BulkNotebookPlanner.formatSelectionHeader(count, totalPages)
-        val allSelected = BulkNotebookPlanner.isAllVisibleSelected(selectedNotebookIds, visibleIds)
+        binding.txtBulkCount.text = BulkNotebookPlanner.formatMixedSelectionHeader(
+            folderCount = selectedFolders.size,
+            notebookCount = selectedNbs.size,
+            totalPages = totalPages,
+        )
+        val allSelected = BulkNotebookPlanner.isAllVisibleMixedSelected(
+            selectedFolders = selectedFolderIds,
+            visibleFolderIds = visibleFIds,
+            selectedNotebooks = selectedNotebookIds,
+            visibleNotebookIds = visibleNbIds,
+        )
         binding.btnBulkSelectAll.text = if (allSelected) "Deselect All" else "Select All"
 
         fun styleActionBtn(btn: TextView, enabled: Boolean, isPrimaryAlert: Boolean = false) {
@@ -2471,97 +2547,165 @@ class LibraryActivity : AppCompatActivity() {
             }
         }
 
-        styleActionBtn(binding.btnBulkMove, count >= 1)
-        styleActionBtn(binding.btnBulkMerge, count >= 2)
-        styleActionBtn(binding.btnBulkExportPdf, count >= 1)
-        styleActionBtn(binding.btnBulkMore, count >= 1)
-        styleActionBtn(binding.btnBulkDelete, count >= 1, isPrimaryAlert = true)
+        styleActionBtn(binding.btnBulkMove, totalSelected >= 1)
+        styleActionBtn(binding.btnBulkMerge, selectedNbs.size >= 2 || selectedFolders.isNotEmpty())
+        styleActionBtn(binding.btnBulkExportPdf, totalSelected >= 1)
+        styleActionBtn(binding.btnBulkMore, totalSelected >= 1)
+        styleActionBtn(binding.btnBulkDelete, totalSelected >= 1, isPrimaryAlert = true)
     }
 
-    private fun withSelectedNotebooks(minCount: Int = 1, action: (List<NotebookRecord>) -> Unit) {
-        val selected = resolveSelectedNotebooksOrdered()
-        if (selected.size < minCount) {
-            val msg = if (minCount >= 2) "Select at least 2 notebooks to merge" else "Select at least 1 notebook"
+    private fun withBulkSelection(action: (List<FolderRecord>, List<NotebookRecord>) -> Unit) {
+        val folders = resolveSelectedFoldersOrdered()
+        val notebooks = resolveSelectedNotebooksOrdered()
+        if (folders.isEmpty() && notebooks.isEmpty()) {
+            Toast.makeText(this, "Select at least 1 folder or notebook", Toast.LENGTH_SHORT).show()
+            return
+        }
+        action(folders, notebooks)
+    }
+
+    private fun withBulkSelectionForMerge(action: (List<NotebookRecord>) -> Unit) {
+        val folders = resolveSelectedFoldersOrdered()
+        val notebooks = resolveSelectedNotebooksOrdered()
+        val effective = resolveEffectiveNotebooksForBulk(folders, notebooks)
+        if (effective.size < 2) {
+            val msg = if (folders.isNotEmpty()) {
+                "Selected folder(s) contain fewer than 2 notebooks to merge"
+            } else {
+                "Select at least 2 notebooks to merge"
+            }
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             return
         }
-        action(selected)
+        action(effective)
     }
 
-    private fun showBulkMoveDialog(selected: List<NotebookRecord>) {
-        val count = selected.size
-        val ids = selected.map { it.id }
+    private fun showBulkExportPdfForSelection(
+        folders: List<FolderRecord>,
+        notebooks: List<NotebookRecord>,
+    ) {
+        val effective = resolveEffectiveNotebooksForBulk(folders, notebooks)
+        if (effective.isEmpty()) {
+            Toast.makeText(this, "Selected folder(s) contain no notebooks to export", Toast.LENGTH_SHORT).show()
+            return
+        }
+        showBulkExportPdfDialog(effective)
+    }
+
+    private fun showBulkMoveDialog(
+        selectedFolders: List<FolderRecord>,
+        selectedNotebooks: List<NotebookRecord>,
+    ) {
+        val folderIds = selectedFolders.map { it.id }
+        val nbIds = selectedNotebooks.map { it.id }
+        val label = formatBulkItemsLabel(folderIds.size, nbIds.size)
+        val excludedTargetIds = BulkNotebookPlanner.collectExcludedMoveTargets(folderIds.toSet(), allFolders)
+
+        fun executeMove(targetFolderId: String?, targetDisplayLabel: String) {
+            if (folderIds.isNotEmpty()) {
+                repository.moveFoldersToParent(folderIds, targetFolderId)
+            }
+            if (nbIds.isNotEmpty()) {
+                repository.moveNotebooksToFolder(nbIds, targetFolderId)
+            }
+            setBulkSelectMode(false)
+            reloadData()
+            Toast.makeText(this, "Moved $label to $targetDisplayLabel", Toast.LENGTH_SHORT).show()
+        }
+
         val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
         actions += EditorialSheetHelper.SheetAction(
             title = "Library (Root)",
             subtitle = "Top-level main screen",
         ) {
-            repository.moveNotebooksToFolder(ids, null)
-            setBulkSelectMode(false)
-            reloadData()
-            Toast.makeText(this, "Moved $count notebook(s) to Library", Toast.LENGTH_SHORT).show()
+            executeMove(null, "Library")
         }
-        for (entry in FolderTreeHelper.flattenTreeForPicker(allFolders)) {
+        for (entry in FolderTreeHelper.flattenTreeForPicker(allFolders, excludedTargetIds)) {
             val f = entry.folder
             actions += EditorialSheetHelper.SheetAction(
                 title = FolderTreeHelper.formatIndentedLabel(entry),
                 subtitle = "${entry.fullPath}  •  ${f.formatContentsSummary()}",
             ) {
-                repository.moveNotebooksToFolder(ids, f.id)
-                setBulkSelectMode(false)
-                reloadData()
-                Toast.makeText(this, "Moved $count notebook(s) to \"${entry.fullPath}\"", Toast.LENGTH_SHORT).show()
+                executeMove(f.id, "\"${entry.fullPath}\"")
             }
         }
+        val newFolderParentId = activeFolder?.id?.takeIf { it !in excludedTargetIds }
+        val newFolderParentLabel = newFolderParentId?.let { repository.getFolderPathString(it, " / ") } ?: "Library"
         actions += EditorialSheetHelper.SheetAction(
             title = "+ Create New Folder...",
-            subtitle = "Create a new folder and move all $count notebook(s) into it",
+            subtitle = "Create inside $newFolderParentLabel and move $label into it",
             badge = "NEW",
         ) {
             EditorialSheetHelper.buildInputSheetDialog(
                 activity = this,
                 title = "New Folder",
-                subtitle = "Move $count selected notebook(s) into this folder",
+                subtitle = "Create inside $newFolderParentLabel & move $label into it",
                 hint = "Folder name",
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS,
                 confirmText = "Create & Move",
             ) { raw ->
                 val clean = raw.trim()
                 if (clean.isNotEmpty()) {
-                    val created = repository.createFolder(clean)
-                    repository.moveNotebooksToFolder(ids, created.id)
-                    setBulkSelectMode(false)
-                    reloadData()
-                    Toast.makeText(this, "Moved $count notebook(s) to \"${created.name}\"", Toast.LENGTH_SHORT).show()
+                    val created = repository.createFolder(clean, newFolderParentId)
+                    executeMove(created.id, "\"${created.name}\"")
                 }
             }.show()
         }
         EditorialSheetHelper.buildActionSheetDialog(
             activity = this,
-            title = "Move $count Notebook(s)",
-            subtitle = "Choose destination folder",
+            title = "Move $label",
+            subtitle = if (folderIds.isNotEmpty()) {
+                "Choose destination folder (subfolders of selected folders are hidden)"
+            } else {
+                "Choose destination folder"
+            },
             actions = actions,
             closeText = "Cancel",
         ).show()
     }
 
-    private fun showBulkDeleteDialog(selected: List<NotebookRecord>) {
-        val count = selected.size
-        val totalPages = selected.sumOf { it.pageCount }
-        val ids = selected.map { it.id }
-        val previewTitles = selected.take(4).joinToString("\n") { "• ${it.title} (${it.pageCount}p)" } +
-            if (count > 4) "\n• ...and ${count - 4} more" else ""
+    private fun showBulkDeleteDialog(
+        selectedFolders: List<FolderRecord>,
+        selectedNotebooks: List<NotebookRecord>,
+    ) {
+        val folderIds = selectedFolders.map { it.id }
+        val nbIds = selectedNotebooks.map { it.id }
+        val label = formatBulkItemsLabel(folderIds.size, nbIds.size)
+        val lines = mutableListOf<String>()
+        for (f in selectedFolders.take(4)) {
+            lines += "• Folder: ${f.name} (${f.formatContentsSummary()})"
+        }
+        if (selectedFolders.size > 4) {
+            lines += "• ...and ${selectedFolders.size - 4} more folder(s)"
+        }
+        for (nb in selectedNotebooks.take(4)) {
+            lines += "• ${nb.title} (${nb.pageCount}p)"
+        }
+        if (selectedNotebooks.size > 4) {
+            lines += "• ...and ${selectedNotebooks.size - 4} more notebook(s)"
+        }
+        val extraNote = if (selectedFolders.isNotEmpty()) {
+            "All nested subfolders and notebooks inside selected folders will also move to Trash. "
+        } else {
+            val totalPages = selectedNotebooks.sumOf { it.pageCount }
+            "Total: $totalPages page(s). "
+        }
         EditorialSheetHelper.buildConfirmSheetDialog(
             activity = this,
-            title = "Move $count Notebook(s) to Trash?",
-            message = "$previewTitles\n\nTotal: $totalPages page(s). Deleted notebooks stay recoverable in Trash for ${NoteRepository.TRASH_RETENTION_DAYS} days.",
+            title = "Move $label to Trash?",
+            message = "${lines.joinToString("\n")}\n\n${extraNote}Deleted items stay recoverable in Trash for ${NoteRepository.TRASH_RETENTION_DAYS} days.",
             confirmText = "Move to Trash",
             cancelText = "Cancel",
         ) {
-            repository.deleteNotebooks(ids)
+            if (folderIds.isNotEmpty()) {
+                repository.deleteFolders(folderIds)
+            }
+            if (nbIds.isNotEmpty()) {
+                repository.deleteNotebooks(nbIds)
+            }
             setBulkSelectMode(false)
             reloadData()
-            Toast.makeText(this, "Moved $count notebook(s) to Trash", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Moved $label to Trash", Toast.LENGTH_SHORT).show()
         }.show()
     }
 
@@ -3183,66 +3327,94 @@ class LibraryActivity : AppCompatActivity() {
         }
     }
 
-    private fun showBulkMoreSheet(selected: List<NotebookRecord>) {
-        val count = selected.size
-        val ids = selected.map { it.id }
-        val nonPdfCount = selected.count { !it.isPdfNotebook }
+    private fun showBulkMoreSheet(
+        selectedFolders: List<FolderRecord>,
+        selectedNotebooks: List<NotebookRecord>,
+    ) {
+        val effective = resolveEffectiveNotebooksForBulk(selectedFolders, selectedNotebooks)
+        val count = effective.size
+        val ids = effective.map { it.id }
+        val nonPdfCount = effective.count { !it.isPdfNotebook }
         val hasCustomSyncFolder = StorageSettings.getNotebookFolderUri(this) != null
+        val label = formatBulkItemsLabel(selectedFolders.size, selectedNotebooks.size)
 
         val actions = mutableListOf<EditorialSheetHelper.SheetAction>()
-        actions += EditorialSheetHelper.SheetAction(
-            title = "Duplicate Selected",
-            subtitle = "Create independent copies of all $count notebook(s)",
-        ) { executeBulkDuplicate(selected) }
+
+        if (selectedFolders.size == 1 && selectedNotebooks.isEmpty()) {
+            val f = selectedFolders.first()
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Rename Folder",
+                subtitle = f.name,
+            ) {
+                setBulkSelectMode(false)
+                showRenameFolderDialog(f)
+            }
+            actions += EditorialSheetHelper.SheetAction(
+                title = "New Subfolder Inside",
+                subtitle = "Create a subfolder inside \"${f.name}\"",
+            ) {
+                setBulkSelectMode(false)
+                showCreateFolderDialog(parentFolder = f)
+            }
+        }
+
+        if (selectedNotebooks.isNotEmpty()) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Duplicate Selected Notebook(s)",
+                subtitle = "Create independent copies of ${selectedNotebooks.size} selected notebook(s)",
+            ) { executeBulkDuplicate(selectedNotebooks) }
+        }
 
         if (nonPdfCount > 0) {
             actions += EditorialSheetHelper.SheetAction(
                 title = "Change Template (All Pages)",
                 subtitle = "Apply Grid, Ruled, Blank, or Cornell across all pages of $nonPdfCount notebook(s)",
-            ) { showBulkTemplatePickerDialog(selected) }
+            ) { showBulkTemplatePickerDialog(effective) }
         }
 
-        actions += EditorialSheetHelper.SheetAction(
-            title = "Change Page Flow",
-            subtitle = "Switch all $count notebook(s) between Paged A4 and Infinite Scroll A4",
-        ) {
-            EditorialSheetHelper.buildActionSheetDialog(
-                activity = this,
-                title = "Page Flow for $count Notebook(s)",
-                subtitle = "Choose reading & writing flow",
-                actions = listOf(
-                    EditorialSheetHelper.SheetAction(
-                        title = "Paged A4",
-                        subtitle = "Classic page-by-page swipe navigation",
-                    ) {
-                        repository.updateScrollModeForNotebooks(ids, NotebookScrollMode.PAGED)
-                        setBulkSelectMode(false)
-                        reloadData()
-                        Toast.makeText(this, "Switched $count notebook(s) to Paged A4", Toast.LENGTH_SHORT).show()
-                    },
-                    EditorialSheetHelper.SheetAction(
-                        title = "Infinite Scroll A4",
-                        subtitle = "Continuous vertical A4 scroll across all pages",
-                    ) {
-                        repository.updateScrollModeForNotebooks(ids, NotebookScrollMode.CONTINUOUS)
-                        setBulkSelectMode(false)
-                        reloadData()
-                        Toast.makeText(this, "Switched $count notebook(s) to Infinite Scroll A4", Toast.LENGTH_SHORT).show()
-                    },
-                ),
-                closeText = "Cancel",
-            ).show()
+        if (count > 0) {
+            actions += EditorialSheetHelper.SheetAction(
+                title = "Change Page Flow",
+                subtitle = "Switch all $count notebook(s) between Paged A4 and Infinite Scroll A4",
+            ) {
+                EditorialSheetHelper.buildActionSheetDialog(
+                    activity = this,
+                    title = "Page Flow for $count Notebook(s)",
+                    subtitle = "Choose reading & writing flow",
+                    actions = listOf(
+                        EditorialSheetHelper.SheetAction(
+                            title = "Paged A4",
+                            subtitle = "Classic page-by-page swipe navigation",
+                        ) {
+                            repository.updateScrollModeForNotebooks(ids, NotebookScrollMode.PAGED)
+                            setBulkSelectMode(false)
+                            reloadData()
+                            Toast.makeText(this, "Switched $count notebook(s) to Paged A4", Toast.LENGTH_SHORT).show()
+                        },
+                        EditorialSheetHelper.SheetAction(
+                            title = "Infinite Scroll A4",
+                            subtitle = "Continuous vertical A4 scroll across all pages",
+                        ) {
+                            repository.updateScrollModeForNotebooks(ids, NotebookScrollMode.CONTINUOUS)
+                            setBulkSelectMode(false)
+                            reloadData()
+                            Toast.makeText(this, "Switched $count notebook(s) to Infinite Scroll A4", Toast.LENGTH_SHORT).show()
+                        },
+                    ),
+                    closeText = "Cancel",
+                ).show()
+            }
         }
 
-        if (hasCustomSyncFolder) {
+        if (hasCustomSyncFolder && count > 0) {
             actions += EditorialSheetHelper.SheetAction(
                 title = "Sync to Backup Folder Now",
-                subtitle = "Export updated .notesalt files to ${StorageSettings.getNotebookFolderLabel(this)}",
+                subtitle = "Export updated .notesalt files for $count notebook(s) to ${StorageSettings.getNotebookFolderLabel(this)}",
             ) {
                 setStatusBanner("Syncing $count notebook(s) to backup folder...")
                 ioExecutor.execute {
                     var synced = 0
-                    for ((idx, nb) in selected.withIndex()) {
+                    for ((idx, nb) in effective.withIndex()) {
                         mainHandler.post {
                             setStatusBanner("Syncing ${idx + 1} / $count  •  \"${nb.title}\"...")
                         }
@@ -3259,10 +3431,19 @@ class LibraryActivity : AppCompatActivity() {
             }
         }
 
+        if (actions.isEmpty()) {
+            Toast.makeText(this, "Selected folder(s) contain no notebooks for batch edits — use Move or Delete", Toast.LENGTH_SHORT).show()
+            return
+        }
+
         EditorialSheetHelper.buildActionSheetDialog(
             activity = this,
-            title = "More Bulk Actions ($count)",
-            subtitle = "Apply batch operations to selected notebooks",
+            title = "More Bulk Actions ($label)",
+            subtitle = if (selectedFolders.isNotEmpty() && count > 0) {
+                "Includes $count notebook(s) across selected folders"
+            } else {
+                "Apply batch operations to selected items"
+            },
             actions = actions,
             closeText = "Close",
         ).show()
@@ -3470,15 +3651,15 @@ class LibraryActivity : AppCompatActivity() {
             return when (viewType) {
                 TYPE_FOLDER_LARGE -> {
                     val b = ItemFolderCardBinding.inflate(inflater, parent, false)
-                    FolderVH(b.root, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
+                    FolderVH(b.root, b.folderBodyFrame, b.folderSelectBadge, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
                 }
                 TYPE_FOLDER_COMPACT -> {
                     val b = ItemFolderCardCompactBinding.inflate(inflater, parent, false)
-                    FolderVH(b.root, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
+                    FolderVH(b.root, b.folderBodyFrame, b.folderSelectBadge, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
                 }
                 TYPE_FOLDER_ROW -> {
                     val b = ItemFolderRowBinding.inflate(inflater, parent, false)
-                    FolderVH(b.root, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
+                    FolderVH(b.root, b.folderBodyFrame, b.folderSelectBadge, b.folderCountPill, b.folderTitle, b.folderSubtitle, b.folderMenuBtn)
                 }
                 TYPE_NOTEBOOK_COMPACT -> {
                     val b = ItemNotebookCardCompactBinding.inflate(inflater, parent, false)
@@ -3506,13 +3687,46 @@ class LibraryActivity : AppCompatActivity() {
                     h.countPill.text = summary
                     h.title.text = f.name
                     h.subtitle.text = if (currentViewMode == LibraryViewMode.LIST) "Folder" else "Folder  •  $summary"
-                    h.itemView.alpha = if (isBulkSelectMode) 0.45f else 1f
-                    h.menuBtn.visibility = if (isBulkSelectMode) View.INVISIBLE else View.VISIBLE
-                    h.itemView.setOnClickListener {
-                        if (isBulkSelectMode) {
-                            Toast.makeText(this@LibraryActivity, "Tap Done to open folders", Toast.LENGTH_SHORT).show()
+                    h.itemView.alpha = 1f
+
+                    val black = ContextCompat.getColor(this@LibraryActivity, R.color.black)
+                    val white = ContextCompat.getColor(this@LibraryActivity, R.color.white)
+                    if (isBulkSelectMode) {
+                        val isSelected = selectedFolderIds.contains(f.id)
+                        h.selectBadge.visibility = View.VISIBLE
+                        h.menuBtn.visibility = View.GONE
+                        if (isSelected) {
+                            h.selectBadge.text = "\u2713"
+                            h.selectBadge.setBackgroundResource(R.drawable.bg_island_active)
+                            h.selectBadge.setTextColor(white)
                         } else {
-                            openFolder(f)
+                            h.selectBadge.text = ""
+                            h.selectBadge.setBackgroundResource(R.drawable.bg_editorial_pill_btn)
+                            h.selectBadge.setTextColor(black)
+                        }
+                        if (currentViewMode == LibraryViewMode.LIST) {
+                            h.itemView.setBackgroundResource(
+                                if (isSelected) R.drawable.bg_editorial_card_selected else R.drawable.bg_editorial_tile,
+                            )
+                            h.bodyFrame.setBackgroundResource(R.drawable.bg_editorial_folder_body)
+                        } else {
+                            h.bodyFrame.setBackgroundResource(
+                                if (isSelected) R.drawable.bg_editorial_folder_body_selected else R.drawable.bg_editorial_folder_body,
+                            )
+                        }
+                        h.itemView.setOnClickListener { toggleFolderSelection(f.id) }
+                        h.itemView.setOnLongClickListener(null)
+                    } else {
+                        h.selectBadge.visibility = View.GONE
+                        h.menuBtn.visibility = View.VISIBLE
+                        if (currentViewMode == LibraryViewMode.LIST) {
+                            h.itemView.setBackgroundResource(R.drawable.bg_editorial_tile)
+                        }
+                        h.bodyFrame.setBackgroundResource(R.drawable.bg_editorial_folder_body)
+                        h.itemView.setOnClickListener { openFolder(f) }
+                        h.itemView.setOnLongClickListener {
+                            enterBulkSelectWithFolder(f.id)
+                            true
                         }
                     }
                     h.menuBtn.setOnClickListener {
@@ -3599,6 +3813,8 @@ class LibraryActivity : AppCompatActivity() {
 
         inner class FolderVH(
             root: View,
+            val bodyFrame: FrameLayout,
+            val selectBadge: TextView,
             val countPill: TextView,
             val title: TextView,
             val subtitle: TextView,

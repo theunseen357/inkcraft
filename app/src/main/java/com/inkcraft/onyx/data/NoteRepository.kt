@@ -269,6 +269,55 @@ class NoteRepository private constructor(private val appContext: Context) {
     }
 
     @Synchronized
+    fun moveFoldersToParent(folderIds: List<String>, newParentId: String?): Int {
+        var moved = 0
+        for (fId in folderIds.distinct()) {
+            if (moveFolderToParent(fId, newParentId)) {
+                moved++
+            }
+        }
+        return moved
+    }
+
+    @Synchronized
+    fun deleteFolders(folderIds: List<String>): Int {
+        val distinct = folderIds.distinct()
+        if (distinct.isEmpty()) return 0
+        val all = listFolders()
+        // Avoid redundant deletes if both a parent folder and one of its descendants were selected
+        val selectedSet = distinct.toSet()
+        val byId = all.associateBy { it.id }
+        val topLevelSelected = distinct.filter { fId ->
+            val chain = FolderTreeHelper.buildFolderChain(fId, byId)
+            chain.dropLast(1).none { it.id in selectedSet }
+        }
+        var deleted = 0
+        for (fId in topLevelSelected) {
+            deleteFolder(fId)
+            deleted++
+        }
+        return deleted
+    }
+
+    /**
+     * Collects all active notebooks inside [folderId] and every nested descendant subfolder.
+     */
+    @Synchronized
+    fun listNotebooksInFolderSubtree(folderId: String): List<NotebookRecord> {
+        val subtreeIds = FolderTreeHelper.collectSubtreeFolderIds(folderId, listFolders())
+        val out = mutableListOf<NotebookRecord>()
+        val seen = HashSet<String>()
+        for (fId in subtreeIds) {
+            for (nb in listNotebooks(fId)) {
+                if (seen.add(nb.id)) {
+                    out += nb
+                }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
     fun renameFolder(folderId: String, newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return
