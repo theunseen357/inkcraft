@@ -104,9 +104,9 @@ enum class PdfExportQuality(
             var total = PDF_OVERHEAD_BYTES.toDouble()
             for (p in pages) {
                 val baseUltra = if (p.isPdfPage) {
-                    480_000L + ((p.shapesBlobBytes.toLong() * 3L) / 2L).coerceAtMost(260_000L)
+                    480_000L + (p.shapesBlobBytes.toLong() * 3L).coerceAtMost(260_000L)
                 } else {
-                    115_000L + (p.shapesBlobBytes.toLong() * 3L).coerceAtMost(360_000L)
+                    115_000L + (p.shapesBlobBytes.toLong() * 6L).coerceAtMost(360_000L)
                 }
                 val imgUltra = if (p.imageCount > 0) {
                     (p.imageCount * 160_000L + p.totalImageBytes / 2L)

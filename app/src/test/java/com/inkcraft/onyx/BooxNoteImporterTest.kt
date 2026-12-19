@@ -445,6 +445,22 @@ class BooxNoteImporterTest {
         }
     }
 
+    @Test
+    fun skipsHeavyStashHistoryEntriesDuringStreamingImport() {
+        assertTrue(!BooxNoteImporter.isRelevantArchiveEntry("abc/stash/archivedShape/1234/page#1.zip"))
+        assertTrue(!BooxNoteImporter.isRelevantArchiveEntry("stash/shape/foo.zip"))
+        assertTrue(!BooxNoteImporter.isRelevantArchiveEntry("abc/virtual/page/pb/123"))
+        assertTrue(!BooxNoteImporter.isRelevantArchiveEntry("abc/extra/pb/extra"))
+        assertTrue(!BooxNoteImporter.isRelevantArchiveEntry("abc/note/templateRes/grid.svg"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("note_tree"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/note/pb/note_info"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/shape/p1#g1#100.zip"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/point/p1/p1#pts#points"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/resource/data/img.png"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/template/json/p1.template_json"))
+        assertTrue(BooxNoteImporter.isRelevantArchiveEntry("abc/pageModel/pb/123"))
+    }
+
     private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
         zos.putNextEntry(ZipEntry(name))
         zos.write(data)

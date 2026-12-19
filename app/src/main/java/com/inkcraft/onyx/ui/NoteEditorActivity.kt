@@ -507,9 +507,11 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         flushSplitSaveBlockingIfDirty()
         notebook?.let { nb ->
             OpenNotebooksManager.openOrUpdate(nb, currentPageIdx, pages.size)
+            repository.flushPendingCustomFolderSync(nb.id)
         }
         splitNotebook?.let { snb ->
             OpenNotebooksManager.openOrUpdate(snb, splitPageIdx, splitPages.size)
+            repository.flushPendingCustomFolderSync(snb.id)
         }
         triggerAutoExportPdfIfNeeded()
         TouchUtils.enableFingerTouch(this)

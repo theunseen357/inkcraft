@@ -82,4 +82,36 @@ public class ShapeCodecTest {
             assertEquals(ep0.timestamp, ap0.timestamp);
         }
     }
+
+    @Test
+    public void compressesDensePageWithGzipAndDecodesLegacyInk2BackwardsCompatibly() {
+        List<Shape> densePage = new ArrayList<>();
+        for (int s = 0; s < 60; s++) {
+            TouchPointList pts = new TouchPointList();
+            for (int p = 0; p < 40; p++) {
+                TouchPoint tp = new TouchPoint(100f + p * 3.5f, 80f + s * 28f, 0.5f, 1.0f, 1000L + p * 8L);
+                tp.tiltX = 4;
+                tp.tiltY = -2;
+                pts.add(tp);
+            }
+            densePage.add(ShapeFactory.createShape(ShapeFactory.SHAPE_PENCIL_SCRIBBLE)
+                    .setShapeType(ShapeFactory.SHAPE_PENCIL_SCRIBBLE)
+                    .setStrokeColor(0xFF000000)
+                    .setStrokeWidth(0.35f)
+                    .setTouchPointList(pts));
+        }
+
+        byte[] rawLegacy = ShapeCodec.encodeShapesRaw(densePage);
+        byte[] compressed = ShapeCodec.encodeShapes(densePage);
+        assertTrue("Expected GZIP compression >50% (raw=" + rawLegacy.length + ", gz=" + compressed.length + ")",
+                compressed.length < rawLegacy.length / 2);
+
+        List<Shape> decodedLegacy = ShapeCodec.decodeShapes(rawLegacy);
+        List<Shape> decodedGzip = ShapeCodec.decodeShapes(compressed);
+        assertEquals(60, decodedLegacy.size());
+        assertEquals(60, decodedGzip.size());
+        assertEquals(40, decodedGzip.get(59).getTouchPointList().size());
+        assertEquals(100f + 39 * 3.5f, decodedGzip.get(59).getTouchPointList().get(39).x, 0.001f);
+        assertEquals(80f + 59 * 28f, decodedGzip.get(59).getTouchPointList().get(39).y, 0.001f);
+    }
 }

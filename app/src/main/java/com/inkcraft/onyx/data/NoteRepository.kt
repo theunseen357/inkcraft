@@ -16,7 +16,10 @@ import com.inkcraft.onyx.pen.shape.Shape
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Thread-safe SQLite repository for folders, notebooks (including PDF notebooks),
@@ -26,7 +29,8 @@ import java.util.concurrent.Executors
 class NoteRepository private constructor(private val appContext: Context) {
 
     private var dbHelper = NoteDatabase(appContext)
-    private val syncExecutor = Executors.newSingleThreadExecutor()
+    private val syncExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val pendingSyncTasks = ConcurrentHashMap<String, ScheduledFuture<*>>()
 
     val pdfStorageDir: File
         get() = File(appContext.filesDir, "pdfs").apply { mkdirs() }
@@ -1359,14 +1363,37 @@ class NoteRepository private constructor(private val appContext: Context) {
 
     // ---- Custom Default Notebook Folder Sync & Restore (SAF) ----
 
-    fun syncNotebookToCustomFolderAsync(notebookId: String) {
+    /**
+     * Schedules a coalesced background sync of [notebookId] to the user's Default Notebook Folder.
+     * Rapid pen-up saves on large 200-page notebooks are debounced (3.5s) into a single archive write
+     * instead of re-zipping the entire notebook after every stroke.
+     */
+    fun syncNotebookToCustomFolderAsync(notebookId: String, immediate: Boolean = false) {
         if (StorageSettings.getNotebookFolderUri(appContext) == null) return
-        syncExecutor.execute {
-            runCatching { syncNotebookToCustomFolder(notebookId) }
-        }
+        pendingSyncTasks.remove(notebookId)?.cancel(false)
+        val delayMs = if (immediate) 0L else CUSTOM_FOLDER_SYNC_DEBOUNCE_MS
+        val future = syncExecutor.schedule(
+            {
+                pendingSyncTasks.remove(notebookId)
+                runCatching { syncNotebookToCustomFolder(notebookId) }
+            },
+            delayMs,
+            TimeUnit.MILLISECONDS,
+        )
+        pendingSyncTasks[notebookId] = future
+    }
+
+    /**
+     * Immediately triggers any debounced custom-folder sync waiting for [notebookId] (called on editor pause).
+     */
+    fun flushPendingCustomFolderSync(notebookId: String) {
+        val pending = pendingSyncTasks.remove(notebookId) ?: return
+        pending.cancel(false)
+        syncNotebookToCustomFolderAsync(notebookId, immediate = true)
     }
 
     fun deleteNotebookFromCustomFolderAsync(notebookId: String) {
+        pendingSyncTasks.remove(notebookId)?.cancel(false)
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return
         syncExecutor.execute {
             runCatching {
@@ -1706,6 +1733,7 @@ class NoteRepository private constructor(private val appContext: Context) {
     companion object {
         const val TRASH_RETENTION_DAYS = 30
         const val TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24L * 60L * 60L * 1000L
+        private const val CUSTOM_FOLDER_SYNC_DEBOUNCE_MS = 3_500L
 
         @Volatile
         private var instance: NoteRepository? = null
