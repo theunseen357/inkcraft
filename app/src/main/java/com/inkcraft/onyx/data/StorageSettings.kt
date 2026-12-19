@@ -15,9 +15,16 @@ import java.net.URLDecoder
 object StorageSettings {
 
     private const val PREFS_NAME = "inkcraft_storage_prefs"
+    private const val SYNC_INDEX_PREFS_NAME = "notes_alt_sync_index_prefs"
     private const val KEY_NOTEBOOK_FOLDER_URI = "notebook_folder_uri"
     private const val KEY_PDF_EXPORT_FOLDER_URI = "pdf_export_folder_uri"
     private const val KEY_AUTO_EXPORT_PDF = "auto_export_pdf_on_save"
+
+    data class TreeArchiveEntry(
+        val subfolderName: String?,
+        val fileName: String,
+        val docUri: Uri,
+    )
 
     fun getNotebookFolderUri(context: Context): Uri? {
         val raw = prefs(context).getString(KEY_NOTEBOOK_FOLDER_URI, null) ?: return null
@@ -128,10 +135,30 @@ object StorageSettings {
         mimeType: String,
         writer: (OutputStream) -> Unit,
     ): Uri {
+        return writeFileInSubfolder(context, treeUri, null, fileName, mimeType, writer)
+    }
+
+    /**
+     * Creates or overwrites a file inside an optional subfolder of a SAF tree URI.
+     * Creates the subfolder automatically if it does not yet exist.
+     */
+    fun writeFileInSubfolder(
+        context: Context,
+        treeUri: Uri,
+        subfolderName: String?,
+        fileName: String,
+        mimeType: String,
+        writer: (OutputStream) -> Unit,
+    ): Uri {
         val resolver = context.contentResolver
-        val existingUri = findChildDocument(context, treeUri, fileName)
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDocId = if (subfolderName.isNullOrBlank()) {
+            rootDocId
+        } else {
+            findOrCreateSubfolderDocId(context, treeUri, rootDocId, subfolderName)
+        }
+        val existingUri = findChildDocumentInParent(context, treeUri, parentDocId, fileName)
         val targetUri = existingUri ?: run {
-            val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
             DocumentsContract.createDocument(resolver, parentDocUri, mimeType, fileName)
                 ?: throw IllegalStateException("Could not create $fileName in selected folder")
@@ -144,6 +171,108 @@ object StorageSettings {
             out.flush()
         }
         return targetUri
+    }
+
+    fun findSubfolderDocId(context: Context, treeUri: Uri, parentDocId: String, folderName: String): String? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        return runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    val mime = c.getString(2) ?: ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR &&
+                        name.equals(folderName, ignoreCase = true)
+                    ) {
+                        return@use docId
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun findOrCreateSubfolderDocId(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        folderName: String,
+    ): String {
+        findSubfolderDocId(context, treeUri, parentDocId, folderName)?.let { return it }
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val created = DocumentsContract.createDocument(
+            context.contentResolver,
+            parentDocUri,
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            folderName,
+        ) ?: throw IllegalStateException("Could not create folder $folderName")
+        return DocumentsContract.getDocumentId(created)
+    }
+
+    private fun findChildDocumentInParent(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        displayName: String,
+    ): Uri? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        return runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    val mime = c.getString(2) ?: ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    if (name.equals(displayName, ignoreCase = true)) {
+                        return@use DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    fun deleteFileInSubfolder(
+        context: Context,
+        treeUri: Uri,
+        subfolderName: String?,
+        fileName: String,
+    ) {
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return
+        val parentDocId = if (subfolderName.isNullOrBlank()) {
+            rootDocId
+        } else {
+            findSubfolderDocId(context, treeUri, rootDocId, subfolderName) ?: return
+        }
+        val childUri = findChildDocumentInParent(context, treeUri, parentDocId, fileName) ?: return
+        runCatching { DocumentsContract.deleteDocument(context.contentResolver, childUri) }
+        if (!subfolderName.isNullOrBlank()) {
+            deleteSubfolderIfEmpty(context, treeUri, parentDocId)
+        }
+    }
+
+    private fun deleteSubfolderIfEmpty(context: Context, treeUri: Uri, dirDocId: String) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+        val projection = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        val hasChildren = runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                c.moveToFirst()
+            } ?: true
+        }.getOrDefault(true)
+        if (!hasChildren) {
+            val dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, dirDocId)
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, dirUri) }
+        }
     }
 
     fun findChildDocument(context: Context, treeUri: Uri, displayName: String): Uri? {
@@ -195,6 +324,66 @@ object StorageSettings {
         return out
     }
 
+    /**
+     * Recursively lists matching files in the root of [treeUri] and inside its subfolders (up to depth 2).
+     */
+    fun listFilesRecursiveInTree(
+        context: Context,
+        treeUri: Uri,
+        requiredSuffixes: Collection<String>,
+    ): List<TreeArchiveEntry> {
+        val out = mutableListOf<TreeArchiveEntry>()
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            ?: return out
+        collectFilesRecursive(context, treeUri, rootDocId, null, requiredSuffixes, 0, out)
+        return out
+    }
+
+    private fun collectFilesRecursive(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        currentSubfolder: String?,
+        requiredSuffixes: Collection<String>,
+        depth: Int,
+        out: MutableList<TreeArchiveEntry>,
+    ) {
+        if (depth > 2) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val subDirs = mutableListOf<Pair<String, String>>()
+        runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    val mime = c.getString(2) ?: ""
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (!name.startsWith(".")) {
+                            subDirs += docId to name
+                        }
+                        continue
+                    }
+                    if (requiredSuffixes.isNotEmpty() &&
+                        requiredSuffixes.none { suffix -> name.endsWith(suffix, ignoreCase = true) }
+                    ) {
+                        continue
+                    }
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    out += TreeArchiveEntry(currentSubfolder, name, docUri)
+                }
+            }
+        }
+        for ((subDocId, subName) in subDirs) {
+            val nextFolder = currentSubfolder ?: subName
+            collectFilesRecursive(context, treeUri, subDocId, nextFolder, requiredSuffixes, depth + 1, out)
+        }
+    }
+
     fun deleteFilesMatchingSuffixInTree(
         context: Context,
         treeUri: Uri,
@@ -208,12 +397,40 @@ object StorageSettings {
         treeUri: Uri,
         suffixes: Collection<String>,
     ) {
-        val matches = listFilesInTree(context, treeUri, suffixes)
-        for ((_, docUri) in matches) {
-            runCatching { DocumentsContract.deleteDocument(context.contentResolver, docUri) }
+        val matches = listFilesRecursiveInTree(context, treeUri, suffixes)
+        for (entry in matches) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, entry.docUri) }
         }
+    }
+
+    // ---- Synced Notebook Location Index (maps notebookId -> (subfolderName, fileName)) ----
+
+    fun getSyncedNotebookLocation(context: Context, notebookId: String): Pair<String?, String>? {
+        val raw = syncIndexPrefs(context).getString(notebookId, null) ?: return null
+        val sep = raw.indexOf('\n')
+        if (sep < 0) return null to raw
+        val folder = raw.substring(0, sep).takeIf { it.isNotEmpty() }
+        val file = raw.substring(sep + 1)
+        return if (file.isBlank()) null else (folder to file)
+    }
+
+    fun setSyncedNotebookLocation(
+        context: Context,
+        notebookId: String,
+        subfolderName: String?,
+        fileName: String,
+    ) {
+        val encoded = "${subfolderName.orEmpty()}\n$fileName"
+        syncIndexPrefs(context).edit().putString(notebookId, encoded).apply()
+    }
+
+    fun clearSyncedNotebookLocation(context: Context, notebookId: String) {
+        syncIndexPrefs(context).edit().remove(notebookId).apply()
     }
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun syncIndexPrefs(context: Context) =
+        context.applicationContext.getSharedPreferences(SYNC_INDEX_PREFS_NAME, Context.MODE_PRIVATE)
 }

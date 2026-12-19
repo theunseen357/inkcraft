@@ -66,11 +66,14 @@ object NoteExporter {
     ): String {
         val safeName = sanitizeFilename(notebookTitle)
         val fileName = "$safeName.pdf"
+        val nb = repository.getNotebook(notebookId)
+        val folderSubdir = NotebookArchiveCodec.cleanFolderName(repository.getFolderNameById(nb?.folderId))
         val pdf = buildNotebookPdfDocument(repository, notebookId, fallbackWidthPx, fallbackHeightPx)
         try {
-            StorageSettings.writeFileInTree(
+            StorageSettings.writeFileInSubfolder(
                 context = context,
                 treeUri = treeUri,
+                subfolderName = folderSubdir,
                 fileName = fileName,
                 mimeType = "application/pdf",
             ) { out ->
@@ -79,7 +82,7 @@ object NoteExporter {
         } finally {
             pdf.close()
         }
-        return fileName
+        return if (folderSubdir != null) "$folderSubdir/$fileName" else fileName
     }
 
     fun exportNotebookPdf(
@@ -223,7 +226,6 @@ object NoteExporter {
     }
 
     private fun sanitizeFilename(raw: String): String {
-        val cleaned = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_')
-        return cleaned.ifEmpty { "Notes_Alternative" }
+        return NotebookArchiveCodec.sanitizeFileSegment(raw, "Notes Alternative")
     }
 }

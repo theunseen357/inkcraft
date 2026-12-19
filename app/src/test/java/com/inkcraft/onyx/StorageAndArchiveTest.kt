@@ -97,14 +97,22 @@ class StorageAndArchiveTest {
         assertNotNull(restored.pdfBytes)
         assertArrayEquals(samplePdfBytes, restored.pdfBytes)
 
-        val fileName = NotebookArchiveCodec.archiveFileName(original.title, original.id)
-        assertTrue(fileName.endsWith(".notesalt"))
-        assertTrue(fileName.endsWith(NotebookArchiveCodec.idSuffix(original.id)))
-        val suffixes = NotebookArchiveCodec.allIdSuffixes(original.id)
-        assertEquals(2, suffixes.size)
-        assertTrue(suffixes.any { it.endsWith(".notesalt") })
-        assertTrue(suffixes.any { it.endsWith(".inkcraft") })
-        assertTrue(NotebookArchiveCodec.isArchiveFileName("Circuits__nb123456.notesalt"))
+        val fileName = NotebookArchiveCodec.archiveFileName(original.title)
+        assertEquals("Linear Algebra HW 3.notesalt", fileName)
+        assertEquals("test.notesalt", NotebookArchiveCodec.archiveFileName("test"))
+        assertEquals("test (2).notesalt", NotebookArchiveCodec.archiveFileName("test", 2))
+        assertEquals("HW 3 Part A.notesalt", NotebookArchiveCodec.archiveFileName("HW 3 / Part: A?"))
+        // Verify Unicode / Hebrew titles and folder names are preserved cleanly without random suffixes
+        val hebrewTitle = "\u05E9\u05D3\u05D5\u05EA \u05D7\u05E9\u05DE\u05DC"
+        assertEquals("$hebrewTitle.notesalt", NotebookArchiveCodec.archiveFileName(hebrewTitle))
+        assertEquals(hebrewTitle, NotebookArchiveCodec.cleanFolderName("  $hebrewTitle  "))
+        assertEquals(null, NotebookArchiveCodec.cleanFolderName("   "))
+
+        val legacySuffixes = NotebookArchiveCodec.legacyIdSuffixes(original.id)
+        assertEquals(2, legacySuffixes.size)
+        assertTrue(legacySuffixes.any { it.endsWith(".notesalt") })
+        assertTrue(legacySuffixes.any { it.endsWith(".inkcraft") })
+        assertTrue(NotebookArchiveCodec.isArchiveFileName("Circuits.notesalt"))
         assertTrue(NotebookArchiveCodec.isArchiveFileName("Circuits__nb123456.inkcraft"))
         assertTrue(!NotebookArchiveCodec.isArchiveFileName("Circuits.pdf"))
     }

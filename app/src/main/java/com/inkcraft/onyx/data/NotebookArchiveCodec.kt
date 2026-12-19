@@ -61,18 +61,49 @@ object NotebookArchiveCodec {
         val pdfBytes: ByteArray?,
     )
 
-    fun archiveFileName(title: String, notebookId: String): String {
-        val safeTitle = title.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_').ifEmpty { "Notebook" }
-        val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
-        return "${safeTitle}__${shortId}$FILE_EXTENSION"
+    /**
+     * Produces a clean, human-readable filename or folder segment preserving Unicode/Hebrew letters
+     * and spaces while stripping only characters illegal on Android/Windows/macOS filesystems.
+     */
+    fun sanitizeFileSegment(raw: String, fallback: String): String {
+        val cleaned = raw
+            .replace(Regex("[/\\\\:*?\"<>|\\u0000-\\u001F]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('.')
+            .trim()
+            .take(120)
+            .trim()
+            .trim('.')
+            .trim()
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") fallback else cleaned
     }
 
-    fun idSuffix(notebookId: String): String {
-        val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
-        return "__${shortId}$FILE_EXTENSION"
+    fun cleanArchiveBaseName(title: String): String = sanitizeFileSegment(title, "Notebook")
+
+    fun cleanFolderName(folderName: String?): String? {
+        if (folderName.isNullOrBlank()) return null
+        return sanitizeFileSegment(folderName, "Folder")
     }
 
-    fun allIdSuffixes(notebookId: String): List<String> {
+    /**
+     * Clean filename without random ID suffixes (e.g. `test.notesalt` or `Signals 1.notesalt`).
+     * Only appends ` (2)`, ` (3)`, etc. when another notebook in the same folder has the exact same name.
+     */
+    fun archiveFileName(title: String, duplicateIndex: Int = 1): String {
+        val base = cleanArchiveBaseName(title)
+        return if (duplicateIndex <= 1) {
+            "$base$FILE_EXTENSION"
+        } else {
+            "$base ($duplicateIndex)$FILE_EXTENSION"
+        }
+    }
+
+    /**
+     * Legacy random-ID suffixes (`__<shortId>.notesalt`, `__<shortId>.inkcraft`) used in v0.1..v0.15,
+     * kept strictly so syncing/deleting automatically cleans up older suffixed backups.
+     */
+    fun legacyIdSuffixes(notebookId: String): List<String> {
         val shortId = notebookId.replace("-", "").take(8).ifEmpty { "00000000" }
         return SUPPORTED_EXTENSIONS.map { ext -> "__${shortId}$ext" }
     }

@@ -207,6 +207,18 @@ class NoteRepository private constructor(private val appContext: Context) {
             "id = ?",
             arrayOf(folderId),
         )
+        syncNotebooksInFolderAsync(folderId)
+    }
+
+    private fun syncNotebooksInFolderAsync(folderId: String) {
+        if (StorageSettings.getNotebookFolderUri(appContext) == null) return
+        val ids = listNotebooks(folderId).map { it.id }
+        if (ids.isEmpty()) return
+        syncExecutor.execute {
+            for (id in ids) {
+                runCatching { syncNotebookToCustomFolder(id) }
+            }
+        }
     }
 
     /** Moves a folder (and its active notebooks) to Trash for 30 days. */
@@ -1358,35 +1370,75 @@ class NoteRepository private constructor(private val appContext: Context) {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return
         syncExecutor.execute {
             runCatching {
+                StorageSettings.getSyncedNotebookLocation(appContext, notebookId)?.let { (oldFolder, oldFile) ->
+                    StorageSettings.deleteFileInSubfolder(appContext, treeUri, oldFolder, oldFile)
+                }
+                StorageSettings.clearSyncedNotebookLocation(appContext, notebookId)
                 StorageSettings.deleteFilesMatchingSuffixesInTree(
                     appContext,
                     treeUri,
-                    NotebookArchiveCodec.allIdSuffixes(notebookId),
+                    NotebookArchiveCodec.legacyIdSuffixes(notebookId),
                 )
             }
         }
     }
 
+    /**
+     * Resolves a clean filename (`<Title>.notesalt`) with no random suffix.
+     * Only appends ` (2)`, ` (3)`, ... if another active notebook in the exact same folder
+     * shares the identical sanitized base name.
+     */
+    @Synchronized
+    private fun resolveUniqueCleanArchiveName(notebookId: String, title: String, folderId: String?): String {
+        val targetBase = NotebookArchiveCodec.cleanArchiveBaseName(title)
+        val siblings = if (folderId == null) {
+            listNotebooks(null).filter { it.folderId == null }
+        } else {
+            listNotebooks(folderId)
+        }
+        val sameNameSiblings = siblings
+            .filter { NotebookArchiveCodec.cleanArchiveBaseName(it.title).equals(targetBase, ignoreCase = true) }
+            .sortedWith(compareBy<NotebookRecord>({ it.createdAt }, { it.id }))
+        val idx = sameNameSiblings.indexOfFirst { it.id == notebookId }
+        val dupIndex = if (idx >= 0) idx + 1 else 1
+        return NotebookArchiveCodec.archiveFileName(title, dupIndex)
+    }
+
     fun syncNotebookToCustomFolder(notebookId: String): Boolean {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return false
+        val nb = getNotebook(notebookId) ?: return false
         val bundle = buildNotebookBundleSnapshot(notebookId) ?: return false
-        val fileName = NotebookArchiveCodec.archiveFileName(bundle.title, bundle.id)
-        val suffixes = NotebookArchiveCodec.allIdSuffixes(bundle.id)
-        // Clean up any older filename or legacy .inkcraft copy for the same notebook ID
-        val existingWithId = StorageSettings.listFilesInTree(appContext, treeUri, suffixes)
-        for ((oldName, oldUri) in existingWithId) {
-            if (!oldName.equals(fileName, ignoreCase = true)) {
-                runCatching { android.provider.DocumentsContract.deleteDocument(appContext.contentResolver, oldUri) }
+        val targetSubfolder = NotebookArchiveCodec.cleanFolderName(bundle.folderName)
+        val targetFileName = resolveUniqueCleanArchiveName(bundle.id, bundle.title, nb.folderId)
+
+        // Remove previous synced copy if notebook was renamed or moved to another folder
+        val prev = StorageSettings.getSyncedNotebookLocation(appContext, bundle.id)
+        if (prev != null) {
+            val sameFolder = (prev.first == null && targetSubfolder == null) ||
+                (prev.first != null && targetSubfolder != null && prev.first.equals(targetSubfolder, ignoreCase = true))
+            val sameFile = prev.second.equals(targetFileName, ignoreCase = true)
+            if (!sameFolder || !sameFile) {
+                StorageSettings.deleteFileInSubfolder(appContext, treeUri, prev.first, prev.second)
             }
         }
-        StorageSettings.writeFileInTree(
+
+        // Also clean up any legacy random-ID suffixed backups (`*__<shortId>.inkcraft` / `.notesalt`)
+        StorageSettings.deleteFilesMatchingSuffixesInTree(
+            appContext,
+            treeUri,
+            NotebookArchiveCodec.legacyIdSuffixes(bundle.id),
+        )
+
+        StorageSettings.writeFileInSubfolder(
             context = appContext,
             treeUri = treeUri,
-            fileName = fileName,
+            subfolderName = targetSubfolder,
+            fileName = targetFileName,
             mimeType = NotebookArchiveCodec.MIME_TYPE,
         ) { out ->
             NotebookArchiveCodec.writeArchive(bundle, out)
         }
+        StorageSettings.setSyncedNotebookLocation(appContext, bundle.id, targetSubfolder, targetFileName)
         return true
     }
 
@@ -1404,24 +1456,55 @@ class NoteRepository private constructor(private val appContext: Context) {
 
     fun countArchivesInCustomFolder(): Int {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return 0
-        return StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.SUPPORTED_EXTENSIONS).size
+        return StorageSettings.listFilesRecursiveInTree(
+            appContext,
+            treeUri,
+            NotebookArchiveCodec.SUPPORTED_EXTENSIONS,
+        ).size
     }
 
     fun restoreNotebooksFromCustomFolder(): Int {
         val treeUri = StorageSettings.getNotebookFolderUri(appContext) ?: return 0
-        val files = StorageSettings.listFilesInTree(appContext, treeUri, NotebookArchiveCodec.SUPPORTED_EXTENSIONS)
+        val entries = StorageSettings.listFilesRecursiveInTree(
+            appContext,
+            treeUri,
+            NotebookArchiveCodec.SUPPORTED_EXTENSIONS,
+        )
         var restored = 0
-        for ((_, docUri) in files) {
-            val bundle = runCatching {
-                appContext.contentResolver.openInputStream(docUri)?.use { input ->
+        for (entry in entries) {
+            val rawBundle = runCatching {
+                appContext.contentResolver.openInputStream(entry.docUri)?.use { input ->
                     NotebookArchiveCodec.readArchive(input)
                 }
             }.getOrNull() ?: continue
+            // If archive came from a subfolder and metadata folderName was blank, preserve the subfolder
+            val bundle = if (rawBundle.folderName.isNullOrBlank() && !entry.subfolderName.isNullOrBlank()) {
+                rawBundle.copy(folderName = entry.subfolderName)
+            } else {
+                rawBundle
+            }
             if (importNotebookBundleIfNewer(bundle)) {
+                StorageSettings.setSyncedNotebookLocation(
+                    appContext,
+                    bundle.id,
+                    entry.subfolderName,
+                    entry.fileName,
+                )
                 restored++
             }
         }
         return restored
+    }
+
+    @Synchronized
+    fun getFolderNameById(folderId: String?): String? {
+        if (folderId.isNullOrBlank()) return null
+        dbHelper.readableDatabase.rawQuery(
+            "SELECT name FROM folders WHERE id = ?",
+            arrayOf(folderId),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0) else null
+        }
     }
 
     @Synchronized
