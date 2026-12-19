@@ -1170,6 +1170,43 @@ class NoteRepository private constructor(private val appContext: Context) {
         syncNotebookToCustomFolderAsync(notebookId)
     }
 
+    /**
+     * Applies [template] to every non-PDF page in [notebookId] and updates the notebook's
+     * default template for newly created pages in a single atomic SQLite transaction.
+     */
+    @Synchronized
+    fun updateAllPagesTemplate(notebookId: String, template: PageTemplate): Int {
+        val now = System.currentTimeMillis()
+        val db = dbHelper.writableDatabase
+        var updatedCount = 0
+        db.beginTransaction()
+        try {
+            updatedCount = db.update(
+                "pages",
+                ContentValues().apply {
+                    put("template", template.id)
+                    put("updated_at", now)
+                },
+                "notebook_id = ? AND pdf_page_index < 0",
+                arrayOf(notebookId),
+            )
+            db.update(
+                "notebooks",
+                ContentValues().apply {
+                    put("default_template", template.id)
+                    put("updated_at", now)
+                },
+                "id = ?",
+                arrayOf(notebookId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        syncNotebookToCustomFolderAsync(notebookId)
+        return updatedCount
+    }
+
     @Synchronized
     fun loadPageShapes(pageId: String): List<Shape> {
         return ShapeCodec.decodeShapes(loadRawShapesBlob(pageId))

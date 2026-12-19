@@ -1351,7 +1351,12 @@ class LibraryActivity : AppCompatActivity() {
             reloadData()
             val summary = if (createdList.size == 1) {
                 val nb = createdList.first()
-                "Imported \"${nb.title}\" (${nb.pageCount} pages)!"
+                val folderLabel = repository.getFolderNameById(nb.folderId)
+                if (!folderLabel.isNullOrBlank()) {
+                    "Imported \"${nb.title}\" (${nb.pageCount} pages) into \"$folderLabel\"!"
+                } else {
+                    "Imported \"${nb.title}\" (${nb.pageCount} pages)!"
+                }
             } else {
                 "Imported ${createdList.size} Boox notebooks!"
             }

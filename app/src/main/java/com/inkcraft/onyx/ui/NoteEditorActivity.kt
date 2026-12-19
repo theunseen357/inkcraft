@@ -3432,17 +3432,91 @@ class NoteEditorActivity : AppCompatActivity(), EraseLifecycleCallbacks {
         // Visual Page Template Picker (hidden on PDF background pages)
         if (activePage != null && !activePage.isPdfPage && nb != null) {
             sheetBinding.sectionPageTemplate.visibility = View.VISIBLE
+            var applyTemplateToAllPages = false
+            var selectedTemplate = activePage.template
+
+            fun syncTemplateScopeUi() {
+                EditorialSheetHelper.styleSegment(sheetBinding.segTemplateScopePage, !applyTemplateToAllPages)
+                EditorialSheetHelper.styleSegment(sheetBinding.segTemplateScopeAll, applyTemplateToAllPages)
+                val nonPdfCount = pages.count { !it.isPdfPage }.coerceAtLeast(1)
+                sheetBinding.btnApplyTemplateAllPages.text = if (nonPdfCount > 1) {
+                    "Apply \"${selectedTemplate.label}\" to All $nonPdfCount Pages"
+                } else {
+                    "Set \"${selectedTemplate.label}\" as Notebook Default"
+                }
+            }
+
+            fun applyTemplateToEntireNotebook(chosen: PageTemplate) {
+                val currentNb = notebook ?: nb
+                val idx = currentPageIdx
+                val now = System.currentTimeMillis()
+                var changedCount = 0
+                for (i in pages.indices) {
+                    if (!pages[i].isPdfPage) {
+                        pages[i] = pages[i].copy(template = chosen, updatedAt = now)
+                        changedCount++
+                    }
+                }
+                notebook = currentNb.copy(defaultTemplate = chosen, updatedAt = now)
+                selectedTemplate = chosen
+                sheetBinding.txtSettingsSubtitle.text =
+                    "Page ${idx + 1} of ${pages.size.coerceAtLeast(1)}  •  ${chosen.label} (All Pages)"
+                syncTemplateScopeUi()
+                ioExecutor.execute {
+                    repository.updateAllPagesTemplate(currentNb.id, chosen)
+                    NotebookThumbnailCache.invalidateNotebook(this, currentNb.id)
+                }
+                penManager.createObservable()
+                    .map { pm ->
+                        if (isContinuousNotebook) {
+                            pm.updateAllContinuousPageTemplates(chosen)
+                        } else {
+                            pm.applyTemplateAndRender(chosen)
+                        }
+                        pm
+                    }
+                    .subscribe({}, { it.printStackTrace() })
+                val msg = if (changedCount > 1) {
+                    "Applied \"${chosen.label}\" to all $changedCount pages"
+                } else {
+                    "Applied \"${chosen.label}\" to notebook"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+            }
+
+            sheetBinding.segTemplateScopePage.setOnClickListener {
+                applyTemplateToAllPages = false
+                syncTemplateScopeUi()
+                EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+            }
+            sheetBinding.segTemplateScopeAll.setOnClickListener {
+                applyTemplateToAllPages = true
+                syncTemplateScopeUi()
+                EditorialSheetHelper.invalidateSheetOnEink(sheetBinding.root)
+            }
+            sheetBinding.btnApplyTemplateAllPages.setOnClickListener {
+                applyTemplateToEntireNotebook(selectedTemplate)
+            }
+            syncTemplateScopeUi()
+
             EditorialSheetHelper.populateTemplatePicker(
                 inflater = layoutInflater,
                 container = sheetBinding.templateCardsContainer,
                 initialSelection = activePage.template,
             ) { chosen ->
+                selectedTemplate = chosen
+                if (applyTemplateToAllPages) {
+                    applyTemplateToEntireNotebook(chosen)
+                    return@populateTemplatePicker
+                }
                 val idx = currentPageIdx
                 val page = pages.getOrNull(idx) ?: return@populateTemplatePicker
                 val now = System.currentTimeMillis()
                 pages[idx] = page.copy(template = chosen, updatedAt = now)
                 sheetBinding.txtSettingsSubtitle.text =
                     "Page ${idx + 1} of ${pages.size.coerceAtLeast(1)}  •  ${chosen.label}"
+                syncTemplateScopeUi()
                 ioExecutor.execute {
                     repository.updatePageTemplate(nb.id, page.id, chosen)
                     NotebookThumbnailCache.invalidateNotebook(this, nb.id)

@@ -502,26 +502,63 @@ object BooxNoteImporter {
 
         val index = IndexedArchive(source, isMultiNote, rootPrefix)
 
-        // In multi-note Boox backups (`note_tree`), folders are also stored as entries without shape/point data.
-        // Map folder UUID -> folder name so we skip creating empty notebooks for folders and preserve folder hierarchy!
+        // Both multi-note backups (`note_tree`) and single-note exports (`note/pb/note_info` in Boox 4.0+)
+        // include ancestor folder records alongside the notebook(s). Identify and map every folder UUID -> name
+        // so folders NEVER get duplicated into bogus copies of the notebook's pages, while preserving folder names!
         val folderNamesById = HashMap<String, String>()
-        if (isMultiNote) {
-            for (meta in metaList) {
-                val simpleId = normalizeSimpleUuid(meta.noteId)
+        val folderIds = HashSet<String>()
+        val rootNoteId = if (!isMultiNote) {
+            normalizeSimpleUuid(rootPrefix.trimEnd('/').substringAfterLast('/'))
+        } else {
+            ""
+        }
+        val hasPrimarySingleNote = !isMultiNote && metaList.any { m ->
+            val sid = normalizeSimpleUuid(m.noteId)
+            (rootNoteId.isNotEmpty() && sid == rootNoteId) ||
+                m.noteType == 1L ||
+                parsePageNameList(m.activePagesJson).isNotEmpty()
+        }
+
+        for (meta in metaList) {
+            val simpleId = normalizeSimpleUuid(meta.noteId)
+            if (simpleId.isEmpty()) continue
+            val hasActivePages = parsePageNameList(meta.activePagesJson).isNotEmpty()
+            val isFolderEntry = if (isMultiNote) {
                 val notePrefix = rootPrefix + simpleId + "/"
-                val hasActivePages = parsePageNameList(meta.activePagesJson).isNotEmpty()
                 val hasDataEntries = notePrefix in index.prefixesWithData
-                if (simpleId.isNotEmpty() && !hasActivePages && !hasDataEntries && meta.name.isNotBlank()) {
+                meta.noteType == 0L || (meta.noteType != 1L && !hasActivePages && !hasDataEntries)
+            } else {
+                hasPrimarySingleNote &&
+                    meta.noteType != 1L &&
+                    !hasActivePages &&
+                    (rootNoteId.isEmpty() || simpleId != rootNoteId)
+            }
+            if (isFolderEntry) {
+                folderIds += simpleId
+                if (meta.name.isNotBlank()) {
                     folderNamesById[simpleId] = meta.name.trim()
                 }
             }
         }
 
-        for (meta in metaList) {
-            val simpleNoteId = normalizeSimpleUuid(meta.noteId)
-            if (isMultiNote && simpleNoteId in folderNamesById) {
-                continue
+        val candidates = if (!isMultiNote) {
+            val nonFolders = metaList.filter { normalizeSimpleUuid(it.noteId) !in folderIds }
+            val exactRootMatch = if (rootNoteId.isNotEmpty()) {
+                nonFolders.firstOrNull { normalizeSimpleUuid(it.noteId) == rootNoteId }
+            } else {
+                null
             }
+            when {
+                exactRootMatch != null -> listOf(exactRootMatch)
+                nonFolders.isNotEmpty() -> listOf(nonFolders.first())
+                else -> metaList.take(1)
+            }
+        } else {
+            metaList.filter { normalizeSimpleUuid(it.noteId) !in folderIds }
+        }
+
+        for (meta in candidates) {
+            val simpleNoteId = normalizeSimpleUuid(meta.noteId)
             val notePrefix = if (isMultiNote) {
                 rootPrefix + simpleNoteId + "/"
             } else {
@@ -1173,9 +1210,12 @@ object BooxNoteImporter {
         return when {
             h.contains("cornell") -> PageTemplate.CORNELL
             h.contains("dot") -> PageTemplate.DOTTED
-            h.contains("grid_5") || h.contains("5_5") || h.contains("grid_4") ||
-                h.contains("small grid") || h.contains("small_grid") -> PageTemplate.SMALL_GRID
-            h.contains("grid_7") || h.contains("7_7") || h.contains("grid_8") ||
+            h.contains("grid_3") || h.contains("3_3") || h.contains("grid_4") || h.contains("4_4") ||
+                h.contains("micro grid") || h.contains("tiny grid") -> PageTemplate.SMALL_GRID
+            // Boox's standard 5mm square grid ("Small Grid 1" / grid_5_5 = ~59px on Go 10.3)
+            // matches Notes Alternative's Medium Grid (~58.5px on A4 1754px width) almost 1-to-1!
+            h.contains("grid_5") || h.contains("5_5") || h.contains("small grid") || h.contains("small_grid") ||
+                h.contains("grid_6") || h.contains("6_6") || h.contains("grid_7") || h.contains("7_7") ||
                 h.contains("medium grid") || h.contains("medium_grid") -> PageTemplate.MEDIUM_GRID
             h.contains("grid") || h.contains("square") || h.contains("math") -> PageTemplate.GRID
             h.contains("wide") && (h.contains("line") || h.contains("rule")) -> PageTemplate.WIDE_LINED
@@ -1243,7 +1283,14 @@ object BooxNoteImporter {
     private fun parseExtraDpi(extraJson: String?): Float {
         if (extraJson.isNullOrBlank()) return 0f
         val obj = MiniJson.parseObject(extraJson) ?: return 0f
-        return (obj["dpi"] as? Number)?.toFloat()?.takeIf { it.isFinite() && it > 50f } ?: 0f
+        val explicit = (obj["dpi"] as? Number)?.toFloat()?.takeIf { it.isFinite() && it > 50f }
+        if (explicit != null) return explicit
+        // Boox Firmware 4.0 omits `dpi` in f11 while still storing widths in physical 320 DPI pixels
+        // alongside `maxPressure` / `displayScale` metadata.
+        if (obj.containsKey("maxPressure") || obj.containsKey("displayScale")) {
+            return DEFAULT_BOOX_DPI
+        }
+        return 0f
     }
 
     private fun parsePointList(list: List<*>): List<Pair<Float, Float>> {
@@ -1368,6 +1415,7 @@ object BooxNoteImporter {
         var noteId: String = "",
         var parentId: String = "",
         var name: String = "",
+        var noteType: Long = -1L,
         var defaultPenWidth: Float = 0.5f,
         var pageInfoJson: String = "",
         var backgroundJson: String = "",
@@ -1453,8 +1501,10 @@ object BooxNoteImporter {
             val wireType = (tag and 0x7).toInt()
             when {
                 fieldNum == 1 && wireType == 2 -> meta.noteId = r.readString()
-                fieldNum == 2 && wireType == 2 -> meta.parentId = r.readString()
+                fieldNum == 2 && wireType == 2 -> if (meta.parentId.isEmpty()) meta.parentId = r.readString()
+                fieldNum == 4 && wireType == 2 -> meta.parentId = r.readString()
                 fieldNum == 6 && wireType == 2 -> meta.name = r.readString()
+                fieldNum == 8 && wireType == 0 -> meta.noteType = r.readVarint()
                 fieldNum == 9 && wireType == 5 -> meta.defaultPenWidth = r.readFloat()
                 fieldNum == 12 && wireType == 2 -> meta.pageInfoJson = r.readString()
                 fieldNum == 13 && wireType == 2 -> meta.backgroundJson = r.readString()

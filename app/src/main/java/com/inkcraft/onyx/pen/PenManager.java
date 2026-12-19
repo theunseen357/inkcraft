@@ -1697,6 +1697,24 @@ public class PenManager {
         }
     }
 
+    @WorkerThread
+    public void updateAllContinuousPageTemplates(@NonNull PageTemplate template) {
+        boolean wasRenderEnabled = isRawDrawingRenderEnabled();
+        synchronized (continuousPages) {
+            for (ContinuousPageMeta meta : continuousPages) {
+                if (meta.pdfPageIndex < 0) {
+                    meta.template = template;
+                }
+            }
+        }
+        setRawDrawingRenderEnabled(false);
+        redrawAllShapesToBitmap();
+        renderToScreen();
+        if (wasRenderEnabled) {
+            setRawDrawingRenderEnabled(true);
+        }
+    }
+
     private void clearImageBitmapCache() {
         for (Bitmap b : imageBitmapCache.values()) {
             if (b != null && !b.isRecycled()) {

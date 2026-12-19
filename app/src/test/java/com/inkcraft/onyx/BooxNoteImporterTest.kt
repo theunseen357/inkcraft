@@ -354,9 +354,9 @@ class BooxNoteImporterTest {
         val parsed = BooxNoteImporter.parseNoteArchive(archive, "Fallback", targetWidthPx = 1754, targetHeightPx = 2480)
         assertEquals(1, parsed.size)
         val nb = parsed[0]
-        assertEquals(PageTemplate.SMALL_GRID, nb.defaultTemplate)
+        assertEquals(PageTemplate.MEDIUM_GRID, nb.defaultTemplate)
         val page = nb.pages[0]
-        assertEquals(PageTemplate.SMALL_GRID, page.template)
+        assertEquals(PageTemplate.MEDIUM_GRID, page.template)
         assertEquals(1754, page.width)
         assertEquals(2480, page.height)
 
@@ -407,7 +407,7 @@ class BooxNoteImporterTest {
         assertEquals(1, parsed.size)
         val nb = parsed[0]
         assertEquals("test", nb.title)
-        assertEquals(PageTemplate.SMALL_GRID, nb.defaultTemplate)
+        assertEquals(PageTemplate.MEDIUM_GRID, nb.defaultTemplate)
         assertEquals(1, nb.pages.size)
 
         val page = nb.pages[0]
@@ -568,6 +568,179 @@ class BooxNoteImporterTest {
         } finally {
             tmpZip.delete()
         }
+    }
+
+    @Test
+    fun skipsAncestorFolderEntriesInsideSingleNoteInfoWithoutDuplicatingPages() {
+        val noteId = "c2c97c091cdd401dbf356d4e5408cb41"
+        val folderCourse = "5d630451-0767-4611-bb87-0083db2a76f3"
+        val folderSemester = "f038d7ea-1689-487a-91f5-f1c0474a9832"
+        val folderYear = "0d98e565-f3c3-41ca-9895-f7872da0753f"
+        val folderRoot = "983c31b7-9625-4fa5-b989-a991029c81cf"
+        val pageIds = listOf(
+            "10000000000000000000000000000001",
+            "10000000000000000000000000000002",
+            "10000000000000000000000000000003",
+        )
+
+        // Exact Boox 4.0 / 4.3 single-note `note_info`: 1 real notebook (f8=1) + 4 ancestor folders (f4 parent chain, empty pageNameList)
+        val noteMeta = ByteArrayOutputStream().apply {
+            writeProtoString(this, 1, noteId)
+            writeProtoVarint(this, 2, 1742143111590L)
+            writeProtoString(this, 4, folderCourse)
+            writeProtoString(this, 6, "Calculus 2 Lectures")
+            writeProtoVarint(this, 8, 1L)
+            writeProtoString(this, 20, """{"pageNameList":[${pageIds.joinToString(",") { "\"$it\"" }}]}""")
+        }.toByteArray()
+
+        fun encodeFolderMeta(id: String, parentId: String, name: String): ByteArray {
+            return ByteArrayOutputStream().apply {
+                writeProtoString(this, 1, id)
+                writeProtoVarint(this, 2, 1742133899202L)
+                if (parentId.isNotEmpty()) writeProtoString(this, 4, parentId)
+                writeProtoString(this, 6, name)
+                writeProtoString(this, 20, """{"pageNameList":[]}""")
+            }.toByteArray()
+        }
+
+        val noteInfoPb = ByteArrayOutputStream().apply {
+            writeProtoBytes(this, 1, noteMeta)
+            writeProtoBytes(this, 1, encodeFolderMeta(folderCourse, folderSemester, "Calculus 2"))
+            writeProtoBytes(this, 1, encodeFolderMeta(folderSemester, folderYear, "Semester B"))
+            writeProtoBytes(this, 1, encodeFolderMeta(folderYear, folderRoot, "Year 1"))
+            writeProtoBytes(this, 1, encodeFolderMeta(folderRoot, "", "School"))
+        }.toByteArray()
+
+        val tmpZip = File.createTempFile("boox_single_with_folders_", ".note")
+        try {
+            tmpZip.outputStream().use { fos ->
+                ZipOutputStream(fos).use { zos ->
+                    putEntry(zos, "$noteId/note/pb/note_info", noteInfoPb)
+                    for ((idx, pid) in pageIds.withIndex()) {
+                        val ptsId = String.format("00000000-0000-0000-0000-%012x", idx + 1)
+                        val strokeId = String.format("22222222-2222-2222-2222-%012x", idx + 1)
+                        val shapePb = encodeShapeContainer(strokeId, 0xFF000000L, 4.0f, 2L, ptsId)
+                        val ptsBin = encodePointsFile(pid, ptsId, strokeId, listOf(Triple(100f, 200f, 2048), Triple(300f, 400f, 2048)))
+                        putEntry(zos, "$noteId/shape/$pid#g1#1000.zip", zipSingleEntry("shapes.pb", shapePb))
+                        putEntry(zos, "$noteId/point/$pid/$pid#$ptsId#points", ptsBin)
+                    }
+                }
+            }
+
+            val parsed = BooxNoteImporter.parseFromFile(tmpZip, targetWidthPx = 1754, targetHeightPx = 2480)
+            assertEquals(1, parsed.size)
+            assertEquals("Calculus 2 Lectures", parsed[0].title)
+            assertEquals("Calculus 2", parsed[0].folderName)
+            assertEquals(3, parsed[0].pages.size)
+            assertTrue(parsed[0].pages.all { it.shapes.size == 1 })
+        } finally {
+            tmpZip.delete()
+        }
+    }
+
+    @Test
+    fun handlesBoox40PixelWidthsWithoutDpiAndMaps5mmGridToMediumGrid() {
+        assertEquals(PageTemplate.MEDIUM_GRID, BooxNoteImporter.mapTemplateHint("com.onyx.android.note:drawable/new_scribble_back_ground_grid_5_5"))
+        assertEquals(PageTemplate.MEDIUM_GRID, BooxNoteImporter.mapTemplateHint("Small Grid 1"))
+        assertEquals(PageTemplate.SMALL_GRID, BooxNoteImporter.mapTemplateHint("grid_4_4"))
+        assertEquals(PageTemplate.GRID, BooxNoteImporter.mapTemplateHint("grid_8_8"))
+
+        val noteId = "77777777777777777777777777777777"
+        val pageId = "88888888888888888888888888888888"
+        val pointsId = "99999999-9999-9999-9999-999999999999"
+        val lineUuid = "aaaa0000-0000-0000-0000-000000000099"
+
+        // Boox 4.0 extraJson omits `dpi` while storing physical pixel widths at 320 DPI
+        val boox40Extra = """{"displayScale":0.9435484,"maxPressure":4095.0,"source":0}"""
+        val lineFc = """{"features":[{"geometry":{"coordinates":[[0.0,0.0],[100.0,0.0]],"type":"LineString"},"properties":{"strokeAttr":{"color":-16777216,"enableColor":true,"width":0.91}}}]}"""
+        val shapeContainer = ByteArrayOutputStream().apply {
+            writeProtoBytes(
+                this,
+                1,
+                encodeRichShape(
+                    uuid = lineUuid,
+                    colorArgb = 0xFF000000L,
+                    width = 0.91f,
+                    penType = 40L,
+                    pointsUuid = pointsId,
+                    extraJson = boox40Extra,
+                    matrixJson = """{"values":[4.5,0.0,100.0,0.0,4.5,200.0,0.0,0.0,1.0]}""",
+                    shapeDataJson = """{"featureCollection":"${lineFc.replace("\"", "\\\"")}"}""",
+                ),
+            )
+        }.toByteArray()
+
+        val noteInfoPb = encodeNoteTree(
+            noteId = noteId,
+            name = "Boox 4.0 Width Check",
+            activePagesJson = """{"pageNameList":["$pageId"]}""",
+            canvasW = 1860f,
+            canvasH = 2480f,
+        )
+        val archive = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                putEntry(zos, "$noteId/note/pb/note_info", noteInfoPb)
+                putEntry(zos, "$noteId/shape/$pageId#g1#1000.zip", zipSingleEntry("shapes.pb", shapeContainer))
+            }
+        }.toByteArray()
+
+        val parsed = BooxNoteImporter.parseNoteArchive(archive, "Fallback", targetWidthPx = 1754, targetHeightPx = 2480)
+        assertEquals(1, parsed.size)
+        val line = parsed[0].pages[0].shapes[0]
+        val expectedMm = (0.91f * 4.5f) * (25.4f / 320f) * (1754f / 1860f)
+        assertEquals(expectedMm, line.strokeWidth, 0.01f)
+    }
+
+    @Test
+    fun streamsRealBoox40LargeArchiveWhenConfigured() {
+        val samplePath = System.getenv("BOOX_LARGE_NOTE_PATH")?.trim().orEmpty()
+        if (samplePath.isEmpty()) return
+        val sample = File(samplePath)
+        if (!sample.exists()) return
+
+        var notebookCount = 0
+        var pagesParsed = 0
+        var totalShapes = 0
+        var maxStrokeWidthMm = 0f
+        var headerSeen: BooxNoteImporter.BooxNotebookHeader? = null
+
+        val t0 = System.currentTimeMillis()
+        BooxNoteImporter.streamFromFile(
+            file = sample,
+            fallbackTitle = sample.nameWithoutExtension,
+            targetWidthPx = 1754,
+            targetHeightPx = 2480,
+            sink = object : BooxNoteImporter.BooxImportSink {
+                override fun onNotebookStart(header: BooxNoteImporter.BooxNotebookHeader) {
+                    notebookCount++
+                    headerSeen = header
+                }
+
+                override fun onPageParsed(
+                    pageIndex: Int,
+                    totalPages: Int,
+                    page: BooxNoteImporter.ParsedBooxPage,
+                ) {
+                    pagesParsed++
+                    totalShapes += page.shapes.size
+                    assertEquals(1754, page.width)
+                    assertEquals(2480, page.height)
+                    for (s in page.shapes) {
+                        if (s.strokeWidth > maxStrokeWidthMm) maxStrokeWidthMm = s.strokeWidth
+                    }
+                }
+
+                override fun onNotebookComplete(header: BooxNoteImporter.BooxNotebookHeader) = Unit
+            },
+        )
+        val elapsedMs = System.currentTimeMillis() - t0
+        println("BOOX_40_LARGE_STREAM: notebooks=$notebookCount pages=$pagesParsed shapes=$totalShapes maxW=$maxStrokeWidthMm folder=${headerSeen?.folderName} tpl=${headerSeen?.defaultTemplate} ms=$elapsedMs")
+
+        assertEquals(1, notebookCount)
+        assertEquals(128, pagesParsed)
+        assertEquals(PageTemplate.MEDIUM_GRID, headerSeen?.defaultTemplate)
+        assertTrue("Expected >70k active shapes, got $totalShapes", totalShapes > 70_000)
+        assertTrue("Unexpected giant stroke width: $maxStrokeWidthMm", maxStrokeWidthMm < 10f)
     }
 
     private fun putEntry(zos: ZipOutputStream, name: String, data: ByteArray) {
